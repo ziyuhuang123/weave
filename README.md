@@ -49,13 +49,13 @@ python -c "from deep_gemm.mega import SymmBuffer, weave_mega_moe"
 
 ![Bound Hardware Resource Utilization % across 6 Models x 5 Batch Sizes x 3 Hardware Platforms](docs/figures/weave_bound_utilization_3hw.png)
 
-Across **90 evaluation cells** (3 hardware platforms x 6 MoE models x 5 global token counts `S in {16, 128, 1K, 8K, 16K}` under real ShareGPT routing; ledger in [results/bound_utilization_90cells_3hw.json](results/bound_utilization_90cells_3hw.json)), bound-resource utilization is `100 * T_bound / measured_latency`, where `T_bound` is the critical-rank roofline floor across HBM bandwidth, interconnect bandwidth, and peak compute. Weave achieves the lowest latency across all 90 cells:
+Across **90 evaluation cells** (3 hardware platforms x 6 MoE models x 5 global token counts `S in {16, 128, 1K, 8K, 16K}` under real ShareGPT routing; ledger in [results/bound_utilization_90cells_3hw.json](results/bound_utilization_90cells_3hw.json)), bound-resource utilization is `100 * T_bound / measured_latency`, where `T_bound` is the critical-rank lower bound across HBM bandwidth, interconnect bandwidth, and peak compute. Every platform uses the same bound function ([scripts/weave_bound.py](scripts/weave_bound.py)) with **theoretical peaks only** (SM103: 900 GB/s NVLink per direction, 8 TB/s HBM, 148 SM x 2032 MHz NVFP4; H20: 450 GB/s, 4.0 TB/s, 296 TFLOPS FP8; MI308X: 64 GB/s per intra-node xGMI GPU pair and 4x 400GbE per node for inter-node traffic, 5.3 TB/s, 80 CU x 1850 MHz FP8), weights-only HBM traffic, and interconnect bytes that actually leave the GPU (one dispatch and one combine row per token and destination rank, per-direction max; on MI308X intra-node and inter-node bytes are bounded separately on their own links). Weave achieves the lowest latency across all 90 cells:
 
 | Platform | Baselines compared | 30-cell speedup (geomean / peak) | Bound-resource util. (geomean / peak) |
 |---|---|---|---|
-| **8x NVIDIA SM103 (148-SM)**, EP8 | DeepGEMM-MegaMoE, FlashInfer, SGLang, mKernel, FlashMoE, NanoFlow | **`1.219x`** / **`1.97x`** | `42.9%` / **`97.6%`** |
+| **8x NVIDIA SM103 (148-SM)**, EP8 | DeepGEMM-MegaMoE, FlashInfer, SGLang, mKernel, FlashMoE, NanoFlow | **`1.219x`** / **`1.97x`** | `32.5%` / **`64.4%`** |
 | **8x NVIDIA H20 (SM90)**, EP8 | DeepGEMM-MegaMoE, FlashInfer | **`1.212x`** / **`1.61x`** | `53.6%` / **`85.5%`** |
-| **16x AMD MI308X (CDNA3)**, 2-node EP16 | AITER-1stage, vLLM (RCCL + 2-stage CK) | **`1.875x`** / **`2.87x`** | `21.6%` / **`92.0%`** |
+| **16x AMD MI308X (CDNA3)**, 2-node EP16 | AITER-1stage, vLLM (RCCL + 2-stage CK) | **`1.875x`** / **`2.87x`** | `16.1%` / **`81.5%`** |
 
 ## WeaveProfiler software + hardware timelines
 

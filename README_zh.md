@@ -49,13 +49,13 @@ python -c "from deep_gemm.mega import SymmBuffer, weave_mega_moe"
 
 ![6 模型 x 5 batch size x 3 硬件平台的绑定硬件资源利用率 %](docs/figures/weave_bound_utilization_3hw.png)
 
-在三类硬件平台、6 个主流 MoE 模型与 5 档全局 Token 数 `S in {16, 128, 1K, 8K, 16K}` 组成的 **90 个真实 ShareGPT 路由评测点**（数据见 [results/bound_utilization_90cells_3hw.json](results/bound_utilization_90cells_3hw.json)）上，定义瓶颈硬件利用率为 `100 * T_bound / 实测时延`（`T_bound` 为关键 rank 上 HBM 带宽、跨卡互连与张量核峰值三项物理下界的最大值），Weave 在全部评测点均取得最优端到端延迟：
+在三类硬件平台、6 个主流 MoE 模型与 5 档全局 Token 数 `S in {16, 128, 1K, 8K, 16K}` 组成的 **90 个真实 ShareGPT 路由评测点**（数据见 [results/bound_utilization_90cells_3hw.json](results/bound_utilization_90cells_3hw.json)）上，定义瓶颈硬件利用率为 `100 * T_bound / 实测时延`（`T_bound` 为关键 rank 上 HBM 带宽、跨卡互连与张量核峰值三项下界的最大值）。三个平台使用同一个下界函数（[scripts/weave_bound.py](scripts/weave_bound.py)），常数**只取理论峰值**（SM103：NVLink 单向 900 GB/s、HBM 8 TB/s、148 SM × 2032 MHz NVFP4；H20：450 GB/s、4.0 TB/s、296 TFLOPS FP8；MI308X：机内每对 GPU 的 xGMI 64 GB/s、机间每节点 4× 400GbE、5.3 TB/s、80 CU × 1850 MHz FP8），HBM 只计权重流量，互连只计真正离开本卡的字节（每个 token 对每个目的 rank 计一次 dispatch 和一次 combine，按方向取 max；MI308X 的机内与机间字节分别在各自链路上计下界）。Weave 在全部评测点均取得最优端到端延迟：
 
 | 平台配置 | 对比基线 | 30 组加速比（几何平均 / 峰值） | 瓶颈硬件利用率（几何平均 / 峰值） |
 |---|---|---|---|
-| **8x NVIDIA SM103 (148-SM)**, EP8 | DeepGEMM-MegaMoE, FlashInfer, SGLang, mKernel, FlashMoE, NanoFlow | **`1.219x`** / **`1.97x`** | `42.9%` / **`97.6%`** |
+| **8x NVIDIA SM103 (148-SM)**, EP8 | DeepGEMM-MegaMoE, FlashInfer, SGLang, mKernel, FlashMoE, NanoFlow | **`1.219x`** / **`1.97x`** | `32.5%` / **`64.4%`** |
 | **8x NVIDIA H20 (SM90)**, EP8 | DeepGEMM-MegaMoE, FlashInfer | **`1.212x`** / **`1.61x`** | `53.6%` / **`85.5%`** |
-| **16x AMD MI308X (CDNA3)**, 双机 EP16 | AITER-1stage, vLLM (RCCL + 2-stage CK) | **`1.875x`** / **`2.87x`** | `21.6%` / **`92.0%`** |
+| **16x AMD MI308X (CDNA3)**, 双机 EP16 | AITER-1stage, vLLM (RCCL + 2-stage CK) | **`1.875x`** / **`2.87x`** | `16.1%` / **`81.5%`** |
 
 ## WeaveProfiler 软硬件对齐时间线
 

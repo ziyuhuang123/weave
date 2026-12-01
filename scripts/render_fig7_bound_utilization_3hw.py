@@ -25,11 +25,10 @@ re-rendering needs no external path.  ``--copy-to PATH`` additionally copies the
 Data provenance (all measured; nothing is estimated or simulated):
   * latencies: the exact same files and selection rules as the paper Fig. 7
     renderer (``render_fig1_speedup.py``: load_b300 / load_h20 / load_mi308x_ep16);
-  * rows 1-2 bounds: per-cell T_compute / T_memory / T_interconnect / T_bound /
-    bound_resource from ``weave_roofline_90cells.csv`` (hardware keys of that CSV:
-    the SM103 rows are stored there under the legacy key of the 148-SM part);
-  * row 3 bound: computed here on the same ShareGPT ``*_S262144.pt`` routing,
-    sliced to [:S], over WORLD = 16 ranks (2 nodes x 8 GPUs).
+  * bounds, all three rows: ``scripts/weave_bound.py`` (one function, theoretical
+    peaks only, remote-only interconnect bytes, per-direction max(tx, rx)) on the
+    ShareGPT ``*_S262144.pt`` routing sliced to [:S]; EP8 on SM103 / H20 (one node),
+    EP16 on MI308X (2 nodes x 8 GPUs).
 """
 from __future__ import annotations
 
@@ -63,7 +62,6 @@ PAPER_DATA = pathlib.Path(os.environ.get("WEAVE_PAPER_DATA_DIR", "paper_data"))
 B300_DIR = PAPER_DATA / "b300_ours_vs_dg_20261005"
 H20_DIR = PAPER_DATA / "h20_moe_b641_20261117"
 MI308X_DIR = PAPER_DATA / "mi308x_ep16_v33_1stage_20261119"
-ROOFLINE_CSV = PAPER_DATA / "baseline_roofline_3hw" / "weave_roofline_90cells.csv"
 ROUTING_DIR = PAPER_DATA / "routing_ep8_s262144"
 
 # ----------------------------------------------------------------- figure constants (from Fig. 7)
@@ -117,20 +115,20 @@ FORBIDDEN = ["B300", "L20D", "dynamicMK", "v33", "v28", "v70", "v58", "v1864", "
              "all16", "megamoe4p4", "Residency"]
 
 # ----------------------------------------------------------------- hardware peaks
+# All three rows use ONE bound model (scripts/weave_bound.py): theoretical peaks only,
+# remote-only interconnect bytes, per-direction max(rx, tx), weights-only HBM traffic.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import weave_bound as WB  # noqa: E402
+
+EP_LAYOUT = {"SM103": dict(world=8, gpus_per_node=8), "H20": dict(world=8, gpus_per_node=8),
+             "MI308X": dict(world=16, gpus_per_node=8)}
 HW_SPEC = {
-    "SM103": dict(ep=8, world=8, nodes=1, label="8x SM103 (148-SM), EP=8",
-                  compute_tflops=9852.0, compute_dtype="FP4 (FP8xNVFP4)", hbm_gbps=7680.0, hbm_kind="HBM3e",
-                  interconnect="NVLink", interconnect_gbps=780.0,
-                  bound_source="weave_roofline_90cells.csv (rows with the legacy SM103 hardware key)"),
-    "H20": dict(ep=8, world=8, nodes=1, label="8x H20 (SM90), EP=8",
-                compute_tflops=296.0, compute_dtype="FP8", hbm_gbps=4000.0, hbm_kind="HBM3",
-                interconnect="NVLink", interconnect_gbps=321.4537855645814,
-                bound_source="weave_roofline_90cells.csv (H20 rows)"),
-    "MI308X": dict(ep=16, world=16, nodes=2, gpus_per_node=8, label="16x MI308X (CDNA3), 2-node EP=16",
-                   compute_tflops=461.3, compute_dtype="FP8 Matrix Core (dynamic clock ~1.408 GHz; nominal SKU 398.7T)", hbm_gbps=3684.0, hbm_kind="HBM3",
-                   interconnect="inter-node GDA RDMA (4x 400GbE per 8-GPU node) + intra-node xGMI",
-                   rdma_gbps_per_gpu=25.0, xgmi_gbps=287.194329,
-                   bound_source="computed in this script on ShareGPT S262144 routing sliced to [:S]"),
+    hw: dict(ep=EP_LAYOUT[hw]["world"], world=EP_LAYOUT[hw]["world"],
+             nodes=EP_LAYOUT[hw]["world"] // EP_LAYOUT[hw]["gpus_per_node"],
+             gpus_per_node=EP_LAYOUT[hw]["gpus_per_node"],
+             bound_source="scripts/weave_bound.py on ShareGPT S262144 routing sliced to [:S]",
+             **WB.describe(hw))
+    for hw in ("SM103", "H20", "MI308X")
 }
 
 
@@ -256,126 +254,46 @@ def load_mi308x_latencies() -> dict:
     return t
 
 
-def mi308x_ep16_bound(idx_all, E: int, K: int, H: int, I: int, S: int) -> dict:
-    """Per-rank roofline of one EP16 cell (2 nodes x 8 GPUs); returns the critical-rank record."""
-    import numpy as np
-
-    spec = HW_SPEC["MI308X"]
-    world, gpn = spec["world"], spec["gpus_per_node"]
-    epr = E // world
-    idx = idx_all[:S].astype(np.int64)
-    assert idx.shape == (S, K) and S % world == 0
-    tpr = S // world
-    owner = np.arange(S) // tpr                      # token -> owning (source) rank
-    owner_node = owner // gpn
-    dst = idx // epr                                  # (token, k) -> destination rank
-    counts = np.bincount(idx.ravel(), minlength=E).reshape(world, epr)
-    p = counts.sum(axis=1)                            # routed (token, expert) pairs per rank
-    t = (counts > 0).sum(axis=1)                      # touched local experts per rank
-    hit = np.zeros((S, world), dtype=bool)            # unique (token, destination rank)
-    hit[np.arange(S)[:, None], dst] = True
-    pairs = np.zeros((S, world), dtype=np.int64)      # (token, destination rank) pair multiplicity
-    np.add.at(pairs, (np.repeat(np.arange(S), K), dst.ravel()), 1)
-
-    disp_b = H + math.ceil(H / 128) * 4               # FP8 token + fp32 per-128 scale
-    comb_b = 2 * H                                    # BF16 expert output
-    rdma_bps = spec["rdma_gbps_per_gpu"] * 1e9
-    xgmi_bps = spec["xgmi_gbps"] * 1e9
-    peak_flops = spec["compute_tflops"] * 1e12
-    hbm_bps = spec["hbm_gbps"] * 1e9
-    ranks = []
-    for r in range(world):
-        node = r // gpn
-        own = owner == r
-        from_other_node = owner_node != node
-        from_same_node_peer = (owner_node == node) & (owner != r)
-        other_node_ranks = [q for q in range(world) if q // gpn != node]
-        same_node_peers = [q for q in range(world) if q // gpn == node and q != r]
-        # inter-node GDA RDMA (per-direction NIC wire peak, rank-pair deduplicated on Dispatch & Combine)
-        rem_uniq_to_r = int(hit[from_other_node, r].sum())
-        own_disp_to_other = int(hit[own][:, other_node_ranks].sum())
-        rdma_rx = rem_uniq_to_r * disp_b + own_disp_to_other * comb_b
-        rdma_tx = own_disp_to_other * disp_b + rem_uniq_to_r * comb_b
-        # intra-node xGMI (same symmetric rank-pair accounting against same-node peers)
-        loc_uniq_to_r = int(hit[from_same_node_peer, r].sum())
-        own_disp_to_peer = int(hit[own][:, same_node_peers].sum())
-        xgmi_rx = loc_uniq_to_r * disp_b + own_disp_to_peer * comb_b
-        xgmi_tx = own_disp_to_peer * disp_b + loc_uniq_to_r * comb_b
-        tc = float(p[r]) * 6.0 * H * I / peak_flops * 1e6
-        tm = float(t[r]) * 3.0 * H * I / hbm_bps * 1e6
-        trd = max(rdma_rx, rdma_tx) / rdma_bps * 1e6
-        txg = max(xgmi_rx, xgmi_tx) / xgmi_bps * 1e6
-        ranks.append(dict(rank=r, recv_pairs=int(p[r]), touched_experts=int(t[r]),
-                          rdma_rx_bytes=rdma_rx, rdma_tx_bytes=rdma_tx, xgmi_rx_bytes=xgmi_rx, xgmi_tx_bytes=xgmi_tx,
-                          T_compute_us=tc, T_memory_us=tm, T_rdma_us=trd, T_xgmi_us=txg,
-                          T_interconnect_us=max(trd, txg), T_rank_us=max(tc, tm, trd, txg)))
-    rc = max(range(world), key=lambda r: ranks[r]["T_rank_us"])
-    c = ranks[rc]
-    trio = [c["T_compute_us"], c["T_memory_us"], c["T_interconnect_us"]]
-    bound = ["compute", "memory", "interconnect"][max(range(3), key=lambda i: trio[i])]
-    return dict(critical_rank=rc, crit_recv_pairs=c["recv_pairs"], max_recv_pairs=int(p.max()),
-                crit_touched_experts=c["touched_experts"],
-                T_compute_us=c["T_compute_us"], T_memory_us=c["T_memory_us"],
-                T_interconnect_us=c["T_interconnect_us"], T_rdma_us=c["T_rdma_us"], T_xgmi_us=c["T_xgmi_us"],
-                interconnect_fabric="rdma" if c["T_rdma_us"] >= c["T_xgmi_us"] else "xgmi",
-                crit_rdma_rx_bytes=c["rdma_rx_bytes"], crit_rdma_tx_bytes=c["rdma_tx_bytes"],
-                crit_xgmi_rx_bytes=c["xgmi_rx_bytes"], crit_xgmi_tx_bytes=c["xgmi_tx_bytes"],
-                T_bound_us=c["T_rank_us"], bound_resource=bound)
-
-
 def rebuild_ledger() -> dict:
     sources = [B300_DIR / "all_systems_30cells.csv", B300_DIR / "b300_30cell_roofline_and_baselines.csv",
                B300_DIR / "final_grid_fi_30pt.json", B300_DIR / "fi30_summary.json",
                H20_DIR / "h20_moe_layer_30cells.csv",
-               ROOT / "results" / "mi308x_ep16_weave_best_30cells.csv", ROOFLINE_CSV]
+               ROOT / "results" / "mi308x_ep16_weave_best_30cells.csv"]
     sources += [ROUTING_DIR / f"{stem}_S262144.pt" for _, stem, *_ in MODEL_SPECS]
     lat = {"SM103": load_sm103_latencies(), "H20": load_h20_latencies(), "MI308X": load_mi308x_latencies()}
-    roof = {}
-    with ROOFLINE_CSV.open(encoding="utf-8", newline="") as fh:
-        for r in csv.DictReader(fh):
-            hw = {"B300": "SM103", "H20": "H20"}.get(r["hardware"])
-            if hw is not None:
-                roof[(hw, r["model"], int(r["S"]))] = r
+    routes = {stem: load_pt(ROUTING_DIR / f"{stem}_S262144.pt")["topk_idx"] for _, stem, *_ in MODEL_SPECS}
     cells = []
     for hw in HW_ORDER:
+        lay = EP_LAYOUT[hw]
         for m, stem, E, K, H, I in MODEL_SPECS:
-            idx_all = load_pt(ROUTING_DIR / f"{stem}_S262144.pt")["topk_idx"] if hw == "MI308X" else None
             for S in S_VALUES:
                 cell = dict(hardware=hw, model=m, S=S, E=E, K=K, H=H, I=I)
-                if hw == "MI308X":
-                    cell.update(mi308x_ep16_bound(idx_all, E, K, H, I, S))
-                else:
-                    r = roof[(hw, m, S)]
-                    assert (int(r["E"]), int(r["K"]), int(r["H"]), int(r["I"])) == (E, K, H, I), (hw, m, S)
-                    cell.update(critical_rank=int(r["critical_rank"]), crit_recv_pairs=int(r["crit_recv_pairs"]),
-                                max_recv_pairs=int(r["max_recv_pairs"]),
-                                crit_touched_experts=int(r["crit_touched_experts"]),
-                                T_compute_us=float(r["T_compute_us"]), T_memory_us=float(r["T_memory_us"]),
-                                T_interconnect_us=float(r["T_interconnect_us"]), T_bound_us=float(r["T_bound_us"]),
-                                bound_resource=r["bound_resource"])
-                    # the roofline CSV carries its own copy of the Weave latency: it must be the Fig. 7 one
-                    assert abs(float(r["weave_latency_us"]) - lat[hw][("Weave", m, S)]) < 5e-3, (hw, m, S)
+                cell.update(WB.cell_bound(routes[stem], hw, E, K, H, I, S, lay["world"], lay["gpus_per_node"],
+                                          dedup=True))
+                nd = WB.cell_bound(routes[stem], hw, E, K, H, I, S, lay["world"], lay["gpus_per_node"], dedup=False)
+                cell["T_bound_nodedup_us"] = nd["T_bound_us"]           # reference only, NOT a lower bound
+                cell["bound_resource_nodedup"] = nd["bound_resource"]
                 cell["latency_us"] = {s: lat[hw][(s, m, S)] for s in DRAW_ORDER[hw] if (s, m, S) in lat[hw]}
                 cells.append(cell)
     ledger = dict(
-        schema="weave.bound_utilization_90cells_3hw.v1",
+        schema="weave.bound_utilization_90cells_3hw.v2",
         figure="docs/figures/weave_bound_utilization_3hw.png",
         metric="util_pct[system] = 100 * T_bound_us / measured_latency_us[system]; "
                "T_bound_us = max over ranks of max(T_compute_us, T_memory_us, T_interconnect_us)",
         identity="util_pct[Weave] / util_pct[fastest baseline] == fastest_baseline_us / weave_us == Fig. 7 speedup",
-        mi308x_bound_model=dict(
-            world=16, nodes=2, gpus_per_node=8, experts_per_rank="E // 16",
-            token_ownership="contiguous S // 16 tokens per rank (rank r owns tokens [r*S/16, (r+1)*S/16))",
-            T_compute_us="p[r] * 6 * H * I / 461.3e12 * 1e6  (p = routed (token, expert) pairs on rank r; dynamic-clock ~1.408 GHz FP8 pipe peak; nominal SKU 398.7T)",
-            T_memory_us="t[r] * 3 * H * I / 3684.0e9 * 1e6  (t = touched local experts, FP8 weights)",
-            dispatch_bytes="disp_b = H + ceil(H/128) * 4", combine_bytes="comb_b = 2 * H",
-            rdma_rx_bytes="rem_uniq_to_r * disp_b + own_disp_to_other * comb_b",
-            rdma_tx_bytes="own_disp_to_other * disp_b + rem_uniq_to_r * comb_b",
-            T_rdma_us="max(rdma_rx_bytes, rdma_tx_bytes) / 25.0e9 * 1e6  (4x 400GbE per 8-GPU node)",
-            T_xgmi_us="max(xgmi_rx_bytes, xgmi_tx_bytes) / 287.194329e9 * 1e6  (same accounting vs same-node peers)",
-            T_interconnect_us="max(T_rdma_us, T_xgmi_us)",
-            definitions="'other' = ranks on the other node; rem_uniq_to_r = unique (token, r) hits from other-node "
-                        "tokens; own_disp_to_other = unique (own token, other-node rank) hits",
+        bound_model=dict(
+            source="scripts/weave_bound.py (same function for all three platforms)",
+            peaks="theoretical only: vendor datasheet or units x max clock x per-clock rate; no measured ceilings",
+            token_ownership="contiguous S // world tokens per rank",
+            T_compute_us="p[r] * 6 * H * I / F_peak",
+            T_memory_us="t[r] * 3 * H * I * w_bytes_per_elem / B_hbm  (touched expert weights only)",
+            interconnect="remote rows only (a token routed to its own rank never crosses a link); "
+                         "one dispatch row and one combine row per (token, destination rank), the minimum "
+                         "any implementation moves; per direction max(tx, rx); NVSwitch platforms: one "
+                         "per-GPU port; MI308X: busiest xGMI GPU-pair link and pooled node NICs",
+            nodedup_reference="T_bound_nodedup_us counts every (token, expert) pair; it is NOT a lower "
+                              "bound (MI308X Weave, which de-duplicates inter-node rows, beats it on "
+                              "Qwen3.5-397B S=16K) and is kept for reference only",
         ),
         hardware=HW_SPEC,
         sources=[dict(path=str(p), sha256=sha256(p)) for p in sources],
