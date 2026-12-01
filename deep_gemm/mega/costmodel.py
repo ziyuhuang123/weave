@@ -1,0 +1,549 @@
+"""Weave measured cost model (v2): hardware constants + per-variant operator costs + per-step routing.
+
+Three inputs, each with a physical meaning and its own measurement:
+
+L0  hardware profile  (once per GPU model; ``deep_gemm/mega/hwprobe.py`` runs ``hwprobe/mb.cu``)
+      B_hbm, per-warp pull bandwidth b_w(q) vs bytes in flight, all-to-all ingress B_in(D SMs, w warps),
+      posted-store egress B_out(K SMs, w warps), cross-GPU flag latency, peer load latency.
+    It fixes the *hardware-determined* knobs directly (no search, no routing):
+      WEAVE_DISPATCH_ACTIVE_SMS  smallest D whose B_in reaches 95 % of the all-SM value (0 = all)
+      WEAVE_REG_PULL_BYTES       smallest q whose N*w*b_w(q) reaches B_in(N, w)
+      WEAVE_SCATTER_OWNER        SM100: epilogue warps are not the MMA issuer -> epilogue_only;
+                                 SM90: the WGMMA math warpgroups run the epilogue scatter -> comm_only
+
+L1  operator profile  (once per kernel build x MoE shape; ``deep_gemm/mega/costmodel_calibrate.py``)
+    For every compiled GEMM-tuple variant v with tile height BM_v the kernel never sub-tiles an
+    expert (csrc/jit_kernels/heuristics/mega_moe.hpp), so one expert with m rows costs
+        g_v(m) = ceil(m / BM_v) * tau_v + m * gamma_v
+      tau_v    us per M tile: one pass over the expert's weights + the BM_v-row MMA (>= W_e / B_hbm)
+      gamma_v  us per routed row: pull + activation traffic + epilogue + scatter of one row
+      T0_v     us per step that does not scale with the work (launch, barriers, tail combine floor)
+    measured on synthetic routings where every active expert gets exactly r rows.
+
+L2  routing  (every step, from the top-k table / the all-reduced expert histogram)
+      per rank j: k_tiles_j(BM) = sum_e ceil(m_e / BM), rows_j = sum_e m_e
+    predicted step time  T_v = T0_v + max_j ( tau_v * k_tiles_j(BM_v) + gamma_v * rows_j )
+    selected variant     argmin_v T_v   (only variants that were compiled + accuracy-checked).
+
+Pure Python, no torch import: usable from the runtime selector, tests and offline analysis.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+HW_SCHEMA = "weave_costmodel_hw/v1"
+OP_SCHEMA = "weave_costmodel_op/v1"
+
+
+# =============================================================================
+# L0: hardware profile
+# =============================================================================
+
+@dataclass
+class HwProfile:
+    hw_id: str
+    family: str                      # blackwell | hopper | cdna3
+    num_sms: int
+    b_hbm_gbps: float                # streaming read, all SMs
+    b_copy_gbps: float               # local HBM->HBM copy, read+write bytes
+    l_peer_us: float                 # dependent peer load (L2-resident source)
+    l_flag_us: float                 # cross-GPU flag one-way (st.release.sys -> ld.acquire.sys)
+    b_w_gbps: Dict[str, float]       # per-warp pull bandwidth keyed by bytes in flight per warp
+    b_in_gbps: Dict[str, List[List[float]]]   # warps/SM -> [[num_sms, GB/s], ...] all-to-all ingress
+    b_out_gbps: Dict[str, List[List[float]]]  # warps/SM -> [[num_sms, GB/s], ...] all-to-all egress
+    source: Dict[str, Any] = field(default_factory=dict)
+
+    # -- curve helpers ----------------------------------------------------------
+    @staticmethod
+    def _interp(curve: Sequence[Sequence[float]], x: float) -> float:
+        pts = sorted((float(a), float(b)) for a, b in curve)
+        if x <= pts[0][0]:
+            return pts[0][1] * x / pts[0][0]
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            if x <= x1:
+                return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+        return pts[-1][1]
+
+    def b_in(self, num_sms: int, warps: int) -> float:
+        return self._interp(self.b_in_gbps[str(warps)], num_sms)
+
+    def b_out(self, num_sms: int, warps: int) -> float:
+        return self._interp(self.b_out_gbps[str(warps)], num_sms)
+
+    def b_w(self, inflight_bytes: int) -> float:
+        keys = sorted(int(k) for k in self.b_w_gbps)
+        best = self.b_w_gbps[str(keys[0])]
+        for k in keys:
+            if k <= inflight_bytes:
+                best = self.b_w_gbps[str(k)]
+        return best
+
+    # -- hardware-determined knobs -------------------------------------------------
+    def dispatch_active_sms(self, warps: int, frac: float = 0.95) -> int:
+        """Smallest D whose all-to-all ingress reaches `frac` of the all-SM value; 0 means all SMs."""
+        full = self.b_in(self.num_sms, warps)
+        pts = sorted(int(a) for a, _ in self.b_in_gbps[str(warps)] if int(a) <= self.num_sms)
+        for d in pts:
+            if self.b_in(d, warps) >= frac * full:
+                return 0 if d >= self.num_sms else d
+        return 0
+
+    def reg_pull_bytes(self, warps: int, legal: Sequence[int] = (1024, 2048, 4096)) -> int:
+        """Smallest register-pull chunk q with N * w * b_w(q) >= B_in(N, w) (q = bytes in flight / warp)."""
+        need = self.b_in(self.num_sms, warps)
+        for q in sorted(legal):
+            if self.num_sms * warps * self.b_w(q) >= need:
+                return q
+        return max(legal)
+
+    def scatter_owner(self) -> str:
+        return "epilogue_only" if self.family == "blackwell" else "comm_only"
+
+    def hardware_env(self, dispatch_warps: int = 4, ep: int = 0) -> Dict[str, str]:
+        """WEAVE_* values fixed by L0 alone (applied to every variant).
+
+        The pull/scatter rules need the peer curves; a single-GPU profile (or ep == 1, where the
+        kernel has no remote traffic) returns {} so the compiled defaults stay in place."""
+        env: Dict[str, str] = {}
+        if ep == 1 or not self.b_in_gbps.get(str(dispatch_warps)):
+            return env
+        d = self.dispatch_active_sms(dispatch_warps)
+        if d:
+            env["WEAVE_DISPATCH_ACTIVE_SMS"] = str(d)
+        if self.family == "blackwell" and self.b_w_gbps:
+            env["WEAVE_REG_PULL_BYTES"] = str(self.reg_pull_bytes(dispatch_warps))
+        if self.scatter_owner() == "comm_only":
+            env["WEAVE_SCATTER_OWNER"] = "comm_only"
+            env["WEAVE_SCATTER_STAGING"] = "smem"
+        return env
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d["schema"] = HW_SCHEMA
+        return d
+
+    @staticmethod
+    def from_dict(d: Dict[str, Any]) -> "HwProfile":
+        if d.get("schema") != HW_SCHEMA:
+            raise ValueError(f"not a {HW_SCHEMA} document")
+        keys = HwProfile.__dataclass_fields__.keys()
+        return HwProfile(**{k: d[k] for k in keys if k in d})
+
+
+# =============================================================================
+# L1: operator profile
+# =============================================================================
+
+def tuple_block_m(cfg: str) -> int:
+    """BM of a WEAVE_GEMM*_CONFIG tuple 'BM[:STORE[:BK[:STAGES[:EPI]]]]'."""
+    return int(str(cfg).split(":")[0])
+
+
+@dataclass
+class Variant:
+    name: str
+    env: Dict[str, str]              # WEAVE_* deltas of this variant (GEMM tuples)
+    block_m: int
+    t0_us: float = 0.0
+    tau_us: float = 0.0              # first M tile of an expert: one weight pass from HBM + BM-row MMA
+    gamma_us: float = 0.0
+    fit: Dict[str, Any] = field(default_factory=dict)   # residual statistics of the calibration fit
+    tau_extra_us: Optional[float] = None  # every further M tile of the same expert (weights partly L2-resident)
+    # v3: GEMM2 may use its own tuple (decoupled envelope) and communication configs are variants too
+    block_m2: Optional[int] = None        # GEMM2 BM (None = same as GEMM1)
+    tau_extra2_us: Optional[float] = None # further GEMM2 tiles when BM2 != BM1 (else folded into tau_extra)
+    pi_us: float = 0.0                    # exposed cost per remote slot received (pull + FC2 write-back)
+    psi_us: float = 0.0                   # exposed cost per unique remote (src rank, token)
+
+    def tau2(self) -> float:
+        return self.tau_us if self.tau_extra_us is None else self.tau_extra_us
+
+    def bm2(self) -> int:
+        return int(self.block_m2 or self.block_m)
+
+    def gemm2_separate(self) -> bool:
+        return self.bm2() != int(self.block_m) and self.tau_extra2_us is not None
+
+    def expert_cost_us(self, m: int) -> float:
+        if m <= 0:
+            return 0.0
+        t = math.ceil(m / self.block_m)
+        return self.tau_us + (t - 1) * self.tau2() + m * self.gamma_us
+
+
+@dataclass
+class OpProfile:
+    hw_id: str
+    model: Dict[str, Any]            # E, K, H, I, shared, mma_type, ep
+    base_env: Dict[str, str]         # L0-determined env shared by every variant
+    variants: List[Variant]
+    method: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return dict(schema=OP_SCHEMA, hw_id=self.hw_id, model=self.model, base_env=self.base_env,
+                    variants=[asdict(v) for v in self.variants], method=self.method)
+
+    @staticmethod
+    def from_dict(d: Dict[str, Any]) -> "OpProfile":
+        if d.get("schema") != OP_SCHEMA:
+            raise ValueError(f"not a {OP_SCHEMA} document")
+        vs = [Variant(**v) for v in d["variants"]]
+        return OpProfile(d["hw_id"], dict(d["model"]), dict(d["base_env"]), vs, dict(d.get("method", {})))
+
+    def variant(self, name: str) -> Variant:
+        for v in self.variants:
+            if v.name == name:
+                return v
+        raise KeyError(name)
+
+    def block_ms(self) -> List[int]:
+        return sorted({int(v.block_m) for v in self.variants} | {v.bm2() for v in self.variants})
+
+
+# =============================================================================
+# L2: routing -> prediction -> selection
+# =============================================================================
+
+def rank_histograms_from_global(hist: Sequence[int], world: int) -> List[List[int]]:
+    """Split a global expert histogram (length E) into per-rank local-expert histograms."""
+    e = len(hist)
+    epr = e // world
+    return [list(map(int, hist[j * epr:(j + 1) * epr])) for j in range(world)]
+
+
+def rank_histograms_from_topk(topk: Sequence[Sequence[int]], num_experts: int, world: int) -> List[List[int]]:
+    hist = [0] * num_experts
+    for row in topk:
+        for x in row:
+            if x >= 0:
+                hist[int(x)] += 1
+    return rank_histograms_from_global(hist, world)
+
+
+@dataclass
+class Prediction:
+    variant: str
+    us: float
+    bottleneck_rank: int
+    k_tiles: int
+    rows: int
+    per_rank_us: List[float]
+
+
+def features_from_hists(rank_hists: Sequence[Sequence[int]], bms: Iterable[int]) -> List[Dict[str, Any]]:
+    bm_list = [int(bm) for bm in bms]
+    features = []
+    for h in rank_hists:
+        features.append({
+            "experts": sum(1 for m in h if m > 0),
+            "rows": sum(int(m) for m in h if m > 0),
+            "k_tiles": {bm: sum(math.ceil(m / bm) for m in h if m > 0) for bm in bm_list},
+        })
+    return features
+
+
+def features_from_topk(topk: Sequence[Sequence[int]], num_experts: int, world: int,
+                       bms: Iterable[int]) -> List[Dict[str, Any]]:
+    """Exact per-rank features of one step from the global (S, K) top-k table: the histogram terms
+    of `features_from_hists` plus r_in (remote slots received) and u_in (unique remote (src, token))."""
+    epr = num_experts // world
+    s = len(topk)
+    tokens = max(1, s // world)
+    hist = [0] * num_experts
+    r_in = [0] * world
+    u_in = [0] * world
+    for t, row in enumerate(topk):
+        src = min(t // tokens, world - 1)
+        hit = set()
+        for x in row:
+            x = int(x)
+            if x < 0:
+                continue
+            hist[x] += 1
+            d = x // epr
+            if d != src:
+                r_in[d] += 1
+                hit.add(d)
+        for d in hit:
+            u_in[d] += 1
+    feats = features_from_hists(rank_histograms_from_global(hist, world), bms)
+    for j, f in enumerate(feats):
+        f["r_in"], f["u_in"] = r_in[j], u_in[j]
+    return feats
+
+
+def _kt(f: Dict[str, Any], bm: int) -> int:
+    k = f["k_tiles"]
+    return int(k[bm] if bm in k else k[str(bm)])     # JSON round trips turn int keys into str
+
+
+def _cost_terms(v: Variant, f: Dict[str, Any]) -> Tuple[float, int, int]:
+    n_act = int(f["experts"])
+    k1 = _kt(f, int(v.block_m))
+    rows = int(f["rows"])
+    c = v.tau_us * n_act + v.tau2() * (k1 - n_act) + v.gamma_us * rows
+    if v.gemm2_separate():
+        c += v.tau_extra2_us * (_kt(f, v.bm2()) - n_act)
+    c += v.pi_us * int(f.get("r_in", 0)) + v.psi_us * int(f.get("u_in", 0))
+    return c, k1, rows
+
+
+def predict_features(v: Variant, feats: Sequence[Dict[str, Any]]) -> Prediction:
+    per = [_cost_terms(v, f) for f in feats]
+    j = max(range(len(per)), key=lambda i: per[i][0])
+    return Prediction(v.name, v.t0_us + per[j][0], j, per[j][1], per[j][2],
+                      [round(v.t0_us + p[0], 3) for p in per])
+
+
+def predict(v: Variant, rank_hists: Sequence[Sequence[int]]) -> Prediction:
+    return predict_features(v, features_from_hists(rank_hists, sorted({int(v.block_m), v.bm2()})))
+
+
+def select_features(profile: OpProfile, feats: Sequence[Dict[str, Any]],
+                    allowed: Optional[Iterable[str]] = None) -> Tuple[Dict[str, str], List[Prediction]]:
+    """Returns (env to launch with, predictions sorted fastest first)."""
+    allow = set(allowed) if allowed is not None else None
+    preds = [predict_features(v, feats) for v in profile.variants if allow is None or v.name in allow]
+    if not preds:
+        raise ValueError("no candidate variant")
+    preds.sort(key=lambda p: p.us)
+    env = dict(profile.base_env)
+    env.update(profile.variant(preds[0].variant).env)
+    return env, preds
+
+
+def select(profile: OpProfile, rank_hists: Sequence[Sequence[int]],
+           allowed: Optional[Iterable[str]] = None) -> Tuple[Dict[str, str], List[Prediction]]:
+    return select_features(profile, features_from_hists(rank_hists, profile.block_ms()), allowed)
+
+
+# =============================================================================
+# L1 fitting (pure Python least squares, used by the calibrator and tests)
+# =============================================================================
+
+def _solve3(a: List[List[float]], b: List[float]) -> List[float]:
+    """Solve the n x n normal equations by Gaussian elimination with partial pivoting."""
+    m = [row[:] + [bb] for row, bb in zip(a, b)]
+    n = len(m)
+    for c in range(n):
+        p = max(range(c, n), key=lambda r: abs(m[r][c]))
+        m[c], m[p] = m[p], m[c]
+        if abs(m[c][c]) < 1e-30:
+            raise ValueError("singular calibration design")
+        for r in range(n):
+            if r != c:
+                f = m[r][c] / m[c][c]
+                for k in range(c, n + 1):
+                    m[r][k] -= f * m[c][k]
+    return [m[i][n] / m[i][i] for i in range(n)]
+
+
+def _wls(rows_x: List[List[float]], ys: List[float]) -> List[float]:
+    n = len(rows_x[0])
+    ata = [[0.0] * n for _ in range(n)]
+    atb = [0.0] * n
+    for x, y in zip(rows_x, ys):
+        w = 1.0 / max(float(y), 1e-6) ** 2          # relative-error weighting
+        for i in range(n):
+            atb[i] += w * x[i] * y
+            for j in range(n):
+                ata[i][j] += w * x[i] * x[j]
+    return _solve3(ata, atb)
+
+
+def fit_variant(points: Sequence[Dict[str, float]]):
+    """Least-squares fit of one variant from calibration points (bottleneck rank).
+
+    Points carry {k_tiles, rows, us} and optionally {experts} (= active experts).  With `experts`
+    the 4-term form T0 + tau*experts + tau_extra*(k_tiles-experts) + gamma*rows is fitted
+    (first tile of an expert streams its weights from HBM, further tiles of the same expert find
+    them partly in L2); without it the 3-term form T0 + tau*k_tiles + gamma*rows.
+    Relative-error weighting so small-S points count as much as large-S points.
+    Returns (t0, tau, gamma, stats) or, for the 4-term form, (t0, tau, gamma, stats, tau_extra).
+    """
+    ys = [float(p["us"]) for p in points]
+    four = all("experts" in p for p in points)
+    if four:
+        xs = [[1.0, float(p["experts"]), float(p["k_tiles"] - p["experts"]), float(p["rows"])] for p in points]
+        t0, tau, tau_x, gamma = _wls(xs, ys)
+        pred = [t0 + tau * x[1] + tau_x * x[2] + gamma * x[3] for x in xs]
+    else:
+        xs = [[1.0, float(p["k_tiles"]), float(p["rows"])] for p in points]
+        t0, tau, gamma = _wls(xs, ys)
+        pred = [t0 + tau * x[1] + gamma * x[2] for x in xs]
+    rel = [(a - b) / b for a, b in zip(pred, ys)]
+    stats = dict(n=len(points), rms_rel=math.sqrt(sum(r * r for r in rel) / len(rel)),
+                 max_abs_rel=max(abs(r) for r in rel), form="4term" if four else "3term")
+    return (t0, tau, gamma, stats, tau_x) if four else (t0, tau, gamma, stats)
+
+
+def refit_profile(profile: "OpProfile", four_term: bool = True) -> "OpProfile":
+    """Refit every variant from the calibration points stored in profile.method['points']."""
+    pts = profile.method.get("points") or []
+    for v in profile.variants:
+        fpts = []
+        for m in pts:
+            if v.name not in m["us"]:
+                continue
+            kt = m["a"] * -(-m["r"] // v.block_m)
+            p = dict(k_tiles=kt, rows=m["a"] * m["r"], us=m["us"][v.name])
+            if four_term:
+                p["experts"] = m["a"]
+            fpts.append(p)
+        res = fit_variant(fpts)
+        v.t0_us, v.tau_us, v.gamma_us, v.fit = round(res[0], 3), round(res[1], 5), round(res[2], 6), res[3]
+        v.tau_extra_us = round(res[4], 5) if len(res) > 4 else None
+    return profile
+
+
+# =============================================================================
+# Calibration routings: every active expert receives exactly r rows
+# =============================================================================
+
+def grid_topk(num_experts: int, num_topk: int, world: int, active_per_rank: int, rows_per_expert: int):
+    """Deterministic (S, K) top-k table: `active_per_rank` experts on every rank, each hit exactly
+    `rows_per_expert` times; each token's K experts are distinct and spread over all ranks.
+
+    Returns (topk rows as Python lists, S).  Requires active_per_rank*world*rows % (K*world) == 0.
+    """
+    epr = num_experts // world
+    assert 0 < active_per_rank <= epr
+    order = [j * epr + i for i in range(active_per_rank) for j in range(world)]  # rank-interleaved
+    a = len(order)
+    assert a >= num_topk, "need at least K active experts"
+    slots = a * rows_per_expert
+    assert slots % (num_topk * world) == 0, "rows/active choice does not give S % world == 0"
+    s = slots // num_topk
+    seq = [order[i % a] for i in range(slots)]
+    topk = [seq[t * num_topk:(t + 1) * num_topk] for t in range(s)]
+    for row in topk:
+        assert len(set(row)) == num_topk
+    return topk, s
+
+
+def grid_topk_comm(num_experts: int, num_topk: int, world: int, active_per_rank: int,
+                   tokens_per_rank: int, k_remote: int):
+    """Calibration routing with controlled communication: every token sends exactly `k_remote` of its
+    K slots to other ranks (round-robin over them) and the rest to its own rank; every rank's
+    `active_per_rank` experts receive (almost) equal row counts.  Per rank: rows = T*K,
+    r_in = T*k_remote, u_in = T * #distinct remote ranks hit.  Returns (topk rows, S)."""
+    epr = num_experts // world
+    a, k, kr, t_r = int(active_per_rank), int(num_topk), int(k_remote), int(tokens_per_rank)
+    assert 0 < a <= epr and 0 <= kr <= k and (world > 1 or kr == 0)
+    assert k - kr <= a and (kr == 0 or -(-kr // max(1, world - 1)) <= a), "too few active experts"
+    act = [[j * epr + i for i in range(a)] for j in range(world)]
+    cur_local = [0] * world
+    cur_remote = [0] * world
+    topk = []
+    for src in range(world):
+        others = [d for d in range(world) if d != src]
+        for t in range(t_r):
+            row = []
+            for _ in range(k - kr):
+                row.append(act[src][cur_local[src] % a]); cur_local[src] += 1
+            for i in range(kr):
+                d = others[(t + i) % len(others)]
+                row.append(act[d][cur_remote[d] % a]); cur_remote[d] += 1
+            assert len(set(row)) == k, "duplicate expert in a row"
+            topk.append(row)
+    return topk, world * t_r
+
+
+def fit_variant_features(points: Sequence[Dict[str, Any]], block_m: int, block_m2: Optional[int] = None,
+                         tol: float = 1e-6) -> Dict[str, Any]:
+    """Weighted least squares of the v3 cost form from calibration points {feat: <bottleneck-rank
+    features>, us: float}.  Columns that are all zero or numerically collinear with earlier ones are
+    dropped (their coefficient is 0 and they are reported in `dropped`)."""
+    bm1 = int(block_m)
+    bm2 = int(block_m2 or block_m)
+    names = ["t0", "tau", "tau_x1", "tau_x2", "gamma", "pi", "psi"]
+
+    def cols(f):
+        e = float(f["experts"])
+        return [1.0, e, _kt(f, bm1) - e, (_kt(f, bm2) - e) if bm2 != bm1 else 0.0, float(f["rows"]),
+                float(f.get("r_in", 0)), float(f.get("u_in", 0))]
+
+    xs = [cols(p["feat"]) for p in points]
+    ys = [float(p["us"]) for p in points]
+    w = [1.0 / max(y, 1e-6) for y in ys]
+    # greedy Gram-Schmidt in the weighted space to keep a well-conditioned column subset
+    keep, basis = [], []
+    for c in range(len(names)):
+        v = [xs[i][c] * w[i] for i in range(len(xs))]
+        nv = math.sqrt(sum(x * x for x in v))
+        if nv == 0.0:
+            continue
+        r = v[:]
+        for b in basis:
+            d = sum(x * y for x, y in zip(r, b))
+            r = [x - d * y for x, y in zip(r, b)]
+        nr = math.sqrt(sum(x * x for x in r))
+        if nr <= tol * nv:
+            continue
+        keep.append(c)
+        basis.append([x / nr for x in r])
+    coef = dict.fromkeys(names, 0.0)
+    sol = _wls([[x[c] for c in keep] for x in xs], ys)
+    for c, s in zip(keep, sol):
+        coef[names[c]] = s
+    pred = [sum(coef[names[c]] * x[c] for c in range(len(names))) for x in xs]
+    rel = [(a - b) / b for a, b in zip(pred, ys)]
+    coef["dropped"] = [names[c] for c in range(len(names)) if c not in keep]
+    coef["stats"] = dict(n=len(points), rms_rel=math.sqrt(sum(r * r for r in rel) / len(rel)),
+                         max_abs_rel=max(abs(r) for r in rel), form="v3")
+    return coef
+
+
+def apply_fit(v: Variant, coef: Dict[str, Any]) -> Variant:
+    v.t0_us, v.tau_us, v.gamma_us = round(coef["t0"], 3), round(coef["tau"], 5), round(coef["gamma"], 6)
+    v.tau_extra_us = round(coef["tau_x1"], 5)
+    v.tau_extra2_us = round(coef["tau_x2"], 5) if v.bm2() != int(v.block_m) else None
+    v.pi_us, v.psi_us = round(coef["pi"], 7), round(coef["psi"], 7)
+    v.fit = dict(coef["stats"], dropped=coef["dropped"])
+    return v
+
+
+# =============================================================================
+# Profile files
+# =============================================================================
+
+def default_dir() -> Path:
+    d = os.environ.get("WEAVE_COSTMODEL_DIR")
+    return Path(d).expanduser() if d else Path.home() / ".deep_gemm" / "weave_costmodel"
+
+
+def model_key(e: int, k: int, h: int, i: int, shared: int, mma: str) -> str:
+    return f"E{int(e)}_K{int(k)}_H{int(h)}_I{int(i)}_S{int(shared)}_{mma}"
+
+
+def op_profile_path(hw_id: str, e: int, k: int, h: int, i: int, shared: int, mma: str) -> Path:
+    f = os.environ.get("WEAVE_COSTMODEL_FILE")
+    if f:
+        return Path(f).expanduser()
+    return default_dir() / f"op__{hw_id}__{model_key(e, k, h, i, shared, mma)}.json"
+
+
+def hw_profile_path(hw_id: str) -> Path:
+    return default_dir() / f"hw__{hw_id}.json"
+
+
+def save_json(doc: Dict[str, Any], path: os.PathLike) -> Path:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + f".tmp{os.getpid()}")
+    tmp.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+    return p
+
+
+def load_op_profile(path: os.PathLike) -> OpProfile:
+    return OpProfile.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def load_hw_profile(path: os.PathLike) -> HwProfile:
+    return HwProfile.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))

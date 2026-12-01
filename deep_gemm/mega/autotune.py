@@ -61,6 +61,16 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+if __package__:
+    from . import costmodel
+else:
+    import importlib.util
+    _cm_spec = importlib.util.spec_from_file_location(
+        "_weave_autotune_costmodel", Path(__file__).with_name("costmodel.py"))
+    costmodel = importlib.util.module_from_spec(_cm_spec)
+    sys.modules[_cm_spec.name] = costmodel
+    _cm_spec.loader.exec_module(costmodel)
+
 SCHEMA = "weave_autotune/v1"
 TOOL_VERSION = "1.0"
 DEFAULT_S_BUCKETS: Tuple[int, ...] = (16, 128, 512, 1024, 4096, 8192, 16384)
@@ -92,6 +102,8 @@ _NON_TUNING_ENV: frozenset = frozenset({
     "WEAVE_PRECISION_MODE", "WEAVE_KNOB_PRECISION_MODE",
     "WEAVE_AUTOTUNE", "WEAVE_AUTOTUNE_DIR", "WEAVE_AUTOTUNE_FILE",
     "WEAVE_AUTOTUNE_ROUTING", "WEAVE_AUTOTUNE_VERBOSE", "WEAVE_REPO_ROOT",
+    "WEAVE_COSTMODEL", "WEAVE_COSTMODEL_DIR", "WEAVE_COSTMODEL_FILE",
+    "WEAVE_COSTMODEL_ASYNC_PREV", "WEAVE_COSTMODEL_SYNC",
 })
 
 SCATTER_EPI = {"WEAVE_SCATTER_OWNER": "epilogue_only", "WEAVE_SCATTER_STAGING": "reg_2stage"}
@@ -293,7 +305,11 @@ def coknob_variants(family: str, hw: HardwareFingerprint, s_global: int,
         out.append(("warps", "scatter_warps_8", {"WEAVE_SCATTER_WARPS": "8", "WEAVE_V_HEAD": "0"}))
         out.append(("scatter", "scatter_epilogue", {"WEAVE_SCATTER_OWNER": "epilogue_only"}))
         out.append(("sms", "dispatch_cus_0.6", {"WEAVE_DISPATCH_ACTIVE_SMS": str(sm_fraction(0.6, hw))}))
-        out.append(("pull", "reg_pull_8192", {"WEAVE_REG_PULL_BYTES": "8192"}))
+        if hw.ep >= 16:
+            out.append(("pull", "reg_pull_8192", {"WEAVE_REG_PULL_BYTES": "8192"}))
+        else:
+            out.append(("pull", "reg_pull_4096", {"WEAVE_REG_PULL_BYTES": "4096"}))
+            out.append(("pull", "reg_pull_2048", {"WEAVE_REG_PULL_BYTES": "2048"}))
         return out
     raise ValueError(f"unsupported architecture family {family!r}")
 
@@ -306,17 +322,18 @@ def cold_start_env(family: Optional[str], hw: Optional[HardwareFingerprint] = No
     tuple and all-SM dispatch, so nothing is injected.  Hopper: comm-owned
     scatter through the SMEM ring is the configuration every measured SM90
     winner shares, so it is the family default.  CDNA3: 0-8 pure compute waves
-    for small decode S <= 128 and 4-4 comm/compute split with 8192B wave64
-    register pull for S > 128.
+    for small decode S <= 128 and 4-4 comm/compute split with 8192B (EP>=16) or
+    4096B (EP<=8, the ep8/build_one.sh maximum) wave64 register pull for S > 128.
     """
     if family == "hopper":
         return dict(SCATTER_COMM)
     if family == "cdna3":
+        rp = "8192" if (hw is not None and hw.ep >= 16) else "4096"
         return {
             "WEAVE_CU_WAVE_SPLIT": "0-8" if (0 < s_global <= 128) else "4-4",
             "WEAVE_SCATTER_OWNER": "comm_only",
             "WEAVE_SCATTER_STAGING": "reg_2stage",
-            "WEAVE_REG_PULL_BYTES": "8192",
+            "WEAVE_REG_PULL_BYTES": rp,
             "WEAVE_DEDUP_MODE": "1",
         }
     return {}
@@ -354,7 +371,7 @@ def normalize_env(env: Dict[str, Any]) -> Dict[str, str]:
     return out
 
 
-def static_legal(env: Dict[str, str], family: str) -> Optional[str]:
+def static_legal(env: Dict[str, str], family: str, ep: Optional[int] = None) -> Optional[str]:
     """Python mirror of the host DG_HOST_ASSERTs that are cheap to check up front.
 
     Returns a reason string when the env is certainly rejected by the host.
@@ -367,7 +384,8 @@ def static_legal(env: Dict[str, str], family: str) -> Optional[str]:
     if int(env.get("WEAVE_SCATTER_ACTIVE_SMS", "0") or 0) > 0 and owner in ("epilogue_only", "0"):
         return "scatter SM throttle requires comm_only owner"
     rp = int(env.get("WEAVE_REG_PULL_BYTES", "0") or 0)
-    legal_rp = (0, 1024, 2048, 4096, 8192) if family == "cdna3" else (0, 1024, 2048, 4096)
+    allow_8192 = family == "cdna3" and (ep is None or int(ep) >= 16)
+    legal_rp = (0, 1024, 2048, 4096, 8192) if allow_8192 else (0, 1024, 2048, 4096)
     if rp not in legal_rp:
         return "illegal WEAVE_REG_PULL_BYTES"
     for k in ("WEAVE_DISPATCH_WARPS", "WEAVE_SCATTER_WARPS"):
@@ -643,10 +661,19 @@ def manual_env_keys(environ: Optional[Dict[str, str]] = None) -> List[str]:
 @dataclass
 class Selection:
     env: Dict[str, str]
-    source: str                 # manual | disabled | profile | cold_start | unsupported
+    source: str                 # manual | disabled | costmodel | profile | cold_start | unsupported
     bucket_s: Optional[int] = None
     rules_fired: List[str] = field(default_factory=list)
     profile_path: Optional[str] = None
+    variant: Optional[str] = None
+    predicted_us: Optional[float] = None
+    features_age: Optional[int] = 0
+
+
+@dataclass
+class _FeatureResult:
+    features: Optional[List[Dict[str, Any]]]
+    age: Optional[int]
 
 
 class RuntimeSelector:
@@ -655,15 +682,19 @@ class RuntimeSelector:
     def __init__(self):
         self._lock = threading.Lock()
         self._profiles: Dict[Tuple, Optional[Dict[str, Any]]] = {}
+        self._cm_profiles: Dict[Tuple, Optional[costmodel.OpProfile]] = {}
+        self._cm_selections: Dict[Tuple, Selection] = {}
         self._fingerprints: Dict[Tuple[int, int], HardwareFingerprint] = {}
-        self._stats_cache: Dict[Tuple, Tuple[int, RoutingStats]] = {}
-        self._sticky: Dict[Tuple, Tuple[Dict[str, str], List[str]]] = {}
+        self._stats_cache: Dict[Tuple, Tuple[int, Any]] = {}
+        self._sticky: Dict[Tuple, Tuple[Dict[str, str], List[Any]]] = {}
         self._fast: Dict[Tuple, Selection] = {}
         self.last: Optional[Selection] = None
 
     def clear(self):
         with self._lock:
             self._profiles.clear()
+            self._cm_profiles.clear()
+            self._cm_selections.clear()
             self._fingerprints.clear()
             self._stats_cache.clear()
             self._sticky.clear()
@@ -705,10 +736,37 @@ class RuntimeSelector:
             self._profiles[key] = doc
         return doc, (str(path) if doc else None)
 
+    def _costmodel_profile(self, hw: HardwareFingerprint, mk: Tuple) -> Tuple[Optional[costmodel.OpProfile], Optional[str]]:
+        key = (hw, mk, os.environ.get("WEAVE_COSTMODEL_FILE"), os.environ.get("WEAVE_COSTMODEL_DIR"))
+        if key in self._cm_profiles:
+            prof = self._cm_profiles[key]
+            return prof, (getattr(prof, "_cached_path", None) if prof is not None else None)
+        path = costmodel.op_profile_path(hw.hw_id, *mk)
+        prof = None
+        if path.is_file():
+            try:
+                candidate = costmodel.load_op_profile(path)
+                m = candidate.model
+                same_model = (int(m["E"]), int(m["K"]), int(m["H"]), int(m["I"]), int(m.get("shared", 0)),
+                              str(m["mma_type"])) == tuple(mk)
+                if candidate.hw_id != hw.hw_id or not same_model:
+                    _warn_once(f"Weave cost-model profile {path} was calibrated for {candidate.hw_id} / {m}, "
+                               f"not {hw.hw_id} / {mk}; ignoring it")
+                else:
+                    candidate._cached_path = str(path)
+                    candidate._cached_block_ms = tuple(candidate.block_ms())
+                    prof = candidate
+            except Exception as exc:  # a broken profile never breaks a launch
+                _warn_once(f"Weave cost-model profile {path} unusable ({exc}); ignoring it")
+        with self._lock:
+            self._cm_profiles[key] = prof
+        return prof, (str(path) if prof else None)
+
     # -- per call -------------------------------------------------------------
     def select(self, *, ep: int, device: int, num_experts: int, num_topk: int, hidden: int,
                intermediate_hidden: int, num_shared_experts: int, mma_type: str, s_global: int,
-               stats_fn=None, buffer_key=None, capturing: bool = False) -> Selection:
+               stats_fn=None, hist_fn=None, feat_fn=None, buffer_key=None, capturing: bool = False,
+               version: int = 0, async_features: bool = False) -> Selection:
         if os.environ.get("WEAVE_AUTOTUNE", "1").strip().lower() in ("0", "off", "false", "no"):
             sel = Selection({}, "disabled")
             self.last = sel
@@ -722,6 +780,58 @@ class RuntimeSelector:
               int(num_shared_experts), str(mma_type))
         fast_key = (device, ep, mk, int(s_global), buffer_key)
         hw = self.fingerprint(ep, device)
+        if os.environ.get("WEAVE_COSTMODEL", "1").strip().lower() not in ("0", "off", "false", "no"):
+            prof, cm_path = self._costmodel_profile(hw, mk)
+            if prof is not None:
+                sticky_key = ("cm", buffer_key, int(s_global))
+                if not capturing and feat_fn is not None:
+                    cache_key = (buffer_key, int(s_global), int(version))
+                    sel = None if async_features else self._cm_selections.get(cache_key)
+                    if sel is None:
+                        bms = getattr(prof, "_cached_block_ms", None) or tuple(prof.block_ms())
+                        result = feat_fn(bms)
+                        if isinstance(result, _FeatureResult):
+                            feats, features_age = result.features, result.age
+                        else:
+                            feats, features_age = result, 0
+                        if feats is not None:
+                            env, preds = costmodel.select_features(prof, feats)
+                        else:
+                            cached = self._sticky.get(sticky_key)
+                            if cached is not None:
+                                env, preds = cached
+                            else:
+                                rows = int(round(int(s_global) * mk[1] / mk[0]))
+                                hists = [[rows] * (mk[0] // hw.ep) for _ in range(hw.ep)]
+                                env, preds = costmodel.select(prof, hists)
+                        sel = Selection(env, "costmodel", None, [], cm_path,
+                                        variant=preds[0].variant, predicted_us=preds[0].us,
+                                        features_age=features_age)
+                        with self._lock:
+                            if feats is not None:
+                                self._sticky[sticky_key] = (env, preds)
+                            if not async_features:
+                                if len(self._cm_selections) >= 256:
+                                    self._cm_selections.pop(next(iter(self._cm_selections)), None)
+                                self._cm_selections[cache_key] = sel
+                    self.last = sel
+                    return sel
+                if not capturing and hist_fn is not None:
+                    env, preds = costmodel.select(prof, hist_fn())
+                    with self._lock:
+                        self._sticky[sticky_key] = (env, preds)
+                else:
+                    cached = self._sticky.get(sticky_key)
+                    if cached is not None:
+                        env, preds = cached
+                    else:
+                        rows = int(round(int(s_global) * mk[1] / mk[0]))
+                        hists = [[rows] * (mk[0] // hw.ep) for _ in range(hw.ep)]
+                        env, preds = costmodel.select(prof, hists)
+                sel = Selection(env, "costmodel", None, [], cm_path,
+                                variant=preds[0].variant, predicted_us=preds[0].us)
+                self.last = sel
+                return sel
         doc, path = self.profile_for(hw, mk)
         if doc is None:
             fam = hw.family
@@ -793,6 +903,164 @@ def scoped_env(env: Dict[str, str]):
                     os.environ[k] = old
 
 
+def _gpu_rank_histograms(sym_buffer, num_tokens: int) -> List[List[int]]:
+    import torch
+    import torch.distributed as dist
+    group = sym_buffer.group
+    world = group.size()
+    ti = sym_buffer.topk_idx[:num_tokens].to(torch.int64)
+    hist = torch.bincount(ti[ti >= 0], minlength=int(sym_buffer.num_experts))
+    if world > 1:
+        dist.all_reduce(hist, op=dist.ReduceOp.SUM, group=group)
+    return costmodel.rank_histograms_from_global(hist.tolist(), world)
+
+
+def _unpack_feature_rows(values: Sequence[Sequence[int]], bm_list: Tuple[int, ...],
+                         has_comm: bool) -> List[Dict[str, Any]]:
+    n_bm = len(bm_list)
+    if has_comm:
+        return [dict(experts=int(row[0]), rows=int(row[1]),
+                     k_tiles={bm: int(row[i + 2]) for i, bm in enumerate(bm_list)},
+                     r_in=int(row[2 + n_bm]), u_in=int(row[3 + n_bm]))
+                for row in values]
+    return [dict(experts=int(row[0]), rows=int(row[1]),
+                 k_tiles={bm: int(row[i + 2]) for i, bm in enumerate(bm_list)},
+                 r_in=0, u_in=0)
+            for row in values]
+
+
+def _gpu_routing_features_tensor(sym_buffer, num_tokens: int, bm_list: Tuple[int, ...]):
+    """Build the `(world, 2 + len(bm_list) [+ 2])` int32 feature matrix on device.
+
+    Uses fixed-size `scatter_add_` (avoiding `torch.bincount`'s internal min/max CPU sync),
+    folds `(experts, rows, k_tiles)` into one `(h + offset) // div` reduction via divisors
+    `(2^29, 1, *bm_list)`, and when `world > 1` folds `r_in` and `u_in` into the same single
+    `dist.all_reduce(..., ReduceOp.SUM)`."""
+    import torch
+    import torch.distributed as dist
+    group = sym_buffer.group
+    world = int(group.size())
+    E = int(sym_buffer.num_experts)
+    epr = E // world
+    ti = sym_buffer.topk_idx[:num_tokens]
+    dev = ti.device
+    ti_dtype = getattr(ti, "dtype", None)
+    rank = int(group.rank()) if hasattr(group, "rank") else 0
+
+    cache = getattr(sym_buffer, "_weave_costmodel_bm_cache", None)
+    if cache is None:
+        cache = {}
+        sym_buffer._weave_costmodel_bm_cache = cache
+
+    idx_base = ti.reshape(-1)
+    if ti_dtype is not None and ti_dtype != torch.int64:
+        idx_base = idx_base.to(torch.int64)
+    idx = (idx_base + 1).clamp_(0, E)
+    numel = idx.numel()
+
+    buf_key = ("hist", E, dev)
+    hist_entry = cache.get(buf_key)
+    if hist_entry is None or hist_entry[1].numel() < numel:
+        hist_buf = hist_entry[0] if hist_entry is not None else torch.zeros(E + 1, dtype=torch.int32, device=dev)
+        ones = torch.ones(numel, dtype=torch.int32, device=dev)
+        hist_entry = (hist_buf, ones)
+        cache[buf_key] = hist_entry
+    hist_buf, ones = hist_entry
+    hist_buf.zero_()
+    hist_buf.scatter_add_(0, idx, ones[:numel])
+    hist_local = hist_buf[1:]
+
+    bm_key = ("bm", bm_list, dev)
+    bm_entry = cache.get(bm_key)
+    if bm_entry is None:
+        divs = (1 << 29, 1) + bm_list
+        bm_div = torch.tensor(divs, dtype=torch.int32, device=dev).view(1, 1, len(divs))
+        bm_entry = (bm_div - 1, bm_div)
+        cache[bm_key] = bm_entry
+    bm_offset, bm_div = bm_entry
+
+    if world > 1:
+        rk_key = ("rk", world, rank, ti_dtype, dev)
+        rk_entry = cache.get(rk_key)
+        if rk_entry is None:
+            rmask = [1] * world
+            rmask[rank] = 0
+            remote_mask = torch.tensor(rmask, dtype=torch.int32, device=dev)
+            rns = list(range(world))
+            rns[rank] = -2
+            ranks_not_self = torch.tensor(rns, dtype=ti_dtype or torch.int64, device=dev).view(1, 1, world)
+            rk_entry = (remote_mask, ranks_not_self)
+            cache[rk_key] = rk_entry
+        remote_mask, ranks_not_self = rk_entry
+        r_local = hist_local.view(world, epr).sum(1, dtype=torch.int32) * remote_mask
+        dst = ti.clamp_min(-1) // epr
+        u_local = (dst.unsqueeze(-1) == ranks_not_self).any(1).sum(0, dtype=torch.int32)
+        vec = torch.cat([hist_local, r_local, u_local])
+        dist.all_reduce(vec, op=dist.ReduceOp.SUM, group=group)
+        h = vec[:E].view(world, epr)
+        agg = ((h.unsqueeze(-1) + bm_offset) // bm_div).sum(1, dtype=torch.int32)
+        ru = vec[E:].view(2, world).t()
+        return torch.cat([agg, ru], dim=-1), True
+
+    h = hist_local.view(1, epr)
+    return ((h.unsqueeze(-1) + bm_offset) // bm_div).sum(1, dtype=torch.int32), False
+
+
+def _gpu_routing_features(sym_buffer, num_tokens: int, bms: Iterable[int]) -> List[Dict[str, Any]]:
+    world = int(sym_buffer.group.size())
+    bm_list = tuple(int(bm) for bm in bms)
+    if num_tokens <= 0:
+        z = {bm: 0 for bm in bm_list}
+        return [dict(experts=0, rows=0, k_tiles=dict(z), r_in=0, u_in=0) for _ in range(world)]
+    mat, has_comm = _gpu_routing_features_tensor(sym_buffer, num_tokens, bm_list)
+    return _unpack_feature_rows(mat.tolist(), bm_list, has_comm)
+
+
+def _gpu_routing_features_zero_sync(sym_buffer, num_tokens: int,
+                                    bm_list: Tuple[int, ...]) -> _FeatureResult:
+    """Enqueue this step's features and return the newest completed feature set without waiting."""
+    import torch
+    state = getattr(sym_buffer, "_weave_costmodel_async_state", None)
+    if state is None:
+        state = dict(step=0, pending=[], free=[], last=None)
+        sym_buffer._weave_costmodel_async_state = state
+    step = state["step"]
+    state["step"] = step + 1
+
+    mat, has_comm = _gpu_routing_features_tensor(sym_buffer, num_tokens, bm_list)
+    slot = None
+    for i, candidate in enumerate(state["free"]):
+        if candidate["cpu"].shape == mat.shape:
+            slot = state["free"].pop(i)
+            break
+    if slot is None:
+        slot = dict(cpu=torch.empty(mat.shape, dtype=torch.int32, device="cpu", pin_memory=True),
+                    event=torch.cuda.Event())
+    slot.update(bms=bm_list, has_comm=has_comm, step=step)
+    slot["cpu"].copy_(mat, non_blocking=True)
+    slot["event"].record()
+    state["pending"].append(slot)
+
+    ready = None
+    pending = []
+    for entry in reversed(state["pending"]):
+        if not entry["event"].query():
+            pending.append(entry)
+            continue
+        if ready is None and entry["bms"] == bm_list:
+            feats = _unpack_feature_rows(entry["cpu"].numpy(), entry["bms"], entry["has_comm"])
+            ready = (entry["step"], feats)
+        state["free"].append(entry)
+    state["pending"] = list(reversed(pending))
+    if ready is not None:
+        state["last"] = (ready[0], bm_list, ready[1])
+
+    last = state["last"]
+    if last is not None and last[1] == bm_list:
+        return _FeatureResult(last[2], step - last[0])
+    return _FeatureResult(None, None)
+
+
 def _gpu_routing_stats(sym_buffer, num_tokens: int, bm2: int) -> RoutingStats:
     """Rank-consistent receiver-side routing statistics (one SUM all-reduce + one sync).
 
@@ -846,7 +1114,12 @@ def select_launch_env(sym_buffer, y, mma_type: str, routing_stats=None,
     capturing = bool(torch.cuda.is_current_stream_capturing())
 
     stats_fn = None
-    if routing_stats is not None:
+    hist_fn = None
+    feat_fn = None
+    if isinstance(routing_stats, dict) and "rank_hists" in routing_stats:
+        hists = routing_stats["rank_hists"]
+        hist_fn = lambda: hists  # noqa: E731
+    elif routing_stats is not None:
         rs = routing_stats if isinstance(routing_stats, RoutingStats) else RoutingStats.from_dict(routing_stats)
         stats_fn = lambda _bm2: rs  # noqa: E731
     elif not capturing:
@@ -861,11 +1134,30 @@ def select_launch_env(sym_buffer, y, mma_type: str, routing_stats=None,
             _SELECTOR._stats_cache[_key + (bm2,)] = (ver, st)
             return st
 
+    sync_features = os.environ.get("WEAVE_COSTMODEL_SYNC", "0").strip().lower() in ("1", "true", "yes", "on")
+    if hist_fn is None and not capturing:
+        def feat_fn(bms):
+            bm_tuple = bms if isinstance(bms, tuple) else tuple(int(bm) for bm in bms)
+            if not sync_features:
+                return _gpu_routing_features_zero_sync(sym_buffer, tokens, bm_tuple)
+            ver = int(getattr(sym_buffer.topk_idx, "_version", 0))
+            key = (id(sym_buffer), tokens, ver, bm_tuple)
+            hit = _SELECTOR._stats_cache.get(key)
+            if hit is not None:
+                return hit[1]
+            feats = _gpu_routing_features(sym_buffer, tokens, bm_tuple)
+            if len(_SELECTOR._stats_cache) >= 256:
+                _SELECTOR._stats_cache.pop(next(iter(_SELECTOR._stats_cache)), None)
+            _SELECTOR._stats_cache[key] = (ver, feats)
+            return feats
+
     return _SELECTOR.select(
         ep=ep, device=device, num_experts=int(sym_buffer.num_experts), num_topk=int(sym_buffer.num_topk),
         hidden=int(sym_buffer.hidden), intermediate_hidden=int(sym_buffer.intermediate_hidden),
         num_shared_experts=int(getattr(sym_buffer, "num_shared_experts", 0) or 0), mma_type=mma_type,
-        s_global=s_global, stats_fn=stats_fn, buffer_key=id(sym_buffer), capturing=capturing)
+        s_global=s_global, stats_fn=stats_fn, hist_fn=hist_fn, feat_fn=feat_fn, buffer_key=id(sym_buffer),
+        capturing=capturing, version=int(getattr(sym_buffer.topk_idx, "_version", 0)),
+        async_features=not sync_features)
 
 
 # =============================================================================
@@ -1333,7 +1625,7 @@ class Calibrator:
 
     # -- guarded evaluation -----------------------------------------------------
     def _compile_ok(self, env: Dict[str, str]) -> Tuple[bool, str]:
-        reason = static_legal(env, self.family)
+        reason = static_legal(env, self.family, ep=self.world)
         if reason:
             return False, f"static: {reason}"
         ok, msg = 1.0, ""
@@ -1809,6 +2101,8 @@ MODEL_PRESETS = {
     "qwen3.5-35b": (256, 8, 2048, 512),
     "qwen3.5-122b": (256, 8, 3072, 1024),
     "qwen3.5-397b": (512, 10, 4096, 1024),
+    "minimax-m3": (128, 4, 6144, 3072),
+    "dskv4-flash": (256, 6, 4096, 2048),
 }
 
 
@@ -1841,7 +2135,7 @@ def precompile_plan(hw: HardwareFingerprint, num_experts: int, num_topk: int,
             envs += [{**b, **d} for _, _, d in coknob_variants(fam, hw, s, b)]
         for env in envs:
             key = (s, env_key(env))
-            if key not in seen and static_legal(env, fam) is None:
+            if key not in seen and static_legal(env, fam, ep=w) is None:
                 seen.add(key)
                 cells.append(dict(S=s, env=env))
     return cells
