@@ -5,7 +5,7 @@
 # -----------------------------------------------------------------------------
 set -euo pipefail
 
-SRC_ROOT="${WEAVE_UNIFIED_ROOT:-$HOME/work/weave_unified_cpp}"
+SRC_ROOT="${WEAVE_UNIFIED_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 RUN_ROOT="${WEAVE_RUN_ROOT:-$HOME/weave_example_runs/mi308x_ep16_s128}"
 PROFILE_LEVEL="${PROFILE_LEVEL:-0}"
 

@@ -20,8 +20,6 @@ or, inside an already-initialised process group,
   3. Staged search per bucket (GEMM tuple -> one co-knob at a time -> combine ->
      second GEMM tuple), each step a paired palindromic ABBA comparison against
      the current incumbent, slowest rank per window.
-  4. Break-even probes for the four runtime rules (dedup, comm-owned scatter,
-     skewed-routing spatial tier, ready-group size).
   The result is one JSON profile per (hardware, EP, model shape, precision):
     ~/.deep_gemm/weave_autotune/{hw_id}__E{E}_K{K}_H{H}_I{I}_S{shared}_{mma}.json
   (override the directory with WEAVE_AUTOTUNE_DIR or the file with WEAVE_AUTOTUNE_FILE).
@@ -30,17 +28,14 @@ Part B -- runtime selection (``weave_mega_moe`` calls ``select_launch_env``)
   * Any explicit public/legacy WEAVE_* tuning variable in the environment ->
     manual mode: nothing is injected, the user's settings are used verbatim.
   * WEAVE_AUTOTUNE=0 -> compiled defaults, nothing is injected.
-  * Otherwise the profile is loaded once (in-memory cache), S_global = tokens *
-    EP is mapped to the nearest calibrated bucket (log2 distance), the bucket's
-    measured winner env is used, and -- when routing statistics are available
-    and the bucket has calibrated rule variants -- the four threshold rules
-    adapt it.  Only variants that were compiled and accuracy-verified during
-    calibration can be produced; anything else falls back to the bucket base.
-  * No profile -> architecture-family cold-start defaults.
+  * Otherwise the measured L0/L1/L2 cost model (``deep_gemm/mega/costmodel.py``)
+    selects the optimal verified variant from the current routing features;
+    when no cost-model profile exists, it falls back to the calibrated bucket
+    winner or architecture-family cold-start defaults.
   The chosen env is applied only for the duration of the backend call.
 
 The pure-Python half of this module (fingerprints, candidates, profile schema,
-bucket lookup, rules) imports no torch so it can be unit-tested anywhere.
+bucket lookup) imports no torch so it can be unit-tested anywhere.
 """
 from __future__ import annotations
 
@@ -101,7 +96,7 @@ SPILL_POLICY = {"blackwell": "reject", "hopper": "record"}
 _NON_TUNING_ENV: frozenset = frozenset({
     "WEAVE_PRECISION_MODE", "WEAVE_KNOB_PRECISION_MODE",
     "WEAVE_AUTOTUNE", "WEAVE_AUTOTUNE_DIR", "WEAVE_AUTOTUNE_FILE",
-    "WEAVE_AUTOTUNE_ROUTING", "WEAVE_AUTOTUNE_VERBOSE", "WEAVE_REPO_ROOT",
+    "WEAVE_AUTOTUNE_ROUTING", "WEAVE_REPO_ROOT",
     "WEAVE_COSTMODEL", "WEAVE_COSTMODEL_DIR", "WEAVE_COSTMODEL_FILE",
     "WEAVE_COSTMODEL_ASYNC_PREV", "WEAVE_COSTMODEL_SYNC",
 })
@@ -114,9 +109,53 @@ SCATTER_COMM = {"WEAVE_SCATTER_OWNER": "comm_only", "WEAVE_SCATTER_STAGING": "sm
 # Hardware fingerprint
 # =============================================================================
 
+_PUBLIC_CDNA3_RE = re.compile(r"\b(?:mi\d{3}[a-z0-9]*|cdna3|gfx94\d)\b", re.IGNORECASE)
+_PUBLIC_SM103_RE = re.compile(r"\b(?:g?b300[a-z0-9]*|sm103[a-z]?|blackwell)\b", re.IGNORECASE)
+_PUBLIC_SM100_RE = re.compile(r"\b(?:g?b[12]00[a-z0-9]*|sm100[a-z]?|blackwell)\b", re.IGNORECASE)
+_PUBLIC_SM10X_RE = re.compile(r"\b(?:g?b\d{3}[a-z0-9]*|sm10\d[a-z]?|blackwell)\b", re.IGNORECASE)
+_PUBLIC_SM90_RE = re.compile(r"\b(?:g?h(?:20|100|200|800)[a-z0-9]*|sm90[a-z]?|hopper)\b", re.IGNORECASE)
+
+
 def slug(text: str) -> str:
     s = re.sub(r"[^a-z0-9]+", "_", str(text).lower()).strip("_")
     return s or "gpu"
+
+
+def normalize_gcn_arch(gcn_arch: str) -> str:
+    """Keep only genuine AMD GCN arch tags (e.g. 'gfx942'); drop non-GCN strings."""
+    s = str(gcn_arch or "").strip().split(":")[0].strip()
+    return s if s.lower().startswith("gfx") else ""
+
+
+def normalize_device_name(device_name: str, cc_major: int, cc_minor: int,
+                          num_sms: int = 0, gcn_arch: str = "") -> str:
+    """Canonicalize raw driver device strings to public GPU product / architecture names.
+
+    Known public product names are trimmed and preserved; unrecognized or engineering-sample
+    strings on supported architectures map to the public product or architecture name so
+    generated profiles and ``hw_id`` values never leak raw internal SKU labels.
+    """
+    gcn = normalize_gcn_arch(gcn_arch)
+    raw = " ".join(str(device_name or "").strip().split())
+    if gcn.lower().startswith("gfx94"):
+        if _PUBLIC_CDNA3_RE.search(raw):
+            return raw
+        if int(num_sms) == 80:
+            return "AMD Instinct MI308X"
+        if int(num_sms) == 304:
+            return "AMD Instinct MI300X"
+        return f"AMD {gcn.upper()}"
+    if not gcn and int(cc_major) == 10:
+        if int(cc_minor) == 3:
+            return raw if _PUBLIC_SM103_RE.search(raw) else "NVIDIA B300"
+        if int(cc_minor) == 0:
+            return raw if _PUBLIC_SM100_RE.search(raw) else "NVIDIA B200"
+        return raw if _PUBLIC_SM10X_RE.search(raw) else f"NVIDIA SM10{int(cc_minor)}"
+    if not gcn and int(cc_major) == 9:
+        if _PUBLIC_SM90_RE.search(raw):
+            return raw
+        return "NVIDIA H20" if int(num_sms) == 78 else "NVIDIA SM90"
+    return raw or f"SM{int(cc_major)}{int(cc_minor)}"
 
 
 @dataclass(frozen=True)
@@ -129,6 +168,12 @@ class HardwareFingerprint:
     l2_bytes: int
     ep: int
     gcn_arch: str = ""
+
+    def __post_init__(self) -> None:
+        gcn = normalize_gcn_arch(self.gcn_arch)
+        name = normalize_device_name(self.device_name, self.cc_major, self.cc_minor, self.num_sms, gcn)
+        object.__setattr__(self, "gcn_arch", gcn)
+        object.__setattr__(self, "device_name", name)
 
     @property
     def hw_id(self) -> str:
@@ -181,10 +226,10 @@ def query_fingerprint(ep: int, device: Optional[int] = None) -> HardwareFingerpr
     smem = int(getattr(p, "shared_memory_per_multiprocessor", 0) or
                getattr(p, "max_shared_memory_per_multiprocessor", 0) or 0)
     l2 = int(getattr(p, "L2_cache_size", 0) or getattr(p, "l2_cache_size", 0) or 0)
-    gcn_raw = str(getattr(p, "gcnArchName", "") or "")
-    gcn = gcn_raw.split(":")[0] if gcn_raw else ""
-    return HardwareFingerprint(int(p.major), int(p.minor), str(p.name), int(p.multi_processor_count),
-                               smem, l2, int(ep), gcn)
+    gcn = normalize_gcn_arch(str(getattr(p, "gcnArchName", "") or ""))
+    major, minor, nsm = int(p.major), int(p.minor), int(p.multi_processor_count)
+    name = normalize_device_name(str(p.name), major, minor, nsm, gcn)
+    return HardwareFingerprint(major, minor, name, nsm, smem, l2, int(ep), gcn)
 
 
 def model_key(num_experts: int, num_topk: int, hidden: int, intermediate_hidden: int,
@@ -371,7 +416,14 @@ def normalize_env(env: Dict[str, Any]) -> Dict[str, str]:
     return out
 
 
-def static_legal(env: Dict[str, str], family: str, ep: Optional[int] = None) -> Optional[str]:
+def act_row_bytes(hidden: int, mma_type: str) -> int:
+    """Bytes of one dispatched token row (the unit WEAVE_REG_PULL_BYTES must divide)."""
+    per_elem = {"fp4xfp4": 0.5, "nvfp4": 0.5, "bf16xbf16": 2.0, "bf16": 2.0}.get(mma_type, 1.0)
+    return int(hidden * per_elem)
+
+
+def static_legal(env: Dict[str, str], family: str, ep: Optional[int] = None,
+                 row_bytes: int = 0) -> Optional[str]:
     """Python mirror of the host DG_HOST_ASSERTs that are cheap to check up front.
 
     Returns a reason string when the env is certainly rejected by the host.
@@ -388,6 +440,8 @@ def static_legal(env: Dict[str, str], family: str, ep: Optional[int] = None) -> 
     legal_rp = (0, 1024, 2048, 4096, 8192) if allow_8192 else (0, 1024, 2048, 4096)
     if rp not in legal_rp:
         return "illegal WEAVE_REG_PULL_BYTES"
+    if rp and row_bytes and row_bytes % rp:
+        return f"WEAVE_REG_PULL_BYTES={rp} does not divide the {row_bytes}-byte token row"
     for k in ("WEAVE_DISPATCH_WARPS", "WEAVE_SCATTER_WARPS"):
         if int(env.get(k, "0") or 0) not in (0, 4, 8):
             return f"illegal {k}"
@@ -487,79 +541,16 @@ def skew_ratio(stats: RoutingStats) -> float:
     return float(stats.m_max) / max(stats.mean_m, 1e-9)
 
 
-RULE_ORDER = ("dedup", "comm_scatter", "spatial_tier", "ready_group")
-
-
-def rule_flips(bucket: Dict[str, Any], thresholds: Dict[str, Any],
-               stats: Optional[RoutingStats]) -> Dict[str, Dict[str, str]]:
-    """The env deltas the four calibrated threshold rules request for `stats`."""
-    flips: Dict[str, Dict[str, str]] = {}
-    if stats is None:
-        return flips
-    enabled = bucket.get("rules_enabled", {})
-    # 1. dedup: enough rows saved by pulling each remote token once
-    thr = thresholds.get("dedup_min_saved_rows")
-    if thr is not None and enabled.get("dedup", True):
-        flips["dedup"] = {"WEAVE_DEDUP_MODE": "1" if stats.m_rem - stats.d_in >= int(thr) else "0"}
-    # 2. comm-owned scatter: enough remote FC2 rows and enough GEMM2 tiles to hide it
-    rows, tiles = thresholds.get("comm_scatter_min_rows"), thresholds.get("comm_scatter_min_tiles")
-    if rows is not None and tiles is not None and enabled.get("comm_scatter", True):
-        use = stats.d_out >= int(rows) and stats.k_tiles >= int(tiles)
-        flips["comm_scatter"] = dict(SCATTER_COMM if use else SCATTER_EPI)
-    # 3. spatial tier relative to the bucket's uniform-routing expectation
-    exp = bucket.get("uniform_stats")
-    if exp and enabled.get("spatial_tier", True):
-        exp_tiles, exp_pull = float(exp["k_tiles"]), float(exp["d_in"])
-        if stats.k_tiles < 0.6 * exp_tiles and stats.d_in > exp_pull and thresholds.get("skew_comm_heavy"):
-            flips["spatial_tier"] = dict(thresholds["skew_comm_heavy"])
-        elif stats.k_tiles > 1.5 * exp_tiles and thresholds.get("skew_comp_heavy"):
-            flips["spatial_tier"] = dict(thresholds["skew_comp_heavy"])
-    # 4. ready-group publication under hot-expert skew
-    rgs = int(thresholds.get("skew_rgs") or 0)
-    if rgs > 0 and enabled.get("ready_group", True):
-        flips["ready_group"] = {"WEAVE_READY_GROUP_SIZE": str(rgs if stats.m_max > 3.0 * stats.mean_m else 0)}
-    return flips
-
-
-def compose_env(base: Dict[str, str], flips: Dict[str, Dict[str, str]],
-                names: Iterable[str]) -> Dict[str, str]:
-    env = dict(base)
-    for n in names:
-        env.update(flips.get(n, {}))
-    # canonical form: drop explicit zeros that equal the compiled default
-    for k in ("WEAVE_READY_GROUP_SIZE",):
-        if env.get(k) == "0":
-            env.pop(k)
-    return env
-
-
 def apply_rules(bucket: Dict[str, Any], thresholds: Dict[str, Any],
                 stats: Optional[RoutingStats]) -> Tuple[Dict[str, str], List[str]]:
-    """Bucket base env adapted by the rules, restricted to verified variants.
+    """Return the bucket's measured base env without legacy hardcoded rule flips.
 
-    Returns (env, fired_rule_names).  If the full flip set is not a verified
-    variant, lower-priority flips are dropped (ready_group, then spatial_tier,
-    comm_scatter, dedup) until a verified env is found; the base env is always
-    verified.
+    Routing-adaptive selection is handled exclusively by the measured L0/L1/L2
+    cost model (``deep_gemm/mega/costmodel.py``).  This entry point is retained
+    only for compatibility with legacy ``weave_autotune/v1`` profile callers.
     """
-    base = dict(bucket["env"])
-    flips = rule_flips(bucket, thresholds, stats)
-    if not flips:
-        return base, []
-    verified = {env_key(v) for v in bucket.get("verified_variants", [])}
-    verified.add(env_key(base))
-    active = [n for n in RULE_ORDER if n in flips]
-    # Every subset, largest first, then by rule priority (dedup > comm_scatter > spatial > ready_group).
-    import itertools
-    subsets = []
-    for r in range(len(active), 0, -1):
-        subsets += list(itertools.combinations(active, r))
-    for keep in subsets:
-        env = compose_env(base, flips, keep)
-        if env_key(env) in verified:
-            fired = [n for n in keep if env_key(compose_env(base, flips, [n])) != env_key(base)]
-            return env, fired
-    return base, []
+    del thresholds, stats
+    return dict(bucket["env"]), []
 
 
 # =============================================================================
@@ -573,7 +564,7 @@ class ProfileError(ValueError):
 def validate_profile(doc: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA:
         raise ProfileError(f"not a {SCHEMA} profile")
-    for key in ("hw", "model", "buckets", "thresholds"):
+    for key in ("hw", "model", "buckets"):
         if key not in doc:
             raise ProfileError(f"profile misses {key!r}")
     HardwareFingerprint.from_dict(doc["hw"])
@@ -589,10 +580,9 @@ def validate_profile(doc: Dict[str, Any]) -> Dict[str, Any]:
         normalize_env(b["env"])
         for v in b.get("verified_variants", []):
             normalize_env(v)
-    th = doc["thresholds"]
-    for key in ("dedup_min_saved_rows", "comm_scatter_min_rows", "comm_scatter_min_tiles", "skew_rgs"):
-        if key not in th:
-            raise ProfileError(f"thresholds miss {key!r}")
+    th = doc.setdefault("thresholds", {})
+    if not isinstance(th, dict):
+        raise ProfileError("profile thresholds must be a dict")
     for key in ("skew_comm_heavy", "skew_comp_heavy"):
         normalize_env(th.get(key) or {})
     return doc
@@ -1810,158 +1800,6 @@ class Calibrator:
                  f"(cold start {cold_us:.2f} us, {bucket['gain_vs_cold_start'] * 100:+.2f}%)")
         return bucket
 
-    # -- break-even probes ------------------------------------------------------------
-    def _probe_pair(self, s_global: int, routing: str, base: Dict[str, str], alt: Dict[str, str],
-                    tag: str, probes: List[Dict[str, Any]]) -> Optional[float]:
-        if self.wl.s_global != s_global or self.wl.routing_kind != routing:
-            self._set_inputs(s_global, routing, base)
-        if not self.guard(base, "probe-base") or not self.guard(alt, tag):
-            probes.append(dict(probe=tag, S=s_global, routing=routing, env=alt, status="skipped"))
-            return None
-        a, b, deltas = self.timer.compare(base, alt)
-        gain = (a - b) / a
-        bm2 = gemm2_block_m(base)
-        st = self.wl.stats(bm2)
-        probes.append(dict(probe=tag, S=s_global, routing=routing, base_env=base, env=alt,
-                           base_us=round(a, 3), us=round(b, 3), gain=round(gain, 5),
-                           paired_delta_us=[round(d, 3) for d in deltas], stats=st.to_dict()))
-        self.log(f"[autotune]   probe {tag:22s} S={s_global:6d} {routing:12s} base {a:9.2f} alt {b:9.2f} "
-                 f"gain={gain * 100:+.2f}% saved_rows={st.m_rem - st.d_in} skew={skew_ratio(st):.2f}")
-        return gain
-
-    def _skew_routing(self, s_global: int) -> str:
-        for a in (1.0, 1.2, 1.5, 2.0, 2.5):
-            idx, _ = make_routing(f"zipf:{a}", s_global, self.E, self.K, self.world, self.seed)
-            st = routing_stats_from_topk(idx, self.E, self.world, 128)
-            if st.m_max > 3.0 * st.mean_m:
-                return f"zipf:{a}"
-        return "zipf:2.5"
-
-    def probes(self, buckets: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-        fam, hw = self.family, self.hw
-        probes: List[Dict[str, Any]] = []
-        by_s = {b["S"]: b for b in buckets}
-        s_max = max(self.s_buckets)
-
-        def base_for(s):
-            return dict(select_bucket(dict(buckets=buckets), s)["env"])
-
-        # (1) dedup break-even: multiplicity sweep at S=1024 and S=max
-        points = []
-        for s in sorted({min(1024, s_max), s_max}):
-            for routing in ("spread", "uniform", "concentrated"):
-                base = {k: v for k, v in base_for(s).items() if k != "WEAVE_DEDUP_MODE"}
-                g = self._probe_pair(s, routing, {**base, "WEAVE_DEDUP_MODE": "0"},
-                                     {**base, "WEAVE_DEDUP_MODE": "1"}, "dedup", probes)
-                if g is not None:
-                    st = RoutingStats.from_dict(probes[-1]["stats"])
-                    points.append((st.m_rem - st.d_in, g))
-        wins = sorted(saved for saved, g in points if g >= 0.015)
-        dedup_thr = None
-        if wins:
-            # smallest saving that wins and is not contradicted by a losing point with more saving
-            for cand in wins:
-                if all(g >= 0.0 for saved, g in points if saved >= cand):
-                    dedup_thr = int(cand)
-                    break
-        # (2) comm-owned scatter crossover from the bucket searches
-        verdicts = []
-        for b in buckets:
-            comm = b["env"].get("WEAVE_SCATTER_OWNER") == "comm_only"
-            verdicts.append((b["S"], comm, b["uniform_stats"]))
-        if all(v[1] for v in verdicts):
-            rows, tiles = 0, 0
-        elif not any(v[1] for v in verdicts):
-            rows, tiles = None, None
-        else:
-            rows = tiles = None
-            for i, (s, comm, st) in enumerate(verdicts):
-                if comm and all(v[1] for v in verdicts[i:]):
-                    rows, tiles = int(st["d_out"]), int(st["k_tiles"])
-                    break
-        # (3) skewed routing: ready-group size and spatial tiers at S=4096 (or the largest <= it)
-        s_skew = max([s for s in self.s_buckets if s <= 4096] or [s_max])
-        skew_kind = self._skew_routing(s_skew)
-        base = base_for(s_skew)
-        rgs_best, rgs_gain = 0, 0.0
-        for rgs in (2, 4):
-            g = self._probe_pair(s_skew, skew_kind, base, {**base, "WEAVE_READY_GROUP_SIZE": str(rgs)},
-                                 f"ready_group_{rgs}", probes)
-            if g is not None and g >= 0.01 and g > rgs_gain:
-                rgs_best, rgs_gain = rgs, g
-        comp_heavy, comp_gain = {}, 0.0
-        for delta in comp_heavy_candidates(fam, hw):
-            alt = {**base, **delta}
-            if env_key(alt) == env_key(base):
-                continue
-            g = self._probe_pair(s_skew, skew_kind, base, alt, "comp_heavy", probes)
-            if g is not None and g >= 0.01 and g > comp_gain:
-                comp_heavy, comp_gain = dict(delta), g
-        comm_heavy, comm_gain = {}, 0.0
-        for delta in comm_heavy_candidates(fam, hw):
-            alt = {**base, **delta}
-            if env_key(alt) == env_key(base):
-                continue
-            g = self._probe_pair(s_skew, "spread", base, alt, "comm_heavy", probes)
-            if g is not None and g >= 0.01 and g > comm_gain:
-                comm_heavy, comm_gain = dict(delta), g
-        thresholds = dict(dedup_min_saved_rows=dedup_thr, comm_scatter_min_rows=rows,
-                          comm_scatter_min_tiles=tiles, skew_rgs=int(rgs_best),
-                          skew_comm_heavy=normalize_env(comm_heavy), skew_comp_heavy=normalize_env(comp_heavy),
-                          skew_routing=skew_kind, comm_scatter_verdicts=[[s, c] for s, c, _ in verdicts],
-                          dedup_points=[[int(s), round(g, 5)] for s, g in points])
-        return thresholds, probes
-
-    # -- rule variants: verify and reconcile with the bucket winners ------------------
-    def finalize_rules(self, buckets: List[Dict[str, Any]], thresholds: Dict[str, Any]):
-        kinds = ["uniform", "spread", "concentrated", thresholds.get("skew_routing") or "zipf:2.0"]
-        for b in buckets:
-            s = b["S"]
-            enabled = {n: True for n in RULE_ORDER}
-            b["rules_enabled"] = enabled
-            b["verified_variants"] = []
-            # (a) the rules must reproduce (or beat) the measured winner under uniform routing
-            st_u = RoutingStats.from_dict(b["uniform_stats"])
-            flips_u = rule_flips(b, thresholds, st_u)
-            for n in RULE_ORDER:
-                if n not in flips_u:
-                    continue
-                cand = compose_env(b["env"], flips_u, [n])
-                if env_key(cand) == env_key(b["env"]):
-                    continue
-                self._set_inputs(s, "uniform", b["env"]) if (self.wl.s_global != s or
-                                                              self.wl.routing_kind != "uniform") else None
-                ok = self.guard(cand, f"rule-{n}@uniform")
-                if not ok:
-                    enabled[n] = False
-                    continue
-                a, c, _ = self.timer.compare(b["env"], cand)
-                if c > a * (1.0 + self.min_gain):
-                    enabled[n] = False   # the rule contradicts this bucket's own measurement
-                    self.log(f"[autotune]   S={s}: rule {n} disabled (uniform {c:.2f} vs winner {a:.2f} us)")
-            # (b) collect every env the enabled rules produce on the calibration routings
-            variants = {}
-            for kind in kinds:
-                idx, _ = make_routing(kind, s, self.E, self.K, self.world, self.seed)
-                st = routing_stats_from_topk(idx, self.E, self.world, gemm2_block_m(b["env"]))
-                flips = rule_flips(b, thresholds, st)
-                act = [n for n in RULE_ORDER if n in flips]
-                for r in range(len(act), 0, -1):
-                    env = compose_env(b["env"], flips, act[:r])
-                    if env_key(env) != env_key(b["env"]):
-                        variants[env_key(env)] = env
-                for n in act:
-                    env = compose_env(b["env"], flips, [n])
-                    if env_key(env) != env_key(b["env"]):
-                        variants[env_key(env)] = env
-            if variants:
-                if self.wl.s_global != s or self.wl.routing_kind != "uniform":
-                    self._set_inputs(s, "uniform", b["env"])
-                for env in variants.values():
-                    if self.guard(env, "rule-variant"):
-                        b["verified_variants"].append(normalize_env(env))
-            self.log(f"[autotune] S={s}: rules_enabled={enabled} verified_variants={len(b['verified_variants'])}")
-
     # -- driver ------------------------------------------------------------------------
     def _state_identity(self) -> Dict[str, Any]:
         return dict(hw_id=self.hw.hw_id, model=[self.E, self.K, self.H, self.I, self.shared, self.mma],
@@ -2023,28 +1861,12 @@ class Calibrator:
             raise ProfileError(f"buckets {missing} not calibrated yet (run the buckets stage first)")
         buckets = [by_s[s] for s in self.s_buckets]
         t_buckets = time.time()
-        if probes and stage in ("all", "probes"):
-            t_p = time.time()
-            thresholds, probe_rows = self.probes(buckets)
-            st["thresholds"], st["probes"] = thresholds, probe_rows
-            st["wall"].append(dict(stage="probes", seconds=round(time.time() - t_p, 1)))
-            self._save_state(state_path, st)
-            if stage == "probes":
-                return st
-        if probes:
-            if "thresholds" not in st:
-                raise ProfileError("probes not run yet (run the probes stage first)")
-            thresholds, probe_rows = st["thresholds"], st["probes"]
-            t_f = time.time()
-            self.finalize_rules(buckets, thresholds)
-            st["wall"].append(dict(stage="finalize", seconds=round(time.time() - t_f, 1)))
-        else:
-            thresholds = dict(dedup_min_saved_rows=None, comm_scatter_min_rows=None, comm_scatter_min_tiles=None,
-                              skew_rgs=0, skew_comm_heavy={}, skew_comp_heavy={})
-            probe_rows = []
-            for b in buckets:
-                b["verified_variants"] = []
-                b["rules_enabled"] = {n: False for n in RULE_ORDER}
+        del probes
+        thresholds: Dict[str, Any] = {}
+        probe_rows: List[Dict[str, Any]] = []
+        for b in buckets:
+            b["verified_variants"] = []
+            b["rules_enabled"] = {}
         doc = dict(
             schema=SCHEMA, tool_version=TOOL_VERSION,
             created_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -2075,7 +1897,7 @@ class Calibrator:
 def autotune_moe(group, num_experts: int, num_topk: int, hidden: int, intermediate_hidden: int,
                  mma_type: str = "auto", num_shared_experts: int = 0,
                  s_buckets: Sequence[int] = DEFAULT_S_BUCKETS, out: Optional[str] = None,
-                 probes: bool = True, stage: str = "all", state_path: Optional[str] = None,
+                 probes: bool = False, stage: str = "all", state_path: Optional[str] = None,
                  only_s: Optional[Sequence[int]] = None, **kwargs) -> Dict[str, Any]:
     """Calibrate one MoE shape on the live GPUs of `group` and write the profile JSON.
 
@@ -2096,14 +1918,35 @@ def autotune_moe(group, num_experts: int, num_topk: int, hidden: int, intermedia
 # =============================================================================
 
 MODEL_PRESETS = {
-    # name: (E, K, H, I)
+    # Canonical names (E, K, H, I) covering every model in README / bound_utilization_90cells_3hw.json
     "qwen3.8-2.4t": (512, 10, 8192, 2048),
     "qwen3.5-35b": (256, 8, 2048, 512),
     "qwen3.5-122b": (256, 8, 3072, 1024),
     "qwen3.5-397b": (512, 10, 4096, 1024),
     "minimax-m3": (128, 4, 6144, 3072),
     "dskv4-flash": (256, 6, 4096, 2048),
+    # Documented aliases from README / examples / baselines / ablation
+    "qwen3.8-max": (512, 10, 8192, 2048),
+    "qwen38max": (512, 10, 8192, 2048),
+    "qwen3.5-35b-a3b": (256, 8, 2048, 512),
+    "qwen3.5-122b-a10b": (256, 8, 3072, 1024),
+    "qwen3.5-397b-a17b": (512, 10, 4096, 1024),
+    "qwen36-35b": (256, 8, 2048, 512),
+    "minimax_m3": (128, 4, 6144, 3072),
+    "deepseek-v4-flash": (256, 6, 4096, 2048),
+    "dskv4_flash": (256, 6, 4096, 2048),
 }
+
+
+def resolve_model_preset(name: str) -> Tuple[int, int, int, int]:
+    """Case- and separator-insensitive lookup in MODEL_PRESETS."""
+    raw = str(name).strip().lower()
+    if raw in MODEL_PRESETS:
+        return MODEL_PRESETS[raw]
+    norm = raw.replace("_", "-").replace(" ", "-")
+    if norm in MODEL_PRESETS:
+        return MODEL_PRESETS[norm]
+    raise KeyError(f"unknown model preset {name!r}; expected one of {sorted(MODEL_PRESETS)}")
 
 
 def _cli_worker(local_rank: int, nprocs: int, args):
@@ -2345,7 +2188,7 @@ def _precompile_pass(hw, num_experts, num_topk, hidden, intermediate_hidden, s_b
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m deep_gemm.mega.autotune",
                                  description="Weave turnkey MegaMoE autotune (writes the runtime profile JSON)")
-    ap.add_argument("--model", choices=sorted(MODEL_PRESETS), help="shape preset (overridden by explicit dims)")
+    ap.add_argument("--model", help="shape preset (overridden by explicit dims)")
     ap.add_argument("--num-experts", type=int)
     ap.add_argument("--num-topk", type=int)
     ap.add_argument("--hidden", type=int)
@@ -2374,7 +2217,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.precompile_worker:
         return _precompile_worker_main(args.precompile_worker)
     if args.model:
-        E, K, H, I = MODEL_PRESETS[args.model]
+        try:
+            E, K, H, I = resolve_model_preset(args.model)
+        except KeyError as exc:
+            ap.error(str(exc))
         args.num_experts = args.num_experts or E
         args.num_topk = args.num_topk or K
         args.hidden = args.hidden or H

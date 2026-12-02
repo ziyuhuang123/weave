@@ -17,6 +17,7 @@ import itertools
 import json
 import math
 import pathlib
+import re
 import sys
 
 sys.dont_write_bytecode = True
@@ -74,9 +75,10 @@ STYLE = {
     "NanoFlow":         ("#666666", "X", 2.15, 0.85,  2, "#666666"),
 }
 FORBIDDEN = [
-    "B300", "L20D", "dynamicMK", "v33", "v28", "v70", "v62", "v58",
+    "B300", "dynamicMK", "v33", "v28", "v70", "v62", "v58",
     "v1864", "D7", "AGY", "ours_tuned", "all16", "Residency",
 ]
+FORBIDDEN_RE = [re.compile(r"\bL2\d[A-Za-z]\b", re.IGNORECASE)]
 
 
 def gm(vals: list[float]) -> float:
@@ -224,6 +226,8 @@ def main() -> None:
             continue
         for f in FORBIDDEN:
             assert f.lower() not in s_txt.lower(), f"forbidden {f!r} in {s_txt!r}"
+        for pat in FORBIDDEN_RE:
+            assert not pat.search(s_txt), f"forbidden internal SKU pattern in {s_txt!r}"
         bb = t.get_window_extent(rnd)
         assert -0.5 <= bb.x0 and bb.x1 <= fig.bbox.width + 0.5 and -0.5 <= bb.y0 and bb.y1 <= fig.bbox.height + 0.5, (
             f"clipped text {s_txt!r}: {bb}"

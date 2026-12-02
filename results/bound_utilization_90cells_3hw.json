@@ -77,51 +77,51 @@
  },
  "sources": [
   {
-   "path": "C:\\Users\\HP\\work\\wv_paper_data\\b300_ours_vs_dg_20261005\\all_systems_30cells.csv",
+   "path": "paper_data/b300_ours_vs_dg_20261005/all_systems_30cells.csv",
    "sha256": "3bbc423622cf01d69d0f5edba8ed0a8afe6739bb38d2e1a489ee72204257c8f7"
   },
   {
-   "path": "C:\\Users\\HP\\work\\wv_paper_data\\b300_ours_vs_dg_20261005\\b300_30cell_roofline_and_baselines.csv",
+   "path": "paper_data/b300_ours_vs_dg_20261005/b300_30cell_roofline_and_baselines.csv",
    "sha256": "fad7ea0e9f9d1c249c529ac17205f3091a490213c328917cab74137c9bb0edd8"
   },
   {
-   "path": "C:\\Users\\HP\\work\\wv_paper_data\\b300_ours_vs_dg_20261005\\final_grid_fi_30pt.json",
+   "path": "paper_data/b300_ours_vs_dg_20261005/final_grid_fi_30pt.json",
    "sha256": "d66831902600c17c37d0349fc4b10b76e59f2614e0d8bb6e5ea1252bfb5067e7"
   },
   {
-   "path": "C:\\Users\\HP\\work\\wv_paper_data\\b300_ours_vs_dg_20261005\\fi30_summary.json",
+   "path": "paper_data/b300_ours_vs_dg_20261005/fi30_summary.json",
    "sha256": "fcfa15edff57b531502cea1409d2ebecb654406ac3f99c5ed63e0992b0576a40"
   },
   {
-   "path": "C:\\Users\\HP\\work\\wv_paper_data\\h20_moe_b641_20261117\\h20_moe_layer_30cells.csv",
+   "path": "paper_data/h20_moe_b641_20261117/h20_moe_layer_30cells.csv",
    "sha256": "a8a5776a7f387656b9cf4e476af79c424b84e390f83f3110f21058aa0acbf092"
   },
   {
-   "path": "C:\\Users\\HP\\work\\wt_unified_fix\\results\\mi308x_ep16_weave_best_30cells.csv",
-   "sha256": "a5a12ebab0e529158a52719b037c191651556f73d60cb0c212eeb1adce3a4383"
+   "path": "results/mi308x_ep16_weave_best_30cells.csv",
+   "sha256": "c5922d0f4dcd7e83e0bcc35bb2fcbf23a532c1daf7bae85e464e934ce7ab3d87"
   },
   {
-   "path": "C:\\Users\\HP\\work\\wv_paper_data\\routing_ep8_s262144\\qwen38max_S262144.pt",
+   "path": "paper_data/routing_ep8_s262144/qwen38max_S262144.pt",
    "sha256": "8b45d7cd517b43832bae4a670805f7b728e99a15ba6900a74c706016624de179"
   },
   {
-   "path": "C:\\Users\\HP\\work\\wv_paper_data\\routing_ep8_s262144\\minimax_m3_S262144.pt",
+   "path": "paper_data/routing_ep8_s262144/minimax_m3_S262144.pt",
    "sha256": "c19485504bd8420860f89c65bafdee97e65e198bde16b50551541f2411c171ad"
   },
   {
-   "path": "C:\\Users\\HP\\work\\wv_paper_data\\routing_ep8_s262144\\Qwen3.5-397B-A17B_S262144.pt",
+   "path": "paper_data/routing_ep8_s262144/Qwen3.5-397B-A17B_S262144.pt",
    "sha256": "061a04c43a74cc2fa90278f9ff552857f0540ff7c3c0d890f985c6cefe0e44f4"
   },
   {
-   "path": "C:\\Users\\HP\\work\\wv_paper_data\\routing_ep8_s262144\\Qwen3.5-122B-A10B_S262144.pt",
+   "path": "paper_data/routing_ep8_s262144/Qwen3.5-122B-A10B_S262144.pt",
    "sha256": "859168fc502055cc13e0a452a286c1287596b4bb797ca071a6e8b5f523c53de7"
   },
   {
-   "path": "C:\\Users\\HP\\work\\wv_paper_data\\routing_ep8_s262144\\DeepSeek-V4-Flash_S262144.pt",
+   "path": "paper_data/routing_ep8_s262144/DeepSeek-V4-Flash_S262144.pt",
    "sha256": "f22c672a7ccad75c6d4b91afac865f100de7f9ad70b7fe133d8b78824d87f55f"
   },
   {
-   "path": "C:\\Users\\HP\\work\\wv_paper_data\\routing_ep8_s262144\\Qwen3.5-35B-A3B_S262144.pt",
+   "path": "paper_data/routing_ep8_s262144/Qwen3.5-35B-A3B_S262144.pt",
    "sha256": "2a785f981c8c454710a1d1a7caf3c3b5ce894c5259515a8f66bb9a6bcf2c6e94"
   }
  ],

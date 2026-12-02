@@ -47,7 +47,7 @@ static constexpr uint64_t EP16_TURBO_MAGIC=0x4550313654555231ull;
 static_assert(sizeof(Ep16TxJob)==80 && sizeof(Ep16RxJob)==48 && sizeof(Ep16TurboContext)==576,"EP16 turbo host ABI size mismatch");
 
 // ---------------------------------------------------------------------------
-// RACE29 TrackA design points implemented in this header
+// Transport design points implemented in this header
 // ---------------------------------------------------------------------------
 // D1  Group-ready bitmap.  EP16_AR_RECV_PAYLOAD_READY is enlarged by
 //     world*ceil(cap/64) u64 words.  The combine publisher sets one bit per

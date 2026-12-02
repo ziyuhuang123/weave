@@ -529,16 +529,16 @@ def fx_mi308x_ep16(*, rdma=True, rdma_zero=False, rdma_bad=None, nic_prov=True, 
 # only as synthetic fixture data for the Panel A honesty note.
 EP16_RDMA_UNAVAILABLE_HCA = {
     "status": "unavailable", "fabric": "Inter-Node RDMA (NIC)",
-    "devices": ["fic2_soe_bond0", "fic2_soe_bond1", "fic2_soe_bond2", "fic2_soe_bond3"],
-    "node_desc": "Alibaba EIC SOE Driver HCA",
+    "devices": ["rdma_bond0", "rdma_bond1", "rdma_bond2", "rdma_bond3"],
+    "node_desc": "Direct-Verbs RDMA HCA",
     "port": {"port": "1", "state": "4: ACTIVE", "rate": "300 Gb/sec (12X EDR)",
              "link_layer": "Ethernet", "counters": [], "hw_counters": []},
-    "rdma_statistic": {"cmd": "rdma statistic show link fic2_soe_bond0/1", "rc": 1,
+    "rdma_statistic": {"cmd": "rdma statistic show link rdma_bond0/1", "rc": 1,
                        "stderr": "error: Invalid argument"},
 }
 EP16_RDMA_SKIPPED_REASON = (
     "RDMA NIC sysfs counters were readable (nic_capture.ports) but zero bytes moved inside the "
-    "FI window: the EIC/SolarRDMA GPU-initiated data path (caller-owned SQ/CQ rings, EIC_ALLOC_GPU) "
+    "FI window: the GPU-initiated direct-verbs RDMA data path (caller-owned SQ/CQ rings) "
     "is not counted by any host-readable sysfs / ethtool / rdma-statistic counter on this cluster; "
     "the optional 5th curve is omitted instead of drawing a dead zero line")
 
@@ -616,7 +616,7 @@ def run_self_test(renderer_path=RENDERER_PATH) -> int:
          fx_mi308x_ep16_rdma_unavailable(), {}, dict(
              ok=True, label="W04 (Comm / Scatter -> Streaming Reduce)", streaming=48, render=can_draw,
              note_contains=["Inter-Node RDMA NIC counters unavailable on this HCA", "omitted, not zero-filled"],
-             note_excludes=["\n", "SKILL.md", "nic_capture", "fic2_soe_bond"], fabric=True)),
+             note_excludes=["\n", "SKILL.md", "nic_capture", "rdma_bond"], fabric=True)),
         ("mi308x EP16 Panels B + C: Inter-Node RDMA vs Intra-Node xGMI on distinct fabric swatches",
          fx_mi308x_ep16(), {}, dict(ok=True, streaming=48, render=can_draw, fabric=True)),
         ("mi308x EP16 flat-zero RDMA NIC curve", fx_mi308x_ep16(rdma_zero=True), {}, dict(ok=False, rule="hw_rdma_zero")),

@@ -2,7 +2,7 @@
 """Build the V62 2-Node 16xMI308X EP16 champion (arm ``v62_champion``) into a gfx942 P.co.
 
 Provenance (see v62_champion_preset.json, the single source of truth):
-  * Benchmark: Nebula job 01a204b684c8479453de03934774988b (2 nodes x 8 MI308X,
+  * Benchmark: run ep16-2node-16gpu-v62 (2 nodes x 8 MI308X,
     world 16), 6 models x 5 arms, 30/30 16-rank full-element FP64 checks PASS;
     v62_champion wins every cell, geomean 1.3267x vs the V58 C_COAL_68 control,
     2.2772x vs RCCL+AITER on qwen38max (2.4T) S16384
@@ -17,7 +17,7 @@ Provenance (see v62_champion_preset.json, the single source of truth):
     src/build_v62.py): clang -S -> __hip_cuid normalisation -> cc1as ->
     relax_amdgpu_inline_branches_v1 -> assemble -> ld.lld -> audit_isa.
 
-This TU is the V46-SP lineage (3-mode CU scheduler, Atrex claims, V44..V62
+This TU is the V46-SP lineage (3-mode CU scheduler, dynamic work claims, V44..V62
 macro-gated bodies).  It is selected only through the internal -D macros of
 the preset; it reads ZERO public WEAVE_* tunables (the 21-knob surface of the
 policy-wired port amd/megamoe_amd.hip / ep16/build_port.py is untouched).

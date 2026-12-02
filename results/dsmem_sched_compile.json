@@ -19,8 +19,8 @@
   ],
   "includes": [
     "./deep_gemm/include",
-    "../weave_unified_cpp/third-party/cutlass/include",
-    "../weave_unified_cpp/third-party/deep_jit/include"
+    "third-party/cutlass/include",
+    "third-party/deep_jit/include"
   ],
   "nvcc": "nvcc.EXE",
   "archs": {

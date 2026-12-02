@@ -2,7 +2,7 @@
 
 // Minimal {fmt}-compatible facade backed by C++20 <format>.
 //
-// Root cause: the trimmed weave_unified_cpp csrc references utils/format.hpp,
+// Root cause: the standalone csrc references utils/format.hpp,
 // which upstream DeepGEMM (commit 559d79fb) implements as a wrapper over the
 // third-party {fmt} library (<fmt/base.h>, <fmt/format.h>).  {fmt} is NOT
 // present in any build include path on the reference build host (deep_jit / cutlass /

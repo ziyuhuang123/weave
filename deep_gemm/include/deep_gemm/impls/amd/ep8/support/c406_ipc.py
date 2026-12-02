@@ -354,7 +354,7 @@ class C406Views:
 
     def receipt(self) -> dict[str, Any]:
         return {
-            "schema": "dacsm-amdladb-c406-ipc/1",
+            "schema": "weave-hip-ipc/1",
             "rank": self.rank,
             "world_size": self.world_size,
             "driver_lib": str(LIB_PATH),

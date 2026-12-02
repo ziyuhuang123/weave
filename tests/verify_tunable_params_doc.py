@@ -102,10 +102,13 @@ FORBIDDEN = [
 ]
 
 PROSE_FORBIDDEN = [
-    "B300", "L20A", "L20D", "17 作者", "17-author", "dynamicMK", "Residency",
+    "B300", "17 作者", "17-author", "dynamicMK", "Residency",
     "已退出", "旧名", "7-W", "V70", "V62", "Zero Inter-Op", "无算子间全局栅栏",
     "仓库门禁", "已知限制", "Known limitations", "Retired internal",
     "Oracle 的 2%", "2% of the hand-tuned Oracle",
+]
+FORBIDDEN_REGEX = [
+    re.compile(r"\bL2\d[A-Za-z]\b"),
 ]
 
 REQUIRED = [name for name, _ in EXPECTED_PUBLIC]
@@ -262,6 +265,10 @@ def check_forbidden(path: Path) -> List[str]:
     for token in PROSE_FORBIDDEN:
         if token in prose:
             errors.append(f"{rel}: forbidden prose token {token!r}")
+    for pat in FORBIDDEN_REGEX:
+        m = pat.search(text)
+        if m:
+            errors.append(f"{rel}: forbidden internal SKU pattern {m.group(0)!r}")
     return errors
 
 

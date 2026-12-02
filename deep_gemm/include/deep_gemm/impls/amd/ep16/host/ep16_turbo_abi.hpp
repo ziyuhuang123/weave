@@ -39,7 +39,7 @@
 #define MN_GDA_MAX_RANKS         16u
 
 // ---------------------------------------------------------------------------
-// RACE29 TrackA (ds1017) transport descriptor encoding.  Mirrors the device
+// Batched transport descriptor encoding.  Mirrors the device
 // header include/ep16_transport.hpp byte for byte; kept here because the host
 // TU never includes the device headers.
 // ---------------------------------------------------------------------------

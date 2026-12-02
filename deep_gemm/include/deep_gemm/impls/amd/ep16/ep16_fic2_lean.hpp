@@ -3,7 +3,7 @@
 // these routines. Backpressure and timeouts belong to the outer service loop,
 // avoiding nested polling/draining loops and duplicated CQ validation bodies.
 //
-// RACE29 TrackA (ds1017) changes, all byte-compatible with the FIC2 wire format:
+// Lean transport optimizations, byte-compatible with the direct-verbs wire format:
 //   * ep16_fic2_post() no longer publishes (threadfence_system + buffer_wbl2)
 //     after EVERY SQE.  The caller batches N SQEs and calls
 //     ep16_fic2_publish_batch() once before the single SQ doorbell.  The

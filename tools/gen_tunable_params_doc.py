@@ -163,14 +163,50 @@ def render_docs(schema) -> str:
     )
     parts.append("## 5. Hardware support summary\n")
     parts.append(
-        "| Parameter group | SM103 (`fp8xfp4` / `fp4xfp4`) | H20 (`fp8`) | MI308X (`fp8`, EP8 & EP16) |\n"
-        "|---|---|---|---|\n"
-        "| Spatial: cross-SM/CU subsets (`DISPATCH_ACTIVE_SMS`, `SCATTER_ACTIVE_SMS`) | yes | yes | yes |\n"
-        "| Spatial: intra-SM/CU warp/wave ratios (`DISPATCH_WARPS`, `SCATTER_WARPS`) | yes | yes | yes |\n"
-        "| Spatial: `CU_WAVE_SPLIT` | accepted (no-op) | yes (expert-stream lead) | yes (`0-8` / `4-4` / `8-0`) |\n"
-        "| Temporal: `V_HEAD`, `READY_GROUP_SIZE`, `SCATTER_OWNER` | yes | yes | yes |\n"
-        "| Implementation: `PRECISION_MODE`, `GEMM1_CONFIG`, `GEMM2_CONFIG` | yes (full tuple, `EPI=1..4`) | yes (independent `BM`) | yes (independent `BM`) |\n"
-        "| Implementation: `REG_PULL_BYTES`, `DEDUP_MODE`, `SCATTER_STAGING` | yes (`reg` / `smem` / `hbm`) | yes (`reg` / `smem` / `hbm`) | yes (`REG_PULL_BYTES=8192`) |\n"
+        "| Parameter group | SM103 (`fp8xfp4`) | SM103 (`fp4xfp4` / `bf16`) | H20 (`fp8`) | MI308X (`fp8` EP8) | MI308X (`fp8` EP16) |\n"
+        "|---|---|---|---|---|---|\n"
+        "| Spatial: `DISPATCH_ACTIVE_SMS` | yes | yes | yes | yes | yes |\n"
+        "| Spatial: `SCATTER_ACTIVE_SMS` | yes (`hbm` mode) | no | yes | yes | yes |\n"
+        "| Spatial: `DISPATCH_WARPS` | yes | yes | yes | no | yes (Path-B) |\n"
+        "| Spatial: `SCATTER_WARPS` | yes | no | yes | no | yes (Path-B) |\n"
+        "| Spatial: `CU_WAVE_SPLIT` | no (parsed no-op) | no (parsed no-op) | yes (task-queue lag) | yes (`0-8` / `4-4` / `8-0`) | yes (`0-8` / `4-4` / `8-0`) |\n"
+        "| Temporal: `V_HEAD` | yes (rounds, `0`=off) | yes (tokens, `0`=auto) | yes (tokens, `0`=auto) | yes (claim batch) | yes (Pass-0 pct) |\n"
+        "| Temporal: `READY_GROUP_SIZE` | yes (`shared=0`) | no | yes (`group_m` swizzle) | no | yes (Path-B claim) |\n"
+        "| Temporal: `SCATTER_OWNER` | yes | no | yes | yes | yes |\n"
+        "| Implementation: `PRECISION_MODE` | yes (`0`) | yes (`1` / `3`) | validated (`2`) | validated (`2`) | validated (`2`) |\n"
+        "| Implementation: `GEMM1_CONFIG`, `GEMM2_CONFIG` | yes (full tuple, `EPI=1..4`) | yes (envelope `BM`) | yes (integer `BM`) | yes (integer `BM`) | yes (integer `BM` / preset) |\n"
+        "| Implementation: `REG_PULL_BYTES` | yes (`0..4096`, divides row) | no | yes (`0..4096`) | yes (`0..4096`; `8192` rejected) | yes (`0..8192`) |\n"
+        "| Implementation: `DEDUP_MODE` | yes (topology-gated) | no | yes | yes (default `1`) | yes |\n"
+        "| Implementation: `SCATTER_STAGING` | yes (`reg` / `smem` / `hbm`) | no | yes (`reg` / `smem` / `hbm`) | no | yes (Path-B) |\n"
+    )
+    parts.append("\n## 6. Effective precedence order (`BLOCK_M` and all `WEAVE_*` knobs)\n")
+    parts.append(
+        "All legacy heuristic threshold rules and unmeasured analytical tables are removed; `BLOCK_M` and runtime "
+        "knobs converge onto one host-to-JIT/AOT path in `deep_gemm/mega/autotune.py` (`RuntimeSelector.select`) -> "
+        "`csrc/jit_kernels/heuristics/` (or MI308X build scripts) -> compile-time macros:\n\n"
+        "1. **`WEAVE_AUTOTUNE=0`** (`source=\"disabled\"`): disables automatic selection; explicit environment variables "
+        "or compiled host shape fallbacks are used directly.\n"
+        "2. **Explicit `WEAVE_*` overrides** (`source=\"manual\"`): any non-empty tuning variable in the process "
+        "environment (such as `WEAVE_GEMM1_CONFIG` / `WEAVE_GEMM2_CONFIG`) overrides automatic selection and is "
+        "resolved by the platform host parser into JIT/AOT macros (`BLOCK_M` and phase store/stage macros).\n"
+        "3. **Measured L0/L1/L2 Cost Model** (`WEAVE_COSTMODEL=1`, default; `source=\"costmodel\"`): loads the "
+        "calibrated `OpProfile` (`deep_gemm/mega/costmodel.py`) for `(hw_id, E, K, H, I, shared, mma_type)`, scores "
+        "every verified variant on live per-rank routing features, and injects the winning `WEAVE_*` env for the call.\n"
+        "4. **Legacy bucket profile / Cold-start fallback** (`source=\"profile\"` or `source=\"cold_start\"`): when no "
+        "`OpProfile` exists, falls back to a calibrated `weave_autotune/v1` bucket winner (no hardcoded threshold rules) "
+        "or architecture-family defaults (`csrc/jit_kernels/heuristics/`).\n"
+    )
+    parts.append("\n## 7. Runtime control and platform-internal `WEAVE_*` variables read in code\n")
+    parts.append(
+        "Every non-public `WEAVE_*` environment variable read across the three hardware backends and Python runtime is "
+        "listed below (1-to-1 with source lookups; legacy compat aliases in `deep_gemm/mega/knobs.py` remain accepted "
+        "by host parsers):\n\n"
+        "| Scope / Platform | Variables read in code |\n"
+        "|---|---|\n"
+        "| Python runtime & tools | `WEAVE_ABLATION_PRESET`, `WEAVE_AUTOTUNE`, `WEAVE_AUTOTUNE_DIR`, `WEAVE_AUTOTUNE_FILE`, `WEAVE_AUTOTUNE_ROUTING`, `WEAVE_COSTMODEL`, `WEAVE_COSTMODEL_ASYNC_PREV`, `WEAVE_COSTMODEL_DIR`, `WEAVE_COSTMODEL_FILE`, `WEAVE_COSTMODEL_SYNC`, `WEAVE_KNOB_PRECISION_MODE`, `WEAVE_MI308X_BENCH_RUNNER`, `WEAVE_PROFILER_LEVEL`, `WEAVE_REPO_ROOT` |\n"
+        "| SM10x (CUDA host & JIT) | `WEAVE_ACCUM_STAGES`, `WEAVE_BLOCK_K`, `WEAVE_BLOCK_M`, `WEAVE_BLOCK_N`, `WEAVE_COMBINE_GROUP_TILES`, `WEAVE_COMBINE_REDUCE_WARPS`, `WEAVE_COMBINE_SYNC_CHUNK`, `WEAVE_DEDUP_SCHED`, `WEAVE_DISPATCH_THREADS`, `WEAVE_DISP_REGS`, `WEAVE_DYN_EPILOGUE`, `WEAVE_DYN_TMA_A`, `WEAVE_EARLY_STREAM_REDUCE`, `WEAVE_ENABLE_BLOCK_TUNING`, `WEAVE_ENABLE_MULTICAST`, `WEAVE_EPILOGUE_WARPGROUPS`, `WEAVE_EPI_REGS`, `WEAVE_EPI_REG_STAGES`, `WEAVE_EXPERTS_PER_WAVE`, `WEAVE_EXPERT_STEP_MODE`, `WEAVE_GEMM_STAGES`, `WEAVE_HEAD_PULL_CHUNK`, `WEAVE_HETERO_SM_LIMIT`, `WEAVE_L2_KBLOCK_DEP`, `WEAVE_LOCALITY_DOMAINS`, `WEAVE_LOCAL_SCATTER_DEDUP`, `WEAVE_NON_EPILOGUE_THREADS`, `WEAVE_NUM_BYTES_PER_PULL`, `WEAVE_OVERLAP_EXPERT_SMEM`, `WEAVE_READY_QUEUE`, `WEAVE_REDUCE_WARPS`, `WEAVE_REG_BALANCE`, `WEAVE_RING_BLOCKS`, `WEAVE_SCATTER_HANDOFF_WAIT`, `WEAVE_SCATTER_SMEM_ALIAS`, `WEAVE_SCHED_L2_RATIO`, `WEAVE_SCHED_MODE`, `WEAVE_SCHED_STAGES`, `WEAVE_SHARED_L2_EARLY_BLOCKS`, `WEAVE_SM0_STREAM_SCHED`, `WEAVE_STATIC_EXPERT_ORDER`, `WEAVE_STATIC_EXPERT_ORDER_FILE`, `WEAVE_STORE_BLOCK_M`, `WEAVE_STORE_BLOCK_M_L1`, `WEAVE_STORE_BLOCK_M_L2`, `WEAVE_TMA_STORE_STAGES`, `WEAVE_TMEM_PIPELINE_MODE`, `WEAVE_WARP_SPLIT_MODE` |\n"
+        "| H20 SM90 (CUDA host & JIT) | `WEAVE_ALL_IDLE_COMBINE`, `WEAVE_BLOCK_K`, `WEAVE_BLOCK_N_L1`, `WEAVE_BLOCK_N_L2`, `WEAVE_COMBINE_SYNC_CHUNK`, `WEAVE_DBG_DEFINES`, `WEAVE_DEDUP_DISPATCH`, `WEAVE_DEDUP_SCATTER`, `WEAVE_DYN_SCHED`, `WEAVE_EARLY_STREAM_REDUCE`, `WEAVE_EPI_REG_STAGES`, `WEAVE_FAST_PULL`, `WEAVE_FORCE_OFFICIAL`, `WEAVE_H20_CONFIG`, `WEAVE_HBM_SCATTER_QUEUE`, `WEAVE_HEAD_PULL_CHUNK`, `WEAVE_HETERO_MASK_MODE`, `WEAVE_HOT_COLD`, `WEAVE_INLINE_ROLES`, `WEAVE_INTERLEAVE_L1_L2`, `WEAVE_L2_KBLOCK_DEP`, `WEAVE_LOCAL_SCATTER_DEDUP`, `WEAVE_MCAST`, `WEAVE_PIPE_WGMMA`, `WEAVE_PROFILER_LEVEL`, `WEAVE_PROFILER_SKIP_AUTO_CLEAR`, `WEAVE_READY_QUEUE`, `WEAVE_REDUCE_WARPS`, `WEAVE_REG_BALANCE`, `WEAVE_REG_COMBINE`, `WEAVE_RING_BLOCKS`, `WEAVE_SCATTER_ROLE_DISP`, `WEAVE_SM0_STREAM_SCHED`, `WEAVE_SWAPAB_AUTO`, `WEAVE_SWAPAB_EPI_WG`, `WEAVE_SWAPAB_MAX_LOAD`, `WEAVE_SWAPAB_MIN_LOAD`, `WEAVE_SWAPAB_PAD_PCT`, `WEAVE_SWAP_PIPE`, `WEAVE_SWIZZLE_TILES`, `WEAVE_WAGS_L1`, `WEAVE_WAGS_L2` |\n"
+        "| MI308X (HIP build & runner) | `WEAVE_ABLATION_PRESET`, `WEAVE_AITER_SITE`, `WEAVE_ALL_WAVE_COMBINE`, `WEAVE_AMD_8WAVE_MIN_TOK`, `WEAVE_BN2_MODE`, `WEAVE_CLANG`, `WEAVE_COMBINE_SYNC_CHUNK`, `WEAVE_DRY_RUN`, `WEAVE_DUALGROUP_MIN_TOKENS`, `WEAVE_EARLY_STREAM_REDUCE`, `WEAVE_L2_KBLOCK_DEP`, `WEAVE_LLD`, `WEAVE_LOCALITY_DOMAINS`, `WEAVE_LOCAL_SCATTER_DEDUP`, `WEAVE_META_CHUNK_SLOTS`, `WEAVE_OVERLAP_PIPELINE`, `WEAVE_PARALLEL_ROUTE_PLAN`, `WEAVE_PROFILER_LEVEL`, `WEAVE_PY`, `WEAVE_PY_SITE`, `WEAVE_READY_GROUP_SIZE`, `WEAVE_REDUCE_WARPS`, `WEAVE_RET_CHUNK`, `WEAVE_RING_BLOCKS`, `WEAVE_S2_NGROUP_MODE`, `WEAVE_SCATTER_ENV`, `WEAVE_SLOT_CHUNK`, `WEAVE_SM0_STREAM_SCHED`, `WEAVE_SNAP_DIR`, `WEAVE_TH_BM128`, `WEAVE_TH_BM64`, `WEAVE_TURBO_MODES`, `WEAVE_V3225_DIR` |\n"
     )
     return "\n".join(parts)
 

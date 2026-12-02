@@ -9,7 +9,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-SCHEMA = "dacsm-v968-route-ingress-gemm1/1"
+SCHEMA = "weave-v968-route-ingress-gemm1/1"
 MAX_WORLD = 16
 MAX_TOPK = 8
 SORT_BLOCK = 32

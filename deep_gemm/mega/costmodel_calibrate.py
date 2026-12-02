@@ -100,6 +100,65 @@ def variants_v3(family: str, hw=None, only: str = "") -> List[cm.Variant]:
     return out
 
 
+def variants_roofline(family: str, hw=None, hwp=None, ep: int = 1, row_bytes: int = 0,
+                      only: str = "") -> List[cm.Variant]:
+    """Roofline candidate set with empty base_env: full GEMM ladder under default comm {} plus
+    L0-derived comm options (+rp, +l0 on Blackwell; +comm, +epi, +dw8, +d on Hopper)."""
+    from .autotune import SCATTER_EPI, SCATTER_COMM
+    keep = {x.strip() for x in only.split(",") if x.strip()}
+    out: List[cm.Variant] = []
+    if family == "blackwell":
+        for name, g1, g2 in BLACKWELL_TUPLES:
+            g2 = g2 or g1
+            out.append(cm.Variant(name=name, env={"WEAVE_GEMM1_CONFIG": g1, "WEAVE_GEMM2_CONFIG": g2},
+                                  block_m=cm.tuple_block_m(g1), block_m2=cm.tuple_block_m(g2)))
+        if ep > 1 and hwp is not None:
+            q = hwp.reg_pull_bytes(4, row_bytes=row_bytes)
+            if q > 0:
+                for name, g1, g2 in BLACKWELL_TUPLES:
+                    bm = cm.tuple_block_m(g1)
+                    if bm < 64:
+                        continue
+                    g2 = g2 or g1
+                    out.append(cm.Variant(
+                        name=f"{name}+rp{q}",
+                        env={"WEAVE_GEMM1_CONFIG": g1, "WEAVE_GEMM2_CONFIG": g2,
+                             "WEAVE_REG_PULL_BYTES": str(q)},
+                        block_m=bm, block_m2=cm.tuple_block_m(g2)))
+    elif family == "hopper":
+        for name, g1, g2 in HOPPER_V3_TUPLES:
+            out.append(cm.Variant(name=name, env={"WEAVE_GEMM1_CONFIG": g1, "WEAVE_GEMM2_CONFIG": g2},
+                                  block_m=cm.tuple_block_m(g1), block_m2=cm.tuple_block_m(g2)))
+        if ep > 1:
+            for name, g1, g2 in (("h32x64", "32", "64"), ("h64", "64", "64"), ("h128", "128", "128")):
+                out.append(cm.Variant(
+                    name=f"{name}+comm",
+                    env={"WEAVE_GEMM1_CONFIG": g1, "WEAVE_GEMM2_CONFIG": g2, **SCATTER_COMM},
+                    block_m=cm.tuple_block_m(g1), block_m2=cm.tuple_block_m(g2)))
+            out.append(cm.Variant(name="h64+epi",
+                                  env={"WEAVE_GEMM1_CONFIG": "64", "WEAVE_GEMM2_CONFIG": "64", **SCATTER_EPI},
+                                  block_m=64, block_m2=64))
+            out.append(cm.Variant(name="h64+dw8",
+                                  env={"WEAVE_GEMM1_CONFIG": "64", "WEAVE_GEMM2_CONFIG": "64",
+                                       "WEAVE_DISPATCH_WARPS": "8"},
+                                  block_m=64, block_m2=64))
+            if hwp is not None:
+                d = hwp.dispatch_active_sms(4)
+                if d > 0:
+                    out.append(cm.Variant(
+                        name=f"h64+d{d}",
+                        env={"WEAVE_GEMM1_CONFIG": "64", "WEAVE_GEMM2_CONFIG": "64",
+                             "WEAVE_DISPATCH_ACTIVE_SMS": str(d)},
+                        block_m=64, block_m2=64))
+    else:
+        for name, g1, g2 in HOPPER_TUPLES:
+            out.append(cm.Variant(name=name, env={"WEAVE_GEMM1_CONFIG": g1, "WEAVE_GEMM2_CONFIG": g2},
+                                  block_m=cm.tuple_block_m(g1), block_m2=cm.tuple_block_m(g2)))
+    if keep:
+        out = [v for v in out if v.name in keep]
+    return out
+
+
 def design(num_experts: int, num_topk: int, world: int, s_max: int) -> List[Dict[str, int]]:
     """(active experts per rank, rows per expert) grid: dense r sweep at a=largest legal active
     count, plus two lower active counts to separate T0 from the per-expert terms."""
@@ -168,6 +227,24 @@ def design_comm(num_experts: int, num_topk: int, world: int, s_max: int) -> List
     return pts
 
 
+def design_roofline(num_experts: int, num_topk: int, world: int, s_max: int) -> List[Dict[str, Any]]:
+    """Combined grid + communication-diversity calibration design for roofline fitting."""
+    pts: List[Dict[str, Any]] = [dict(kind="grid", **p) for p in design(num_experts, num_topk, world, s_max)]
+    if world > 1:
+        epr = num_experts // world
+        a_c = min(250, epr)
+        trs = []
+        for t in (min(1024, s_max // world), s_max // world):
+            if t > 0 and t not in trs and world * t <= s_max:
+                trs.append(t)
+        for t_r in trs:
+            pts.append(dict(kind="comm", a=a_c, t_r=t_r, kr=0))
+            pts.append(dict(kind="comm", a=a_c, t_r=t_r, kr=num_topk))
+            if a_c >= (num_topk + 1) // 2:
+                pts.append(dict(kind="concentrated", a=a_c, t_r=t_r))
+    return pts
+
+
 def l0_comm_bounds(hwp, hidden: int, dispatch_warps: int = 4) -> Dict[str, object]:
     """L0 reference lower bounds for exposed per-row ingress (`row_in / B_in`) and egress (`row_out / B_out`)."""
     row_in_bytes = float(hidden) * (1.0 + 1.0 / 32.0)   # FP8 row + 4B scale per 128 elements (or UE8M0 per 32)
@@ -191,17 +268,37 @@ def worker(local_rank: int, args):
         os.environ.pop(k)
     hw = at.query_fingerprint(world)
     fam = hw.family
-    E, K, H, I = at.MODEL_PRESETS[args.model]
+    E, K, H, I = at.resolve_model_preset(args.model)
     mma = at.default_mma_type(fam)
     hwp = cm.load_hw_profile(args.hw_profile) if args.hw_profile else None
     is_comm = args.design == "comm"
-    base = {} if is_comm else (hwp.hardware_env(dispatch_warps=4, ep=world) if hwp else {})
-    variants = variants_v3(fam, hw, args.only) if is_comm else variants_for(fam, args.only)
+    is_roof = args.design == "roofline"
+    row_bytes = at.act_row_bytes(H, mma)
+    base = {} if (is_comm or is_roof) else (hwp.hardware_env(dispatch_warps=4, ep=world, row_bytes=row_bytes) if hwp else {})
+    if is_roof:
+        variants = variants_roofline(fam, hw=hw, hwp=hwp, ep=world, row_bytes=row_bytes, only=args.only)
+    elif is_comm:
+        variants = variants_v3(fam, hw, args.only)
+    else:
+        variants = variants_for(fam, args.only)
+    legal = []
+    for v in variants:
+        why = at.static_legal({**base, **v.env}, fam, ep=world, row_bytes=row_bytes)
+        if why:
+            print(f"[cm-calib] drop {v.name}: {why}") if rank == 0 else None
+        else:
+            legal.append(v)
+    variants = legal
     log = print if rank == 0 else (lambda *a, **k: None)
     s_max = args.buffer_s
     wl = at.MoEWorkload(group, hw, E, K, H, I, mma, (s_max + world - 1) // world, seed=args.seed)
     timer = at.Timer(wl, "graph" if fam == "blackwell" else "eager", rounds=args.rounds)
-    pts = design_comm(E, K, world, s_max) if is_comm else design(E, K, world, s_max)
+    if is_roof:
+        pts = design_roofline(E, K, world, s_max)
+    elif is_comm:
+        pts = design_comm(E, K, world, s_max)
+    else:
+        pts = design(E, K, world, s_max)
     log(f"[cm-calib] {hw.hw_id} {args.model} design={args.design} base_env={base} "
         f"variants={[v.name for v in variants]} points={len(pts)}")
 
@@ -223,9 +320,34 @@ def worker(local_rank: int, args):
         wl.set_inputs(s, f"comm_a{a}_t{t_r}_kr{kr}", topk=ti, weights=w)
         return topk, s
 
+    def set_point(p):
+        kind = p.get("kind", "comm" if is_comm else "grid")
+        if kind == "grid":
+            topk, s = cm.grid_topk(E, K, world, p["a"], p["r"])
+            tag = f"grid_a{p['a']}_r{p['r']}"
+            seed = args.seed + 17 * p["r"] + p["a"]
+        elif kind == "comm":
+            topk, s = cm.grid_topk_comm(E, K, world, p["a"], p["t_r"], p["kr"])
+            tag = f"comm_a{p['a']}_t{p['t_r']}_kr{p['kr']}"
+            seed = args.seed + 31 * p["t_r"] + 7 * p["kr"] + p["a"]
+        elif kind == "concentrated":
+            topk, s = cm.grid_topk_concentrated(E, K, world, p["a"], p["t_r"])
+            tag = f"conc_a{p['a']}_t{p['t_r']}"
+            seed = args.seed + 43 * p["t_r"] + p["a"]
+        else:
+            raise ValueError(kind)
+        ti = torch.tensor(topk, dtype=torch.int64)
+        g = torch.Generator().manual_seed(seed)
+        w = torch.softmax(torch.randn((s, K), generator=g, device="cpu"), dim=-1).float()
+        timer.drop()
+        wl.set_inputs(s, tag, topk=ti, weights=w)
+        return topk, s
+
     # -- guard: compile + accuracy of every variant on a mid-size point -----------------
     mid = pts[len(pts) // 2]
-    if is_comm:
+    if is_roof:
+        set_point(mid)
+    elif is_comm:
         set_comm(mid["a"], mid["t_r"], mid["kr"])
     else:
         set_grid(mid["a"], mid["r"])
@@ -260,7 +382,17 @@ def worker(local_rank: int, args):
     # -- measurements -------------------------------------------------------------------
     meas = []
     t_start = time.time()
-    if is_comm:
+    if is_roof:
+        for p in pts:
+            topk, s = set_point(p)
+            times = timer.measure_set(arms)
+            feats = cm.features_from_topk(topk, E, world, all_bms)
+            feat = max(feats, key=lambda f: (f["rows"], f.get("r_in", 0), sum(f["k_tiles"].values())))
+            row = dict(p, S=s, feat=feat, us={n: round(t, 3) for n, t in zip(arm_names, times)})
+            meas.append(row)
+            log(f"[cm-calib] {p['kind']:12s} a={p['a']:4d} S={s:6d} " +
+                " ".join(f"{n}={t:8.1f}" for n, t in zip(arm_names, times)))
+    elif is_comm:
         for p in pts:
             topk, s = set_comm(p["a"], p["t_r"], p["kr"])
             times = timer.measure_set(arms)
@@ -281,7 +413,14 @@ def worker(local_rank: int, args):
                 " ".join(f"{n}={t:8.1f}" for n, t in zip(arm_names, times)))
 
     # -- fit ----------------------------------------------------------------------------
-    if is_comm:
+    if is_roof:
+        cm.fit_roofline_group(variants, meas)
+        for v in variants:
+            log(f"[cm-calib] fit {v.name:14s} BM={v.block_m:3d}/{v.bm2():3d} "
+                f"T0={v.t0_us:6.2f} tau={v.tau_us:6.3f} tx1={v.tau_extra_us:6.3f} "
+                f"gam={v.gamma_us*1e3:5.2f}ns psi={v.psi_us*1e3:5.2f}ns dup={v.dup_us*1e3:5.2f}ns "
+                f"inv_p={v.overlap_inv_p:.2f} rms={v.fit['rms_rel']*100:4.2f}%")
+    elif is_comm:
         for v in variants:
             fpts = [dict(feat=m["feat"], us=m["us"][v.name]) for m in meas]
             coef = cm.fit_variant_features(fpts, v.block_m, v.bm2())
@@ -312,8 +451,8 @@ def worker(local_rank: int, args):
             hw_profile=str(args.hw_profile or ""), wall_s=round(time.time() - t_start, 1),
             created_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         )
-        if is_comm:
-            method["base_env_policy"] = "empty (v3: comm knobs are per-step variants)"
+        if is_comm or is_roof:
+            method["base_env_policy"] = "empty (comm knobs are per-step variants)"
             method.update(l0_comm_bounds(hwp, H))
         prof = cm.OpProfile(
             hw_id=hw.hw_id, model=dict(E=E, K=K, H=H, I=I, shared=0, mma_type=mma, ep=world),
@@ -330,8 +469,8 @@ def worker(local_rank: int, args):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
-    ap.add_argument("--design", choices=("grid", "comm"), default="grid",
-                    help="calibration design: 'grid' (v1/v2 GEMM ladder) or 'comm' (v3 GEMM + comm variants)")
+    ap.add_argument("--design", choices=("roofline", "grid", "comm"), default="roofline",
+                    help="calibration design: 'roofline' (default, p-norm + comm variants), 'grid', or 'comm'")
     ap.add_argument("--num-processes", type=int, default=4)
     ap.add_argument("--hw-profile", default="", help="L0 profile (gives the hardware-determined base env "
                                                      "and the weight-pass lower bound); optional at EP1")

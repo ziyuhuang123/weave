@@ -55,6 +55,28 @@ def run(exe: Path, tests=TESTS, timeout: int = 600) -> List[Dict[str, Any]]:
     return rows
 
 
+def _public_device_name(info: Dict[str, Any]) -> str:
+    from .autotune import normalize_device_name, normalize_gcn_arch
+    cc_str = str(info.get("cc", "") or "").strip()
+    gcn = normalize_gcn_arch(str(info.get("gcn_arch", "") or cc_str))
+    cc_major, cc_minor = 0, 0
+    if not gcn and "." in cc_str:
+        parts = cc_str.split(".", 1)
+        if parts[0].isdigit() and parts[1].isdigit():
+            cc_major, cc_minor = int(parts[0]), int(parts[1])
+    nsm = int(info.get("nsm", 0) or 0)
+    return normalize_device_name(str(info.get("name", "")), cc_major, cc_minor, nsm, gcn)
+
+
+def _sanitize_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        if r.get("test") == "info" and "name" in r:
+            r = dict(r, name=_public_device_name(r))
+        out.append(r)
+    return out
+
+
 def reduce(rows: List[Dict[str, Any]], hw_id: str, family: str) -> cm.HwProfile:
     info = next(r for r in rows if r["test"] == "info")
     nsm = int(info["nsm"])
@@ -83,7 +105,8 @@ def reduce(rows: List[Dict[str, Any]], hw_id: str, family: str) -> cm.HwProfile:
     return cm.HwProfile(hw_id=hw_id, family=family, num_sms=nsm, b_hbm_gbps=round(hbm, 2),
                         b_copy_gbps=round(copy, 2), l_peer_us=round(l_peer, 4), l_flag_us=round(l_flag, 4),
                         b_w_gbps=bw, b_in_gbps=curve("a2a_read"), b_out_gbps=curve("a2a_write"),
-                        source=dict(device=info["name"], cc=info["cc"], ndev=info["ndev"], tool="hwprobe/mb.cu"))
+                        source=dict(device=_public_device_name(info), cc=info["cc"], ndev=info["ndev"],
+                                    tool="hwprobe/mb.cu"))
 
 
 def main(argv=None) -> int:
@@ -102,6 +125,7 @@ def main(argv=None) -> int:
             import torch
             tests = TESTS if torch.cuda.device_count() >= 2 else ("hbm", "copy")
             rows = run(build(Path(d)), tests)
+    rows = _sanitize_rows(rows)
     if args.raw:
         Path(args.raw).write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     prof = reduce(rows, fp.hw_id, fp.family)

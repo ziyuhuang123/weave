@@ -2,7 +2,7 @@
 """CPU-only gate for the vendored V62 2-Node 16xMI308X EP16 champion (arm v62_champion).
 
 Checks, without any ROCm toolchain or GPU:
-  * preset provenance: Nebula job 01a204b684c8479453de03934774988b, production
+  * preset provenance: run ep16-2node-16gpu-v62, production
     P.co sha256 e915ce1f..., 375960 bytes, 0-spill / 1-s_barrier ISA gate;
   * source integrity: the live quoted-include closure of ep16/v62/tree/megamoe_amd.hip
     equals the preset sha256 manifest file-for-file (LF-normalised), the V62 TU
@@ -42,11 +42,11 @@ PRESET = V62 / "v62_champion_preset.json"
 LEDGER = ROOT / "results" / "ep16_mi308x_v62_16gpu_champion.json"
 KNOBS_PY = ROOT / "deep_gemm" / "mega" / "knobs.py"
 
-JOB = "01a204b684c8479453de03934774988b"
+RUN_ID = "ep16-2node-16gpu-v62"
 CO_SHA = "e915ce1f51f53cbba0b4739b1e6497f578a5126590a2f0e4bd238fd59386e8b2"
 # sha256sum R/common/weave_knobs.hpp on the V62 build host (2026-11-22).
 KNOBS_HPP_SHA = "3612153d33ba3531fa1eb4dd510f81ce1c604c485937f1b6553d803677a16e5b"
-SCOPE_PROVENANCE = ("Source files SHA-verified against Nebula job 01a204b684c8479453de03934774988b "
+SCOPE_PROVENANCE = ("Source files SHA-verified against 2-node 16xMI308X EP16 run ep16-2node-16gpu-v62 "
                     "(local build_port.py --champion v62_champion dry-run verified; ROCm rebuild SHA "
                     "check pending on MI308X host)")
 TOOL_ENV = {"WEAVE_CLANG", "WEAVE_LLD", "WEAVE_PY", "WEAVE_SNAP_DIR", "WEAVE_V3225_DIR",
@@ -112,7 +112,7 @@ def preset_suite(preset: dict) -> None:
     print("\n== preset provenance ==")
     check(preset.get("schema") == "weave-ep16-v62-champion-preset/v1", "preset schema")
     check(preset.get("arm") == "v62_champion", "arm = v62_champion")
-    check(preset["provenance"].get("benchmark_nebula_job") == JOB, f"benchmark Nebula job {JOB}")
+    check(preset["provenance"].get("benchmark_run_id") == RUN_ID, f"benchmark run {RUN_ID}")
     co = preset["expected_co"]
     check(co.get("sha256") == CO_SHA and co.get("bytes") == 375960 and co.get("fi_level") == 0,
           "expected production P.co sha256 e915ce1f... / 375960 B / FI_LEVEL=0")
@@ -123,12 +123,12 @@ def preset_suite(preset: dict) -> None:
           f"recorded ISA gate: {g.get('vgpr_count_max')} VGPR, 0 spill, 0 scratch, 1 s_barrier, <=64 KiB LDS")
     for p in (BUILD_V62, BUILD_PORT):
         txt = p.read_text(encoding="utf-8")
-        check(JOB in txt and "e915ce1f" in txt, f"{p.name}: provenance comment cites job + sha256")
+        check(RUN_ID in txt and "e915ce1f" in txt, f"{p.name}: provenance comment cites run + sha256")
     scope = preset.get("scope", "")
     check(SCOPE_PROVENANCE in scope and "silicon-verified" not in scope.lower(),
           "scope states source-SHA + dry-run verification only (ROCm rebuild SHA check pending)")
     raw = PRESET.read_text(encoding="utf-8")
-    check("/home/" not in raw and not re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|pangu://|e01-cn-", raw),
+    check("/home/" not in raw and not re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", raw),
           "no absolute build-host paths / IPs / node names in the preset")
 
 
@@ -229,7 +229,7 @@ def ledger_suite(preset: dict) -> None:
     raw = LEDGER.read_text(encoding="utf-8")
     led = json.loads(raw)
     check(led.get("schema") == "ep16-mi308x-v62-16gpu-champion/v1", "ledger schema")
-    check(led["provenance"].get("benchmark_nebula_job") == JOB, "ledger cites the benchmark job")
+    check(led["provenance"].get("benchmark_run_id") == RUN_ID, "ledger cites the benchmark run")
     models = led["models"]
     check(len(models) == 6, "6 model cells")
     arms = {a["arm"]: a for a in led["arms"]}
@@ -254,7 +254,7 @@ def ledger_suite(preset: dict) -> None:
     r = q["rccl_aiter"]["median_iter_max_us"] / q["arms"]["v62_champion"]["median_iter_max_us"]
     check(abs(r - q["winner_vs_rccl_speedup"]) < 1e-3 and r > 2.27,
           f"qwen38max (2.4T) v62_champion vs RCCL+AITER recomputed {r:.4f}x")
-    check(not re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|pangu://|e01-cn-", raw),
+    check(not re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", raw),
           "no host IPs / node names / cluster log paths in the ledger")
 
 

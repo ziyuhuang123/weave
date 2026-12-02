@@ -1,4 +1,4 @@
-{"test":"info","name":"NVIDIA L20D        ","cc":"10.3","nsm":148,"ndev":4,"l2_MB":126.5,"smem_per_sm":233472}
+{"test":"info","name":"NVIDIA B300","cc":"10.3","nsm":148,"ndev":4,"l2_MB":126.5,"smem_per_sm":233472}
 {"test":"p2p_read","dev":0,"peer":1,"nsm":1,"wps":1,"U":1,"inflight_B_per_warp":512,"footprint_MB":32.0,"npeers":1,"bytes":14848,"ms":0.0317,"GBps":0.47}
 {"test":"p2p_read","dev":0,"peer":1,"nsm":1,"wps":1,"U":2,"inflight_B_per_warp":1024,"footprint_MB":32.0,"npeers":1,"bytes":140288,"ms":0.2545,"GBps":0.55}
 {"test":"p2p_read","dev":0,"peer":1,"nsm":1,"wps":1,"U":4,"inflight_B_per_warp":2048,"footprint_MB":32.0,"npeers":1,"bytes":325632,"ms":0.2912,"GBps":1.12}
@@ -188,7 +188,7 @@
 {"test":"p2p_read","dev":0,"peer":1,"nsm":148,"wps":8,"U":4,"inflight_B_per_warp":2048,"footprint_MB":32.0,"npeers":1,"bytes":368574464,"ms":0.5026,"GBps":733.35}
 {"test":"p2p_read","dev":0,"peer":1,"nsm":148,"wps":8,"U":8,"inflight_B_per_warp":4096,"footprint_MB":32.0,"npeers":1,"bytes":480116736,"ms":0.6451,"GBps":744.27}
 {"test":"p2p_read","dev":0,"peer":1,"nsm":148,"wps":8,"U":16,"inflight_B_per_warp":8192,"footprint_MB":32.0,"npeers":1,"bytes":572260352,"ms":0.7659,"GBps":747.22}
-{"test":"info","name":"NVIDIA L20D        ","cc":"10.3","nsm":148,"ndev":4,"l2_MB":126.5,"smem_per_sm":233472}
+{"test":"info","name":"NVIDIA B300","cc":"10.3","nsm":148,"ndev":4,"l2_MB":126.5,"smem_per_sm":233472}
 {"test":"p2p_write","dev":0,"peer":1,"nsm":1,"wps":1,"U":1,"inflight_B_per_warp":512,"footprint_MB":32.0,"npeers":1,"bytes":14336,"ms":0.0080,"GBps":1.80}
 {"test":"p2p_write","dev":0,"peer":1,"nsm":1,"wps":1,"U":2,"inflight_B_per_warp":1024,"footprint_MB":32.0,"npeers":1,"bytes":207872,"ms":0.0144,"GBps":14.47}
 {"test":"p2p_write","dev":0,"peer":1,"nsm":1,"wps":1,"U":4,"inflight_B_per_warp":2048,"footprint_MB":32.0,"npeers":1,"bytes":436224,"ms":0.0210,"GBps":20.78}
@@ -378,7 +378,7 @@
 {"test":"p2p_write","dev":0,"peer":1,"nsm":148,"wps":8,"U":4,"inflight_B_per_warp":2048,"footprint_MB":32.0,"npeers":1,"bytes":404946944,"ms":0.5811,"GBps":696.92}
 {"test":"p2p_write","dev":0,"peer":1,"nsm":148,"wps":8,"U":8,"inflight_B_per_warp":4096,"footprint_MB":32.0,"npeers":1,"bytes":514064384,"ms":0.7343,"GBps":700.10}
 {"test":"p2p_write","dev":0,"peer":1,"nsm":148,"wps":8,"U":16,"inflight_B_per_warp":8192,"footprint_MB":32.0,"npeers":1,"bytes":611057664,"ms":0.8712,"GBps":701.40}
-{"test":"info","name":"NVIDIA L20D        ","cc":"10.3","nsm":148,"ndev":4,"l2_MB":126.5,"smem_per_sm":233472}
+{"test":"info","name":"NVIDIA B300","cc":"10.3","nsm":148,"ndev":4,"l2_MB":126.5,"smem_per_sm":233472}
 {"test":"a2a_read","dev":0,"peer":-1,"nsm":16,"wps":2,"U":2,"inflight_B_per_warp":1024,"footprint_MB":32.0,"npeers":3,"bytes":884736,"ms":0.0629,"GBps":14.06}
 {"test":"a2a_read","dev":1,"peer":-1,"nsm":16,"wps":2,"U":2,"inflight_B_per_warp":1024,"footprint_MB":32.0,"npeers":3,"bytes":884736,"ms":0.0627,"GBps":14.11}
 {"test":"a2a_read","dev":2,"peer":-1,"nsm":16,"wps":2,"U":2,"inflight_B_per_warp":1024,"footprint_MB":32.0,"npeers":3,"bytes":884736,"ms":0.0618,"GBps":14.32}
@@ -595,7 +595,7 @@
 {"test":"a2a_read","dev":1,"peer":-1,"nsm":148,"wps":8,"U":8,"inflight_B_per_warp":4096,"footprint_MB":32.0,"npeers":3,"bytes":451018752,"ms":0.7004,"GBps":643.99}
 {"test":"a2a_read","dev":2,"peer":-1,"nsm":148,"wps":8,"U":8,"inflight_B_per_warp":4096,"footprint_MB":32.0,"npeers":3,"bytes":451018752,"ms":0.7008,"GBps":643.58}
 {"test":"a2a_read","dev":3,"peer":-1,"nsm":148,"wps":8,"U":8,"inflight_B_per_warp":4096,"footprint_MB":32.0,"npeers":3,"bytes":451018752,"ms":0.6992,"GBps":645.08}
-{"test":"info","name":"NVIDIA L20D        ","cc":"10.3","nsm":148,"ndev":4,"l2_MB":126.5,"smem_per_sm":233472}
+{"test":"info","name":"NVIDIA B300","cc":"10.3","nsm":148,"ndev":4,"l2_MB":126.5,"smem_per_sm":233472}
 {"test":"a2a_write","dev":0,"peer":-1,"nsm":16,"wps":2,"U":2,"inflight_B_per_warp":1024,"footprint_MB":32.0,"npeers":3,"bytes":1081344,"ms":0.0121,"GBps":89.40}
 {"test":"a2a_write","dev":1,"peer":-1,"nsm":16,"wps":2,"U":2,"inflight_B_per_warp":1024,"footprint_MB":32.0,"npeers":3,"bytes":1081344,"ms":0.0121,"GBps":89.63}
 {"test":"a2a_write","dev":2,"peer":-1,"nsm":16,"wps":2,"U":2,"inflight_B_per_warp":1024,"footprint_MB":32.0,"npeers":3,"bytes":1081344,"ms":0.0109,"GBps":98.81}

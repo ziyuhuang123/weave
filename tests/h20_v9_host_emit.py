@@ -17,6 +17,7 @@ compared against the emitter's mirror, so a drift in either fails loudly.
 from __future__ import annotations
 
 import functools
+import os
 import platform
 import subprocess
 import time
@@ -27,9 +28,10 @@ SM90_HEADER = ROOT / "csrc/jit_kernels/heuristics/sm90_mega_moe.hpp"
 IMPL_HEADER = ROOT / "csrc/jit_kernels/impls/sm90_fp8_mega_moe.hpp"
 EMITTER_SRC = ROOT / "tests/h20_v9_host_emitter.cpp"
 SHIM_DIRS = (ROOT / "tests/h20_v9_host_shim",)
+_TP_FALLBACK = Path(os.environ["WEAVE_THIRD_PARTY_DIR"]) if os.environ.get("WEAVE_THIRD_PARTY_DIR") else None
 INCLUDE_FALLBACKS = (
-    ROOT.parent / "weave_unified_cpp" / "third-party" / "cutlass" / "include",
-    ROOT.parent / "weave_unified_cpp" / "third-party" / "deep_jit" / "include",
+    (_TP_FALLBACK / "cutlass" / "include", _TP_FALLBACK / "deep_jit" / "include")
+    if _TP_FALLBACK is not None else ()
 )
 WSL_CUDA_INCLUDES = ("/usr/local/cuda/include",
                      "/usr/local/cuda/targets/x86_64-linux/include/cccl")

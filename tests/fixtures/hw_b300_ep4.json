@@ -1,5 +1,5 @@
 {
- "hw_id": "sm103_nvidia_sm103_148sm_ep4",
+ "hw_id": "sm103_nvidia_b300_148sm_ep4",
  "family": "blackwell",
  "num_sms": 148,
  "b_hbm_gbps": 6602.99,
@@ -174,7 +174,7 @@
   ]
  },
  "source": {
-  "device": "NVIDIA L20D        ",
+  "device": "NVIDIA B300",
   "cc": "10.3",
   "ndev": 4,
   "tool": "hwprobe/mb.cu"

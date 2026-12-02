@@ -356,7 +356,7 @@ def worker(local_rank, args):
     fam = hw.family
     if fam not in ("blackwell", "hopper"):
         raise SystemExit(f"[cm-e2e] unsupported family {fam!r} (this bench supports SM10x / SM90)")
-    E, K, H, I = at.MODEL_PRESETS[args.model]
+    E, K, H, I = at.resolve_model_preset(args.model)
     mma = at.default_mma_type(fam)
 
     op_path = Path(args.op_profile).expanduser()
@@ -404,7 +404,7 @@ def worker(local_rank, args):
         variants=[dict(name=v.name, block_m=int(v.block_m), block_m2=v.bm2(), env=dict(v.env),
                        t0_us=v.t0_us, tau_us=v.tau_us, tau_extra_us=v.tau_extra_us,
                        tau_extra2_us=v.tau_extra2_us, gamma_us=v.gamma_us,
-                       pi_us=v.pi_us, psi_us=v.psi_us, fit=v.fit) for v in variants],
+                       pi_us=v.pi_us, psi_us=v.psi_us, dup_us=v.dup_us, overlap_inv_p=v.overlap_inv_p, fit=v.fit) for v in variants],
         op_profile_method={k: prof.method[k] for k in
                            ("design", "base_env_policy", "timing", "rounds", "wall_s", "created_utc",
                             "weight_pass_lower_bound_us", "pi_lb_in_us", "pi_lb_out_us")

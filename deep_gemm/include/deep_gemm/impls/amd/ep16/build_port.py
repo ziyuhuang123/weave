@@ -25,7 +25,7 @@ _ap.add_argument("--dry-run", action="store_true",
                  help="print the resolved WEAVE_* -> -D macro mapping and exit "
                       "without invoking the ROCm toolchain")
 _ap.add_argument("--champion", choices=("v62_champion", "v70_champion"), default=None,
-                 help="build the V62 (ep16/v62/, Nebula job 01a204b684c8479453de03934774988b, "
+                 help="build the V62 (ep16/v62/, run ep16-2node-16gpu-v62, "
                       "P.co sha256 e915ce1f...) or V70 Path-B 160x256 (ep16/v70/, 32 KiB dynamic LDS, "
                       "all 17 active MI308X WEAVE_* knobs + 3 CU modes) EP16 champion TU")
 _ARGS, _REST = _ap.parse_known_args()

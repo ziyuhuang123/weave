@@ -4,8 +4,8 @@
   "reality_boundary": "Compilation evidence only. No GPU execution on this host: the local GPU is not a target device and application control blocks freshly built unsigned executables. The device rails run on a target GPU via tests/test_cost_model_eq123.cpp.",
   "includes": [
     "./deep_gemm/include",
-    "../weave_unified_cpp/third-party/cutlass/include",
-    "../weave_unified_cpp/third-party/deep_jit/include"
+    "third-party/cutlass/include",
+    "third-party/deep_jit/include"
   ],
   "nvcc": "nvcc.EXE",
   "gates": {

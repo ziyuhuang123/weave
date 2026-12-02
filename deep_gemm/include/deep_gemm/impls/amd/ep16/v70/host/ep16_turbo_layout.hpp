@@ -541,7 +541,7 @@ static inline int ep16_turbo_plan_scratch(const Ep16TurboShape& s, Ep16ScratchLa
   sz[EP16_SC_SOURCE_BUCKET_ROWS] = 16ull * 4ull;      zr[EP16_SC_SOURCE_BUCKET_ROWS] = 1u;
   sz[EP16_SC_CK_A] = ((64ull + 16ull * (RR / 16ull) + 255ull) & ~255ull) + 2ull * 1024ull * 4ull + 4096ull;
 #ifdef V44_CKA_SHADOW
-  // opus55 v44 G2: s1 sorted ids (kernel ABI union alias of ck_a_scale, MUST stay intact)
+  // v44 G2: s1 sorted ids (kernel ABI union alias of ck_a_scale, MUST stay intact)
   //   + cached row-sorted A shadow = A rows + A scales + identity ids (r88 layout)
   sz[EP16_SC_CK_A_SCALE] = ep16t_align_up((RR + 64ull) * 4ull, 4096ull) +
                            ep16t_align_up(RR * (uint64_t)s.hidden, 4096ull) +

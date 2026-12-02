@@ -601,10 +601,10 @@ def _note_cfg_hw(doc):
     return cfg, hw
 
 
-PANEL_A_INTERNAL_STRINGS = ("SKILL.md", "nic_capture", "fic2_soe_bond")
+PANEL_A_INTERNAL_STRINGS = ("SKILL.md", "nic_capture", "rdma_bond")
 
 
-def test_ep16_rdma_unavailable_note_documents_fic2_soe():
+def test_ep16_rdma_unavailable_note_documents_direct_verbs_hca():
     """No collectable Inter-Node RDMA NIC counter: Panel A labels the xGMI curve
     Intra-Node and draws ONE clean footnote line; the real device evidence stays in
     the validator report (panel_a_rdma_evidence), never on the figure."""
@@ -616,8 +616,8 @@ def test_ep16_rdma_unavailable_note_documents_fic2_soe():
     note = R.panel_a_rdma_note(cfg, hw, d)
     assert note == "Inter-Node RDMA NIC counters unavailable on this HCA (omitted, not zero-filled)", note
     evidence = R.panel_a_rdma_evidence(cfg, hw, d)
-    for token in ("UNAVAILABLE", "fic2_soe_bond0..3", "Alibaba EIC SOE Driver HCA", "4: ACTIVE",
-                  "300 Gb/sec (12X EDR)", "hw_counters=[]", "error: Invalid argument", "EIC/SolarRDMA"):
+    for token in ("UNAVAILABLE", "rdma_bond0..3", "Direct-Verbs RDMA HCA", "4: ACTIVE",
+                  "300 Gb/sec (12X EDR)", "hw_counters=[]", "error: Invalid argument", "direct-verbs RDMA"):
         assert token in evidence, (token, evidence)
     drawn = [t for w, t in R.display_strings(cfg, dict(hw=hw, doc=d)) if w == "panel A RDMA fabric note"]
     assert drawn == [note], drawn

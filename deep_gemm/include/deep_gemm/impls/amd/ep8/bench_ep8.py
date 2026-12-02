@@ -86,9 +86,9 @@ DEFAULT_SEQLENS = [16, 128, 1024, 8192, 16384]
 # Source 1: ./amd_ep8_artifacts
 # Source 2: ./amd_ep8_artifacts
 #           and ./amd_ep8_artifacts
-#           (The authoritative origin of /home/logs/weave_4p4_lab2/tools/d4five_report.py `OFF` values).
-# Source 3: /home/logs/weave_4p4_lab2/HANDOFF_AMD_TO_AGY.txt (vLLM EP8 on DeepSeek-V4-Flash).
-# Official SGLang-EP8 8-GPU table (us) from rebuttal/baseline/amd/amd_strongest_baselines_30cells.csv
+#           (Authoritative EP8 baseline report values).
+# Source 3: vLLM EP8 baseline on DeepSeek-V4-Flash.
+# Official SGLang-EP8 8-GPU table (us) from amd_strongest_baselines_30cells.csv
 SGLANG_EP8_US: dict[tuple[str, int], float] = {
     ("qwen38max", 16): 1225.73, ("qwen38max", 128): 1347.94, ("qwen38max", 1024): 2930.14, ("qwen38max", 8192): 15295.46, ("qwen38max", 16384): 29990.50,
     ("minimax_m3", 16): 961.84, ("minimax_m3", 128): 1068.93, ("minimax_m3", 1024): 1546.94, ("minimax_m3", 8192): 8709.90, ("minimax_m3", 16384): 8752.90,
@@ -125,7 +125,7 @@ AITER_EP8_US: dict[str, dict[int, float]] = {
     },
 }
 
-# Note: dacsm-amdbase official baseline (warmup20 + 3 rounds x 100 iters, slowest rank median).
+# Note: AMDBase official baseline (warmup20 + 3 rounds x 100 iters, slowest rank median).
 # S=16 uses official S=32; S=16384 uses official S=16000.
 DACSM_AMDBASE_EP8_US: dict[str, dict[int, float]] = {
     "minimax_m3": {
@@ -425,7 +425,7 @@ def full_compare_f64(actual: Any, expected: Any, rank: int, actual_path: Any, ex
         expected.detach().float().cpu().numpy().astype("<f4", copy=False).tofile(expected_path)
     finite = bool(torch.isfinite(actual).all().item() and torch.isfinite(expected).all().item())
     result: dict[str, Any] = {
-        "schema": "dacsm-full-reference-result/2",
+        "schema": "weave-ep8-full-reference-result/2",
         "rank": int(rank),
         "finite": finite,
         "all_elements_checked": int(actual.numel()),
@@ -1037,8 +1037,9 @@ def run_cpu_selftest(args: argparse.Namespace) -> int:
         "abi_30cells_check": [],
     }
 
-    # 1. Byte-exact check against /home/logs/weave_4p4_lab2/work/ep8_m16_runtime_v1/weight_source_randn_cpu_v1/rank0.pt
-    wt_ref_path = Path("/home/logs/weave_4p4_lab2/work/ep8_m16_runtime_v1/weight_source_randn_cpu_v1/rank0.pt")
+    # 1. Byte-exact check against reference weight_source_randn_cpu_v1/rank0.pt (set WEAVE_EP8_REF_DIR)
+    fix_root = Path(os.environ.get("WEAVE_EP8_REF_DIR", "ep8_m16_runtime_v1"))
+    wt_ref_path = fix_root / "weight_source_randn_cpu_v1/rank0.pt"
     if not wt_ref_path.is_file():
         raise FileNotFoundError(f"missing reference weight file: {wt_ref_path}")
     dsk_spec = MODEL_SPECS["DeepSeek-V4-Flash"]
@@ -1061,7 +1062,6 @@ def run_cpu_selftest(args: argparse.Namespace) -> int:
 
     # 2. Byte-exact check against dynamic_s{16,128,1024,8192,16384}_realroute_v1/S{S}/rank0.pt
     dsk_idx, dsk_w, dsk_route_sha = load_route_table_cpu(args.routes_dir, dsk_spec, torch)
-    fix_root = Path("/home/logs/weave_4p4_lab2/work/ep8_m16_runtime_v1")
     for s_val in DEFAULT_SEQLENS:
         ref_dyn_path = fix_root / f"dynamic_s{s_val}_realroute_v1/S{s_val}/rank0.pt"
         ref_dyn = torch.load(ref_dyn_path, map_location="cpu", weights_only=True)
@@ -1274,7 +1274,7 @@ def main() -> int:
     here = Path(__file__).resolve().parent
     extra_paths = [
         str(here),
-        "/home/logs/weave_4p4_lab2/work/probe_runtime_20261115T1345Z/runtime",
+        *( [os.environ["WEAVE_EP8_RUNTIME_DIR"]] if os.environ.get("WEAVE_EP8_RUNTIME_DIR") else [] ),
         str(package / "runtime/code"),
         str(package / "support"),
     ]

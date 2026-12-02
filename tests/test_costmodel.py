@@ -21,7 +21,7 @@ def _load_modules():
     package.__package__ = package_name
     sys.modules[package_name] = package
     modules = []
-    for name in ("costmodel", "autotune", "costmodel_calibrate"):
+    for name in ("costmodel", "autotune", "hwprobe", "costmodel_calibrate"):
         fullname = f"{package_name}.{name}"
         spec = importlib.util.spec_from_file_location(fullname, MEGA / f"{name}.py")
         module = importlib.util.module_from_spec(spec)
@@ -32,7 +32,7 @@ def _load_modules():
     return modules
 
 
-cm, at, cc = _load_modules()
+cm, at, hp, cc = _load_modules()
 MK = (8, 2, 64, 32, 0, "fp8xfp4")
 HW = at.HardwareFingerprint(10, 3, "NVIDIA SM103", 148, 233472, 126 * 2**20, 4)
 
@@ -155,10 +155,28 @@ class CostModelTests(unittest.TestCase):
 
     def test_hardware_fixture_env(self):
         prof = cm.load_hw_profile(REPO / "tests" / "fixtures" / "hw_b300_ep4.json")
+        self.assertEqual(prof.hw_id, "sm103_nvidia_b300_148sm_ep4")
+        self.assertEqual(prof.source.get("device"), "NVIDIA B300")
         env = prof.hardware_env(dispatch_warps=4, ep=4)
         self.assertEqual(env.get("WEAVE_REG_PULL_BYTES"), "2048")
         self.assertNotIn("WEAVE_DISPATCH_ACTIVE_SMS", env)
         self.assertEqual(prof.hardware_env(dispatch_warps=4, ep=1), {})
+
+    def test_hwprobe_reduce_sanitizes_device_name(self):
+        import json as _json
+        rows = []
+        for fn in ("b300_pass1.jsonl", "b300_sweep.jsonl"):
+            for line in (REPO / "tests" / "fixtures" / fn).read_text(encoding="utf-8").splitlines():
+                if line.startswith("{"):
+                    rows.append(_json.loads(line))
+        # Inject a raw non-public device name into info rows and verify reduce/_sanitize_rows strip it.
+        dirty = [dict(r, name="NVIDIA Engineering Sample        ") if r.get("test") == "info" else r for r in rows]
+        cleaned = hp._sanitize_rows(dirty)
+        self.assertTrue(all(r["name"] == "NVIDIA B300" for r in cleaned if r.get("test") == "info"))
+        prof = hp.reduce(dirty, "sm103_nvidia_b300_148sm_ep4", "blackwell")
+        self.assertEqual(prof.source["device"], "NVIDIA B300")
+        self.assertEqual(prof.hw_id, "sm103_nvidia_b300_148sm_ep4")
+        self.assertGreater(prof.b_hbm_gbps, 6000.0)
 
     def test_runtime_selector_costmodel_and_sticky(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -853,6 +871,69 @@ class CostModelTests(unittest.TestCase):
             self.assertTrue(fake_selector.kwargs["async_features"])
             self.assertIs(fake_selector.kwargs["feat_fn"]([64, 96]), result)
             zero_sync.assert_called_once_with(buffer, 2, (64, 96))
+
+
+    def test_grid_topk_concentrated_and_roofline_fit(self):
+        tk, s = cm.grid_topk_concentrated(128, 4, 4, 16, 128)
+        self.assertEqual(s, 512)
+        feats = cm.features_from_topk(tk, 128, 4, [64, 128])
+        for f in feats:
+            self.assertEqual(f["rows"], 512)
+            self.assertEqual(f["r_in"], 512)
+            self.assertEqual(f["u_in"], 256)
+
+        pts = cc.design_roofline(128, 4, 4, 8192)
+        self.assertTrue(any(p["kind"] == "grid" for p in pts))
+        self.assertTrue(any(p["kind"] == "comm" for p in pts))
+        self.assertTrue(any(p["kind"] == "concentrated" for p in pts))
+
+        planted = cm.Variant("p", {}, 128, t0_us=45.0, tau_us=2.0, tau_extra_us=1.2,
+                             gamma_us=0.012, psi_us=0.004, dup_us=0.018, overlap_inv_p=0.35)
+        fpts = []
+        for p in pts:
+            if p["kind"] == "grid":
+                gtk, _ = cm.grid_topk(128, 4, 4, p["a"], p["r"])
+            elif p["kind"] == "comm":
+                gtk, _ = cm.grid_topk_comm(128, 4, 4, p["a"], p["t_r"], p["kr"])
+            else:
+                gtk, _ = cm.grid_topk_concentrated(128, 4, 4, p["a"], p["t_r"])
+            f = cm.features_from_topk(gtk, 128, 4, [128])[0]
+            fpts.append(dict(feat=f, us=cm.predict_features(planted, [f]).us))
+
+        coef = cm.fit_variant_roofline(fpts, 128)
+        self.assertLess(coef["stats"]["rms_rel"], 0.01)
+        fitted = cm.apply_fit_roofline(cm.Variant("p", {}, 128), coef)
+        for item in fpts:
+            got = cm.predict_features(fitted, [item["feat"]]).us
+            self.assertAlmostEqual(got, item["us"], delta=max(2.0, 0.02 * item["us"]))
+
+        hwp = cm.load_hw_profile(REPO / "tests" / "fixtures" / "hw_b300_ep4.json")
+        v_3072 = cc.variants_roofline("blackwell", hwp=hwp, ep=4, row_bytes=3072)
+        self.assertFalse(any("+rp" in v.name for v in v_3072))
+        v_4096 = cc.variants_roofline("blackwell", hwp=hwp, ep=4, row_bytes=4096)
+        self.assertTrue(any(v.name == "bm192+rp2048" for v in v_4096))
+        self.assertFalse(any(v.name == "bm192+l0" for v in v_4096))
+        self.assertFalse(any(v.name == "bm32+rp2048" for v in v_4096))
+        # test fit_roofline_group pools comm params across bm>=128 within same comm env
+        grp = [
+            cm.Variant("bm128", {"WEAVE_GEMM1_CONFIG": "128:32:128:0:1"}, 128),
+            cm.Variant("bm192", {"WEAVE_GEMM1_CONFIG": "192:32"}, 192),
+        ]
+        mpts = []
+        for p in pts:
+            gtk, _ = (cm.grid_topk(128, 4, 4, p["a"], p["r"]) if p["kind"] == "grid"
+                      else cm.grid_topk_comm(128, 4, 4, p["a"], p["t_r"], p["kr"]) if p["kind"] == "comm"
+                      else cm.grid_topk_concentrated(128, 4, 4, p["a"], p["t_r"]))
+            f = cm.features_from_topk(gtk, 128, 4, [128, 192])[0]
+            mpts.append(dict(feat=f, us={
+                "bm128": cm.predict_features(cm.Variant("a", {}, 128, t0_us=45, tau_us=2.0, tau_extra_us=1.2,
+                                                       gamma_us=0.012, psi_us=0.004, dup_us=0.018, overlap_inv_p=0.35), [f]).us,
+                "bm192": cm.predict_features(cm.Variant("b", {}, 192, t0_us=45, tau_us=2.1, tau_extra_us=1.3,
+                                                       gamma_us=0.012, psi_us=0.004, dup_us=0.018, overlap_inv_p=0.35), [f]).us,
+            }))
+        cm.fit_roofline_group(grp, mpts)
+        self.assertAlmostEqual(grp[0].gamma_us, grp[1].gamma_us, delta=1e-6)
+        self.assertLess(grp[0].fit["rms_rel"], 0.01)
 
 
 if __name__ == "__main__":

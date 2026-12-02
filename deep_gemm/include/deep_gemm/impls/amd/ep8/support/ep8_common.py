@@ -107,8 +107,7 @@ def local_tokens(global_s: int, world_size: int) -> int:
 
 
 def hist_relative_path(model: str, source_s: int) -> str:
-    return ("weave_v1/rebuttal/amd_mi308x/megamoe/mn_v2/"
-            f"costmodel/bench_hist/{model}_S{source_s}.bin")
+    return f"bench_hist/{model}_S{source_s}.bin"
 
 
 def hist_path(repo_root: Path, model: str, source_s: int) -> Path:

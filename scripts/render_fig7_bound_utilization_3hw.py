@@ -43,6 +43,7 @@ import math
 import os
 import pathlib
 import pickle
+import re
 import shutil
 import statistics
 import sys
@@ -111,8 +112,9 @@ BOUND_MARKER = {
                          markeredgewidth=0.6),
 }
 BOUND_LABEL = {"memory": "HBM-bound", "interconnect": "Comm-bound", "compute": "Compute-bound"}
-FORBIDDEN = ["B300", "L20D", "dynamicMK", "v33", "v28", "v70", "v58", "v1864", "D7", "AGY", "ours_tuned",
+FORBIDDEN = ["B300", "dynamicMK", "v33", "v28", "v70", "v58", "v1864", "D7", "AGY", "ours_tuned",
              "all16", "megamoe4p4", "Residency"]
+FORBIDDEN_RE = [re.compile(r"\bL2\d[A-Za-z]\b", re.IGNORECASE)]
 
 # ----------------------------------------------------------------- hardware peaks
 # All three rows use ONE bound model (scripts/weave_bound.py): theoretical peaks only,
@@ -134,6 +136,18 @@ HW_SPEC = {
 
 def sha256(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _logical_source_path(path: pathlib.Path) -> str:
+    resolved = path.resolve()
+    try:
+        return resolved.relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        pass
+    try:
+        return (pathlib.Path("paper_data") / resolved.relative_to(PAPER_DATA.resolve())).as_posix()
+    except ValueError:
+        return path.name
 
 
 def gm(vals):
@@ -296,7 +310,7 @@ def rebuild_ledger() -> dict:
                               "Qwen3.5-397B S=16K) and is kept for reference only",
         ),
         hardware=HW_SPEC,
-        sources=[dict(path=str(p), sha256=sha256(p)) for p in sources],
+        sources=[dict(path=_logical_source_path(p), sha256=sha256(p)) for p in sources],
         latency_selection=dict(
             SM103="Fig. 7 load_b300(): Weave = ours_nvfp4_geo_table_us, DeepGEMM-MegaMoE = deepgemm_official_us, "
                   "FlashInfer = min over final_grid_fi_30pt.json (t_mega_us_slow + t_reduce_us) else "
@@ -494,6 +508,8 @@ def render(ledger: dict, out_png: pathlib.Path, out_pdf: pathlib.Path | None) ->
             continue
         for f in FORBIDDEN:
             assert f.lower() not in s.lower(), f"forbidden {f!r} in drawn text {s!r}"
+        for pat in FORBIDDEN_RE:
+            assert not pat.search(s), f"forbidden internal SKU pattern in drawn text {s!r}"
         bb = t.get_window_extent(rnd)
         assert (bb.x0 >= -0.5 and bb.y0 >= -0.5 and bb.x1 <= fig.bbox.width + 0.5
                 and bb.y1 <= fig.bbox.height + 0.5), f"text outside canvas: {s!r} {bb}"

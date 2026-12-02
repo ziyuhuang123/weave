@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------
 set -euo pipefail
 
-WEAVE_UNIFIED_ROOT="${WEAVE_UNIFIED_ROOT:-$HOME/work/weave_unified_cpp}"
+WEAVE_UNIFIED_ROOT="${WEAVE_UNIFIED_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 PYTHON="${PYTHON:-python3}"
 S_GLOBAL="${S_GLOBAL:-1024}"
 

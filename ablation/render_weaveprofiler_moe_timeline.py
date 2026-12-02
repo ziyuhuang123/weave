@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """Unified 3-panel WeaveProfiler MoE timeline renderer (annotated v3).
 
@@ -857,7 +857,7 @@ RDMA_NOTE_NONE = "Inter-Node RDMA NIC counters not recorded in this capture (omi
 
 
 def _device_range(devs) -> str:
-    """'fic2_soe_bond0..3' for one contiguous device family, else a comma list."""
+    """'rdma_bond0..3' for one contiguous device family, else a comma list."""
     devs = [str(d) for d in devs]
     if not devs:
         return ""

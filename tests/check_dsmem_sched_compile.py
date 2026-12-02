@@ -63,11 +63,11 @@ VSDEVCMD = (
     r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"
     r"\Common7\Tools\VsDevCmd.bat"
 )
-# The repo's cutlass/deep_jit submodules may be unpopulated in a worktree; the
-# sibling checkout carries the same pinned headers.
+# Optional fallback when third-party submodules are stored outside this worktree.
+_TP_FALLBACK = Path(os.environ["WEAVE_THIRD_PARTY_DIR"]) if os.environ.get("WEAVE_THIRD_PARTY_DIR") else None
 INCLUDE_FALLBACKS = (
-    ROOT.parent / "weave_unified_cpp" / "third-party" / "cutlass" / "include",
-    ROOT.parent / "weave_unified_cpp" / "third-party" / "deep_jit" / "include",
+    (_TP_FALLBACK / "cutlass" / "include", _TP_FALLBACK / "deep_jit" / "include")
+    if _TP_FALLBACK is not None else ()
 )
 
 

@@ -14,9 +14,9 @@
     "vgpr_spill_kernels": 0,
     "sgpr_to_vgpr_lane_spill_max": 208,
     "private_segment_fixed_size_max": 0,
-    "path": "/tmp/weave_ep8_lab/repo/deep_gemm/include/deep_gemm/impls/amd/ep8/ep8_agpr_champ/stage.s",
+    "path": "deep_gemm/include/deep_gemm/impls/amd/ep8/ep8_agpr_champ/stage.s",
     "post_link_elf": {
-      "co_path": "/tmp/weave_ep8_lab/repo/deep_gemm/include/deep_gemm/impls/amd/ep8/ep8_agpr_champ/P.co",
+      "co_path": "deep_gemm/include/deep_gemm/impls/amd/ep8/ep8_agpr_champ/P.co",
       "entry_symbol_present": true,
       "co_scratch_load": 0,
       "co_scratch_store": 0,

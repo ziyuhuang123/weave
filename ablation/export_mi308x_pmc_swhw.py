@@ -653,8 +653,8 @@ def build_trace(dump: str, pmc_bin: str, pmc_json: str, out_gz: str, model: str,
             if ep == 16 and hwrep.get("nic"):
                 hwrep["nic"]["rdma_skipped_reason"] = (
                     "RDMA NIC sysfs counters were readable (nic_capture.ports) but zero bytes "
-                    "moved inside the FI window: the EIC/SolarRDMA GPU-initiated data path "
-                    "(caller-owned SQ/CQ rings, EIC_ALLOC_GPU) is not counted by any host-readable "
+                    "moved inside the FI window: the GPU-initiated direct-verbs RDMA data path "
+                    "(caller-owned SQ/CQ rings) is not counted by any host-readable "
                     "sysfs / ethtool / rdma-statistic counter on this cluster; the optional RDMA "
                     "curves are omitted instead of drawing dead zero lines")
             series.pop("rdma_rx", None)

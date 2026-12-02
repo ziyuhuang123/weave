@@ -71,7 +71,7 @@ def worker(local_rank, args):
     from deep_gemm.mega import autotune as at
     hw = at.query_fingerprint(world)
     fam = hw.family
-    E, K, H, I = at.MODEL_PRESETS[args.model]
+    E, K, H, I = at.resolve_model_preset(args.model)
     mma = at.default_mma_type(fam)
     s_list = [int(s) for s in args.s_list.split(",")]
     buf_s = max([args.buffer_s] + s_list)  # same symmetric-buffer size as the autotune run
@@ -294,7 +294,7 @@ def precompile_arms(args):
     _clear_weave_env()
     hw = at.query_fingerprint(args.num_processes)
     fam = hw.family
-    E, K, H, I = at.MODEL_PRESETS[args.model]
+    E, K, H, I = at.resolve_model_preset(args.model)
     mma = at.default_mma_type(fam)
     s_list = [int(s) for s in args.s_list.split(",")]
     buf_s = max([args.buffer_s] + s_list)

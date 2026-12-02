@@ -156,7 +156,7 @@ def compute_reference(*, model: str, global_s: int, rank: int,
     expected = recv_flat.reshape(world_size, t_local, hidden).float().sum(dim=0)
 
     metadata = {
-        "schema": "dacsm-independent-reference/2",
+        "schema": "weave-ep8-independent-reference/2",
         "model": model,
         "global_S": int(global_s),
         "local_tokens": int(t_local),
@@ -312,7 +312,7 @@ def full_compare(actual: torch.Tensor, expected: torch.Tensor, rank: int,
     actual_sha = _tensor_sha256(actual)
     expected_sha = _tensor_sha256(expected)
     base = {
-        "schema": "dacsm-full-reference-result/2",
+        "schema": "weave-ep8-full-reference-result/2",
         "rank": int(rank),
         "finite": finite,
         "all_elements_checked": int(actual.numel()),
@@ -381,7 +381,7 @@ def verify_all_ranks(actual: torch.Tensor, expected: torch.Tensor, rank: int,
         )
     except Exception as exc:
         result = {
-            "schema": "dacsm-full-reference-result/2",
+            "schema": "weave-ep8-full-reference-result/2",
             "rank": int(rank),
             "correct": False,
             "all_elements_checked": 0,
@@ -413,7 +413,7 @@ def verify_all_ranks(actual: torch.Tensor, expected: torch.Tensor, rank: int,
         # max_row 只在越过 HARD 门槛时才算违规。
         all_ok = bool(complete and all_checked and not hard_violations)
     receipt = {
-        "schema": "dacsm-full-reference-receipt/2",
+        "schema": "weave-ep8-full-reference-receipt/2",
         "ok": all_ok,
         "world_size": int(dist.get_world_size()),
         "ranks_checked": ranks,

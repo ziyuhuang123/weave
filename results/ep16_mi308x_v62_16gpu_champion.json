@@ -1,10 +1,10 @@
 {
  "schema": "ep16-mi308x-v62-16gpu-champion/v1",
- "description": "V62 2-Node 16xMI308X EP16 6-model x 5-arm measured ledger (lean derivation of the Nebula champion-verification record); the champion arm v62_champion corresponds to the TU vendored at deep_gemm/include/deep_gemm/impls/amd/ep16/v62/ (build: build_port.py --champion v62_champion; sources SHA-verified, local dry run only, ROCm rebuild SHA check pending on MI308X host)",
+ "description": "V62 2-Node 16xMI308X EP16 6-model x 5-arm measured ledger (lean derivation of the 16-GPU champion-verification record); the champion arm v62_champion corresponds to the TU vendored at deep_gemm/include/deep_gemm/impls/amd/ep16/v62/ (build: build_port.py --champion v62_champion; sources SHA-verified, local dry run only, ROCm rebuild SHA check pending on MI308X host)",
  "provenance": {
-  "source_record": "v62_16gpu_results.json (schema v62-nebula-16gpu-champion-verification/1, generated 2026-11-22T20:10:03Z)",
+  "source_record": "v62_16gpu_results.json (schema v62-16gpu-champion-verification/1, generated 2026-11-22T20:10:03Z)",
   "source_record_sha256": "bff19bcc4a807bb91e0acfdcb73e89e10a44c609b36ad66978f29fd52619df33",
-  "benchmark_nebula_job": "01a204b684c8479453de03934774988b",
+  "benchmark_run_id": "ep16-2node-16gpu-v62",
   "job_status": "FINISHED",
   "topology": "2 nodes x 8 MI308X (gfx942), world 16",
   "omitted_fields": "node hostnames/IPs, cluster log paths, per-cell coverage-gate dicts, MBTL endpoint detail, cta0 route-plan timings and the WeaveProfiler capture sub-record"

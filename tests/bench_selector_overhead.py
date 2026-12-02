@@ -61,7 +61,7 @@ def worker(local_rank: int, args) -> None:
     for key in at.manual_env_keys():
         os.environ.pop(key, None)
     hw = at.query_fingerprint(world)
-    e, k, h, i = at.MODEL_PRESETS[args.model]
+    e, k, h, i = at.resolve_model_preset(args.model)
     mma = at.default_mma_type(hw.family)
     tokens = args.s // world
     topk, weights = at.make_routing("uniform", args.s, e, k, world, args.seed)

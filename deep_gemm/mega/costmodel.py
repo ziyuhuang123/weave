@@ -93,18 +93,26 @@ class HwProfile:
                 return 0 if d >= self.num_sms else d
         return 0
 
-    def reg_pull_bytes(self, warps: int, legal: Sequence[int] = (1024, 2048, 4096)) -> int:
-        """Smallest register-pull chunk q with N * w * b_w(q) >= B_in(N, w) (q = bytes in flight / warp)."""
+    def reg_pull_bytes(self, warps: int, legal: Sequence[int] = (1024, 2048, 4096),
+                       row_bytes: int = 0) -> int:
+        """Smallest register-pull chunk q with N * w * b_w(q) >= B_in(N, w) (q = bytes in flight / warp).
+
+        ``row_bytes`` (hidden x activation bytes per element) restricts q to chunks that divide one
+        token row, as the kernel requires (csrc/jit_kernels/heuristics/mega_moe.hpp:737); 0 = no
+        restriction.  Returns 0 (SMEM pull path) when no legal chunk divides the row."""
+        cands = sorted(q for q in legal if row_bytes <= 0 or row_bytes % q == 0)
+        if not cands:
+            return 0
         need = self.b_in(self.num_sms, warps)
-        for q in sorted(legal):
+        for q in cands:
             if self.num_sms * warps * self.b_w(q) >= need:
                 return q
-        return max(legal)
+        return 0
 
     def scatter_owner(self) -> str:
         return "epilogue_only" if self.family == "blackwell" else "comm_only"
 
-    def hardware_env(self, dispatch_warps: int = 4, ep: int = 0) -> Dict[str, str]:
+    def hardware_env(self, dispatch_warps: int = 4, ep: int = 0, row_bytes: int = 0) -> Dict[str, str]:
         """WEAVE_* values fixed by L0 alone (applied to every variant).
 
         The pull/scatter rules need the peer curves; a single-GPU profile (or ep == 1, where the
@@ -116,7 +124,9 @@ class HwProfile:
         if d:
             env["WEAVE_DISPATCH_ACTIVE_SMS"] = str(d)
         if self.family == "blackwell" and self.b_w_gbps:
-            env["WEAVE_REG_PULL_BYTES"] = str(self.reg_pull_bytes(dispatch_warps))
+            q = self.reg_pull_bytes(dispatch_warps, row_bytes=row_bytes)
+            if q:
+                env["WEAVE_REG_PULL_BYTES"] = str(q)
         if self.scatter_owner() == "comm_only":
             env["WEAVE_SCATTER_OWNER"] = "comm_only"
             env["WEAVE_SCATTER_STAGING"] = "smem"
@@ -159,6 +169,8 @@ class Variant:
     tau_extra2_us: Optional[float] = None # further GEMM2 tiles when BM2 != BM1 (else folded into tau_extra)
     pi_us: float = 0.0                    # exposed cost per remote slot received (pull + FC2 write-back)
     psi_us: float = 0.0                   # exposed cost per unique remote (src rank, token)
+    dup_us: float = 0.0                   # exposed cost per duplicate remote slot max(0, r_in - u_in)
+    overlap_inv_p: float = 1.0            # 1/p in (0, 1]; 1.0 = additive comp+comm, <=0.02 = max(comp, comm)
 
     def tau2(self) -> float:
         return self.tau_us if self.tau_extra_us is None else self.tau_extra_us
@@ -286,10 +298,22 @@ def _cost_terms(v: Variant, f: Dict[str, Any]) -> Tuple[float, int, int]:
     n_act = int(f["experts"])
     k1 = _kt(f, int(v.block_m))
     rows = int(f["rows"])
-    c = v.tau_us * n_act + v.tau2() * (k1 - n_act) + v.gamma_us * rows
+    comp = v.tau_us * n_act + v.tau2() * (k1 - n_act)
     if v.gemm2_separate():
-        c += v.tau_extra2_us * (_kt(f, v.bm2()) - n_act)
-    c += v.pi_us * int(f.get("r_in", 0)) + v.psi_us * int(f.get("u_in", 0))
+        comp += v.tau_extra2_us * (_kt(f, v.bm2()) - n_act)
+    r_in = int(f.get("r_in", 0))
+    u_in = int(f.get("u_in", 0))
+    dup_in = max(0, r_in - u_in)
+    comm = v.gamma_us * rows + v.pi_us * r_in + v.psi_us * u_in + v.dup_us * dup_in
+    inv_p = float(getattr(v, "overlap_inv_p", 1.0))
+    if inv_p >= 0.999 or comp <= 0.0 or comm <= 0.0:
+        c = comp + comm
+    elif inv_p <= 0.02:
+        c = max(comp, comm)
+    else:
+        p = 1.0 / inv_p
+        mx = max(comp, comm)
+        c = mx * ((comp / mx) ** p + (comm / mx) ** p) ** inv_p
     return c, k1, rows
 
 
@@ -505,6 +529,237 @@ def apply_fit(v: Variant, coef: Dict[str, Any]) -> Variant:
     v.tau_extra2_us = round(coef["tau_x2"], 5) if v.bm2() != int(v.block_m) else None
     v.pi_us, v.psi_us = round(coef["pi"], 7), round(coef["psi"], 7)
     v.fit = dict(coef["stats"], dropped=coef["dropped"])
+    return v
+
+
+def grid_topk_concentrated(num_experts: int, num_topk: int, world: int,
+                           active_per_rank: int, tokens_per_rank: int):
+    """Concentrated calibration routing: each token draws all K slots from 2 ranks
+    (high duplicate remote slots dup_in = r_in - u_in)."""
+    epr = num_experts // world
+    a, k, t_r = int(active_per_rank), int(num_topk), int(tokens_per_rank)
+    assert 0 < a <= epr
+    if world == 1:
+        return grid_topk_comm(num_experts, num_topk, world, a, t_r, 0)
+    n0 = min(a, (k + 1) // 2)
+    n1 = k - n0
+    assert n1 <= a, "too few active experts for concentrated routing"
+    act = [[j * epr + i for i in range(a)] for j in range(world)]
+    cur = [0] * world
+    topk = []
+    for src in range(world):
+        for t in range(t_r):
+            r0 = (src + 1 + (t % (world - 1))) % world
+            r1 = (r0 + 1) % world
+            if r1 == src and world > 2:
+                r1 = (r0 + 2) % world
+            row = [act[r0][(cur[r0] + i) % a] for i in range(n0)]
+            cur[r0] += n0
+            row.extend(act[r1][(cur[r1] + i) % a] for i in range(n1))
+            cur[r1] += n1
+            assert len(set(row)) == k, "duplicate expert in a row"
+            topk.append(row)
+    return topk, world * t_r
+
+
+def fit_variant_roofline(points: Sequence[Dict[str, Any]], block_m: int,
+                         block_m2: Optional[int] = None, inv_p_min: float = 0.20,
+                         gam_max: Optional[float] = None,
+                         fixed_comm: Optional[Tuple[float, float, float]] = None) -> Dict[str, Any]:
+    """Non-negative p-norm roofline fit on calibration points {feat, us}:
+        T = t0 + (comp^p + comm^p)^(1/p),  inv_p = 1/p in [inv_p_min, 1.0]
+        comp = tau * experts + tau_x1 * (k1 - experts) + tau_x2 * (k2 - experts)
+        comm = gamma * rows + psi * u_in + dup * max(0, r_in - u_in)
+    Uses multi-start coordinate search plus joint (tau_x1, gamma) moves to avoid local minima.
+    """
+    bm1 = int(block_m)
+    bm2 = int(block_m2 or block_m)
+    asym = bm2 != bm1
+    xs = []
+    for pt in points:
+        f = pt["feat"]
+        e = float(f["experts"])
+        kx1 = float(max(0, _kt(f, bm1) - int(f["experts"])))
+        kx2 = float(max(0, _kt(f, bm2) - int(f["experts"]))) if asym else 0.0
+        rows = float(f["rows"])
+        r_in = float(f.get("r_in", 0))
+        u_in = float(f.get("u_in", 0))
+        dup_in = max(0.0, r_in - u_in)
+        xs.append((e, kx1, kx2, rows, u_in, dup_in, float(pt["us"])))
+
+    has_kx1 = any(x[1] > 0.0 for x in xs)
+    has_kx2 = asym and any(x[2] > 0.0 for x in xs)
+    has_u = any(x[4] > 0.0 for x in xs)
+    has_dup = any(x[5] > 0.0 for x in xs)
+
+    def pred_one(p, x):
+        t0, tau, tx1, tx2, gam, psi, dup, inv_p = p
+        comp = tau * x[0] + tx1 * x[1] + tx2 * x[2]
+        comm = gam * x[3] + psi * x[4] + dup * x[5]
+        if inv_p >= 0.999 or comp <= 0.0 or comm <= 0.0:
+            return t0 + comp + comm
+        if inv_p <= 0.02:
+            return t0 + max(comp, comm)
+        pwr = 1.0 / inv_p
+        mx = max(comp, comm)
+        return t0 + mx * ((comp / mx) ** pwr + (comm / mx) ** pwr) ** inv_p
+
+    def loss(p):
+        s = 0.0
+        for x in xs:
+            err = (pred_one(p, x) - x[6]) / max(x[6], 1e-6)
+            s += err * err
+        return s
+
+    min_y = min(x[6] for x in xs)
+    max_e = max(1.0, max(x[0] for x in xs))
+    max_rows_x = max(xs, key=lambda x: x[3])
+    max_kx_x = max(xs, key=lambda x: x[1])
+    gam_hi = max(1e-4, (max_rows_x[6] - min_y * 0.4) / max(1.0, max_rows_x[3]))
+    if gam_max is not None:
+        gam_hi = min(gam_hi, float(gam_max))
+    tau0 = (min_y * 0.5) / max_e
+    tx_hi = max(1e-3, (max_kx_x[6] - tau0 * max_kx_x[0] - min_y * 0.4) / max(1.0, max_kx_x[1]))
+
+    active = [0, 1]
+    if has_kx1:
+        active.append(2)
+    if has_kx2:
+        active.append(3)
+    if fixed_comm is None:
+        active.append(4)
+        if has_u:
+            active.append(5)
+        if has_dup:
+            active.append(6)
+    active.append(7)
+
+    inits = []
+    for inv_p0 in (1.0, 0.7, 0.45, max(inv_p_min, 0.25)):
+        if fixed_comm is not None:
+            g0, ps0, d0 = fixed_comm
+            inits.append([min_y * 0.4, tau0, min(tau0, tx_hi) if has_kx1 else 0.0,
+                          0.3 * tau0 if has_kx2 else 0.0, float(g0), float(ps0), float(d0), inv_p0])
+        else:
+            inits.append([min_y * 0.4, tau0, min(tau0, tx_hi) if has_kx1 else 0.0,
+                          0.3 * tau0 if has_kx2 else 0.0, min(0.015, gam_hi * 0.3), 0.0, 0.0, inv_p0])
+            inits.append([min_y * 0.4, tau0, 0.5 * tau0 if has_kx1 else 0.0,
+                          0.3 * tau0 if has_kx2 else 0.0, gam_hi * 0.7, 0.0, 0.0, inv_p0])
+
+    best_loss, best_p = 1e30, None
+    for p0 in inits:
+        p = p0[:]
+        cur_loss = loss(p)
+        for frac in (0.35, 0.14, 0.05, 0.018, 0.005):
+            for _ in range(30):
+                improved = False
+                for idx in active:
+                    floor_step = 1e-5 if idx in (4, 5, 6) else (0.02 if idx == 7 else 1e-3)
+                    delta = max(abs(p[idx]) * frac, floor_step)
+                    for sgn in (-1.0, 1.0):
+                        cand = p[:]
+                        cand[idx] = max(0.0, cand[idx] + sgn * delta)
+                        if idx == 4 and gam_max is not None:
+                            cand[4] = min(float(gam_max), cand[4])
+                        if idx == 7:
+                            cand[7] = min(1.0, max(inv_p_min, cand[7]))
+                        if idx == 2 and cand[2] > cand[1]:
+                            continue
+                        if idx == 1 and has_kx1 and cand[2] > cand[1]:
+                            cand[2] = cand[1]
+                        l = loss(cand)
+                        if l < cur_loss:
+                            cur_loss = l
+                            p = cand
+                            improved = True
+                if has_kx1 and fixed_comm is None:
+                    d_tx = max(p[2] * frac, 0.02)
+                    d_gam = d_tx / bm1
+                    for sgn in (-1.0, 1.0):
+                        cand = p[:]
+                        cand[2] = cand[2] + sgn * d_tx
+                        cand[4] = cand[4] - sgn * d_gam
+                        if 0.0 <= cand[2] <= cand[1] and cand[4] >= 0.0 and (gam_max is None or cand[4] <= float(gam_max)):
+                            l = loss(cand)
+                            if l < cur_loss:
+                                cur_loss = l
+                                p = cand
+                                improved = True
+                if not improved:
+                    break
+        if cur_loss < best_loss:
+            best_loss = cur_loss
+            best_p = p
+
+    names = ["t0", "tau", "tau_x1", "tau_x2", "gamma", "psi", "dup", "inv_p"]
+    dropped = [names[i] for i in range(len(names)) if i not in active]
+    pred = [pred_one(best_p, x) for x in xs]
+    rel = [(a - x[6]) / max(x[6], 1e-6) for a, x in zip(pred, xs)]
+    return dict(
+        t0=best_p[0], tau=best_p[1], tau_x1=best_p[2], tau_x2=best_p[3],
+        gamma=best_p[4], pi=0.0, psi=best_p[5], dup=best_p[6], inv_p=best_p[7],
+        dropped=dropped,
+        stats=dict(n=len(xs), rms_rel=math.sqrt(sum(r * r for r in rel) / len(rel)),
+                   max_abs_rel=max(abs(r) for r in rel), form="roofline_pnorm"),
+    )
+
+
+def fit_roofline_group(variants: Sequence[Variant], meas: Sequence[Dict[str, Any]],
+                       inv_p_min: float = 0.20) -> None:
+    """Fit all variants jointly: derive a physical gamma cap from large-BM variants, then pool
+    (gamma, psi, dup) across bm >= 128 variants sharing the same comm config and refit bm >= 64."""
+    def comm_key(env: Dict[str, str]) -> Tuple[Tuple[str, str], ...]:
+        return tuple(sorted((k, v) for k, v in env.items() if not k.startswith("WEAVE_GEMM")))
+
+    def pts_for(name: str) -> List[Dict[str, Any]]:
+        return [dict(feat=m["feat"], us=m["us"][name]) for m in meas]
+
+    large_gams = []
+    for v in variants:
+        if int(v.block_m) >= 192:
+            large_gams.append(fit_variant_roofline(pts_for(v.name), v.block_m, v.bm2(),
+                                                   inv_p_min=inv_p_min)["gamma"])
+    gam_cap = 1.35 * max(large_gams) if large_gams else None
+
+    first: Dict[str, Dict[str, Any]] = {}
+    by_ck: Dict[Tuple[Tuple[str, str], ...], List[Dict[str, Any]]] = {}
+    for v in variants:
+        coef = fit_variant_roofline(pts_for(v.name), v.block_m, v.bm2(),
+                                    inv_p_min=inv_p_min, gam_max=gam_cap)
+        first[v.name] = coef
+        if int(v.block_m) >= 128:
+            by_ck.setdefault(comm_key(v.env), []).append(coef)
+
+    shared_comm: Dict[Tuple[Tuple[str, str], ...], Tuple[float, float, float]] = {}
+    for ck, lst in by_ck.items():
+        mid = len(lst) // 2
+        shared_comm[ck] = (
+            sorted(c["gamma"] for c in lst)[mid],
+            sorted(c["psi"] for c in lst)[mid],
+            sorted(c["dup"] for c in lst)[mid],
+        )
+
+    for v in variants:
+        ck = comm_key(v.env)
+        if ck in shared_comm and int(v.block_m) >= 64:
+            coef = fit_variant_roofline(pts_for(v.name), v.block_m, v.bm2(),
+                                        inv_p_min=inv_p_min, fixed_comm=shared_comm[ck])
+        else:
+            coef = first[v.name]
+        apply_fit_roofline(v, coef)
+
+
+def apply_fit_roofline(v: Variant, coef: Dict[str, Any]) -> Variant:
+    v.t0_us = round(coef["t0"], 3)
+    v.tau_us = round(coef["tau"], 5)
+    v.tau_extra_us = round(coef["tau_x1"], 5)
+    v.tau_extra2_us = round(coef["tau_x2"], 5) if v.bm2() != int(v.block_m) else None
+    v.gamma_us = round(coef["gamma"], 6)
+    v.pi_us = round(coef.get("pi", 0.0), 7)
+    v.psi_us = round(coef.get("psi", 0.0), 7)
+    v.dup_us = round(coef.get("dup", 0.0), 7)
+    v.overlap_inv_p = round(coef.get("inv_p", 1.0), 4)
+    v.fit = dict(coef["stats"], dropped=coef.get("dropped", []))
     return v
 
 

@@ -4,7 +4,7 @@
   "provenance": {
     "source": "V58 6-model 5-arm measurement ledger (v58_full5arm.json) + per-cell roofline summary (roofline_sum_c04_ep16.json), exported from the EP16 run directory of the MI308X build host, captured 2026-11-22",
     "n_ranks": 16,
-    "topology": "2 nodes x 8 MI308X (gfx942), 4xNIC fic2 per node",
+    "topology": "2 nodes x 8 MI308X (gfx942), 4x RDMA NIC per node",
     "timing": "ABBA, median of 48 samples, 256 MiB L2 flush outside the window, 1830-class clock discipline per the V58 ledger",
     "arms": {
       "rccl_aiter": "rank-persistent RCCL all-to-all + AITER grouped GEMM baseline (the deployment baseline)",

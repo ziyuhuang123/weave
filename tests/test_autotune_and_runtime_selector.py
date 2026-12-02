@@ -209,7 +209,7 @@ def test_schema_negative():
     bad = dict(good, schema="weave_autotune/v0")
     raises(at.ProfileError, at.validate_profile, bad)
     raises(at.ProfileError, at.validate_profile, [])
-    for key in ("hw", "model", "buckets", "thresholds"):
+    for key in ("hw", "model", "buckets"):
         d = dict(good)
         del d[key]
         raises(at.ProfileError, at.validate_profile, d)
@@ -225,10 +225,11 @@ def test_schema_negative():
         raises(ValueError, at.validate_profile, dict(good, buckets=bk))
         raises(ValueError, at.validate_profile, dict(good, thresholds=THR(skew_comm_heavy={bad_key: "1"})))
         raises(ValueError, at.validate_profile, dict(good, thresholds=THR(skew_comp_heavy={bad_key: "1"})))
-    for key in ("dedup_min_saved_rows", "comm_scatter_min_rows", "comm_scatter_min_tiles", "skew_rgs"):
-        th = THR()
-        del th[key]
-        raises(at.ProfileError, at.validate_profile, dict(good, thresholds=th))
+    # omitting thresholds is valid (defaults to {})
+    no_th = dict(good)
+    del no_th["thresholds"]
+    assert at.validate_profile(no_th)["thresholds"] == {}
+    raises(at.ProfileError, at.validate_profile, dict(good, thresholds="bad"))
     # save_profile validates first and writes nothing
     d = tmpdir("schema_neg")
     raises(ValueError, at.save_profile, dict(good, schema="x"), d / "x.json")
@@ -249,6 +250,72 @@ def test_hw_id_format_and_isolation():
     assert len({str(at.profile_path(v, *MK_FP4)) for v in variants}) == len(variants)
     # same-SM-count B200 vs B300 (148 SMs) must still differ (cc minor + name)
     assert B200.num_sms == B300.num_sms and B200.hw_id != B300.hw_id
+
+
+@isolated
+def test_device_name_and_gcn_arch_normalization():
+    # Engineering-sample / unrecognized names and bogus CUDA gcnArchName strings normalize cleanly.
+    sm103_raw = at.HardwareFingerprint(10, 3, "NVIDIA Engineering Sample        ", 148, 233472, 126 * 2**20, 4,
+                                       "NVIDIA Engineering Sample        ")
+    assert sm103_raw.device_name == "NVIDIA B300"
+    assert sm103_raw.gcn_arch == ""
+    assert sm103_raw.hw_id == "sm103_nvidia_b300_148sm_ep4"
+    assert sm103_raw.family == "blackwell"
+    assert "gcn_arch" not in sm103_raw.to_dict()
+
+    sm100_raw = at.HardwareFingerprint(10, 0, "NVIDIA Preprod Sample", 152, 233472, 126 * 2**20, 2,
+                                       "NVIDIA Preprod Sample")
+    assert sm100_raw.device_name == "NVIDIA B200"
+    assert sm100_raw.gcn_arch == ""
+    assert sm100_raw.hw_id == "sm100_nvidia_b200_152sm_ep2"
+
+    h20_raw = at.HardwareFingerprint(9, 0, "NVIDIA Sample Card", 78, 233472, 60 * 2**20, 8)
+    assert h20_raw.device_name == "NVIDIA H20"
+    assert h20_raw.hw_id == "sm90_nvidia_h20_78sm_ep8"
+
+    sm90_raw = at.HardwareFingerprint(9, 0, "NVIDIA Sample Card", 132, 233472, 50 * 2**20, 8)
+    assert sm90_raw.device_name == "NVIDIA SM90"
+    assert sm90_raw.hw_id == "sm90_nvidia_sm90_132sm_ep8"
+
+    mi308_raw = at.HardwareFingerprint(9, 4, "AMD Sample Device", 80, 65536, 4 * 2**20, 8, "gfx942:sramecc+:xnack-")
+    assert mi308_raw.gcn_arch == "gfx942"
+    assert mi308_raw.device_name == "AMD Instinct MI308X"
+    assert mi308_raw.hw_id == "gfx942_amd_instinct_mi308x_80cu_ep8"
+
+    mi300_raw = at.HardwareFingerprint(9, 4, "AMD Sample Device", 304, 65536, 4 * 2**20, 8, "gfx942")
+    assert mi300_raw.device_name == "AMD Instinct MI300X"
+    assert mi300_raw.hw_id == "gfx942_amd_instinct_mi300x_304cu_ep8"
+
+    # from_dict normalizes legacy un-canonicalized records too.
+    loaded = at.HardwareFingerprint.from_dict({
+        "cc_major": 10, "cc_minor": 3, "device_name": "NVIDIA Sample Card  ",
+        "num_sms": 148, "smem_per_sm": 233472, "l2_bytes": 126 * 2**20,
+        "ep": 4, "gcn_arch": "NVIDIA Sample Card",
+    })
+    assert loaded == sm103_raw
+
+    # query_fingerprint normalizes mocked torch device properties.
+    import types
+    fake_props = types.SimpleNamespace(
+        major=10, minor=3, name="NVIDIA Engineering Sample        ",
+        multi_processor_count=148, shared_memory_per_multiprocessor=233472,
+        L2_cache_size=126 * 2**20, gcnArchName="NVIDIA Engineering Sample        ",
+    )
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(
+        current_device=lambda: 0,
+        get_device_properties=lambda dev: fake_props,
+    )
+    orig_torch = sys.modules.get("torch")
+    sys.modules["torch"] = fake_torch
+    try:
+        qf = at.query_fingerprint(4)
+    finally:
+        if orig_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = orig_torch
+    assert qf == sm103_raw
 
 
 @isolated
@@ -560,131 +627,21 @@ def test_scoped_env_restores():
     assert "WEAVE_V_HEAD" not in os.environ
 
 
-# ============================================================================= 5. runtime rules
+# ============================================================================= 5. legacy rules retired -> costmodel only
 @isolated
-def test_rule_dedup():
-    b, th = rbucket(), THR()
-    assert at.rule_flips(b, th, None) == {}
-    assert at.rule_flips(b, th, stats(m_rem=150, d_in=100))["dedup"] == {"WEAVE_DEDUP_MODE": "1"}
-    assert at.rule_flips(b, th, stats(m_rem=149, d_in=100))["dedup"] == {"WEAVE_DEDUP_MODE": "0"}
-    assert at.rule_flips(b, th, stats(m_rem=151, d_in=100))["dedup"] == {"WEAVE_DEDUP_MODE": "1"}
-    assert "dedup" not in at.rule_flips(b, THR(dedup_min_saved_rows=None), stats(m_rem=999))
-    assert at.rule_flips(b, THR(dedup_min_saved_rows=0), stats())["dedup"] == {"WEAVE_DEDUP_MODE": "1"}
-    assert "dedup" not in at.rule_flips(rbucket(rules_enabled={"dedup": False}), th, stats(m_rem=999))
-
-
-@isolated
-def test_rule_comm_scatter():
-    b, th = rbucket(), THR()
-    f = lambda **k: at.rule_flips(b, th, stats(**k)).get("comm_scatter")
-    assert f(d_out=200, k_tiles=20) == at.SCATTER_COMM
-    assert f(d_out=199, k_tiles=20) == at.SCATTER_EPI
-    assert f(d_out=200, k_tiles=19) == at.SCATTER_EPI
-    assert f(d_out=10**6, k_tiles=10**6) == at.SCATTER_COMM
-    assert f(d_out=0, k_tiles=0) == at.SCATTER_EPI
-    for over in (dict(comm_scatter_min_rows=None), dict(comm_scatter_min_tiles=None)):
-        assert "comm_scatter" not in at.rule_flips(b, THR(**over), stats(d_out=999, k_tiles=999))
-    th0 = THR(comm_scatter_min_rows=0, comm_scatter_min_tiles=0)
-    assert at.rule_flips(b, th0, stats())["comm_scatter"] == at.SCATTER_COMM
-    assert "comm_scatter" not in at.rule_flips(rbucket(rules_enabled={"comm_scatter": False}), th, stats(d_out=999, k_tiles=999))
+def test_legacy_four_rules_removed():
+    assert not hasattr(at, "rule_flips")
+    assert not hasattr(at, "RULE_ORDER")
+    assert not hasattr(at, "compose_env")
+    assert "WEAVE_AUTOTUNE_VERBOSE" not in at._NON_TUNING_ENV
+    b = rbucket(verified_variants=[envof(F_DEDUP, F_COMM, F_SPAT, F_RG)])
+    env, fired = at.apply_rules(b, THR(), stats(**FULL_STATS))
+    assert env == BASE and fired == []
+    assert env is not b["env"]
 
 
 @isolated
-def test_rule_spatial_tier():
-    b, th = rbucket(), THR()     # uniform expectation: k_tiles 100, d_in 100
-    g = lambda **k: at.rule_flips(b, th, stats(**k)).get("spatial_tier")
-    assert g(k_tiles=59, d_in=101) == {"WEAVE_DISPATCH_ACTIVE_SMS": "132"}      # comm heavy
-    assert g(k_tiles=60, d_in=101) is None                                        # 0.6*100 is strict
-    assert g(k_tiles=59, d_in=100) is None                                        # d_in > exp_pull strict
-    assert g(k_tiles=151) == {"WEAVE_DISPATCH_ACTIVE_SMS": "74"}                  # comp heavy
-    assert g(k_tiles=150) is None
-    assert g(k_tiles=100, d_in=500) is None
-    # missing calibrated deltas -> no flip
-    assert "spatial_tier" not in at.rule_flips(b, THR(skew_comm_heavy=None), stats(k_tiles=59, d_in=101))
-    assert "spatial_tier" not in at.rule_flips(b, THR(skew_comp_heavy={}), stats(k_tiles=151))
-    # comm-heavy condition without delta must not shadow comp-heavy branch (they are disjoint anyway)
-    assert "spatial_tier" not in at.rule_flips(rbucket(uniform_stats=None), th, stats(k_tiles=1, d_in=10**6))
-    assert "spatial_tier" not in at.rule_flips(rbucket(rules_enabled={"spatial_tier": False}), th, stats(k_tiles=151))
-    # flip dict is a copy
-    fl = at.rule_flips(b, th, stats(k_tiles=151))["spatial_tier"]
-    fl["X"] = "1"
-    assert "X" not in th["skew_comp_heavy"]
-
-
-@isolated
-def test_rule_ready_group():
-    b, th = rbucket(), THR()
-    g = lambda **k: at.rule_flips(b, th, stats(**k)).get("ready_group")
-    assert g(m_max=31, mean_m=10.0) == {"WEAVE_READY_GROUP_SIZE": "4"}
-    assert g(m_max=30, mean_m=10.0) == {"WEAVE_READY_GROUP_SIZE": "0"}      # strict >
-    assert g(m_max=0, mean_m=0.0) == {"WEAVE_READY_GROUP_SIZE": "0"}
-    assert g(m_max=1, mean_m=0.0) == {"WEAVE_READY_GROUP_SIZE": "4"}        # mean 0 -> any hot row is skew
-    for off in (0, None):
-        assert "ready_group" not in at.rule_flips(b, THR(skew_rgs=off), stats(m_max=99, mean_m=1.0))
-    assert "ready_group" not in at.rule_flips(rbucket(rules_enabled={"ready_group": False}), th, stats(m_max=99))
-    assert at.skew_ratio(stats(m_max=30, mean_m=10.0)) == 3.0
-
-
-@isolated
-def test_compose_env():
-    base = {"WEAVE_GEMM1_CONFIG": "64"}
-    flips = {"dedup": F_DEDUP, "ready_group": {"WEAVE_READY_GROUP_SIZE": "0"},
-             "a": {"WEAVE_V_HEAD": "1"}, "b": {"WEAVE_V_HEAD": "2"}}
-    assert at.compose_env(base, flips, ["dedup"]) == {"WEAVE_GEMM1_CONFIG": "64", "WEAVE_DEDUP_MODE": "1"}
-    assert base == {"WEAVE_GEMM1_CONFIG": "64"}                              # not mutated
-    assert at.compose_env(base, flips, ["ready_group"]) == base              # explicit 0 dropped
-    assert at.compose_env({"WEAVE_READY_GROUP_SIZE": "4"}, flips, ["ready_group"]) == {}
-    assert at.compose_env(base, flips, ["a", "b"])["WEAVE_V_HEAD"] == "2"    # later wins
-    assert at.compose_env(base, flips, ["missing"]) == base
-    assert at.env_key({"B": 1, "A": 2}) == "A=2;B=1"
-
-
-@isolated
-def test_apply_rules_verified_only_and_priority():
-    th = THR()
-    full = envof(F_DEDUP, F_COMM, F_SPAT, F_RG)
-    st = stats(**FULL_STATS)
-    flips = at.rule_flips(rbucket(), th, st)
-    assert list(flips) == list(at.RULE_ORDER) == ["dedup", "comm_scatter", "spatial_tier", "ready_group"]
-
-    def run(variants, stt=st, **over):
-        return at.apply_rules(rbucket(verified_variants=variants, **over), th, stt)
-
-    env, fired = run([full])
-    assert env == full and fired == list(at.RULE_ORDER)
-    env, fired = run([envof(F_DEDUP, F_COMM, F_SPAT)])           # ready_group dropped first
-    assert env == envof(F_DEDUP, F_COMM, F_SPAT) and fired == ["dedup", "comm_scatter", "spatial_tier"]
-    env, fired = run([envof(F_DEDUP, F_COMM)])
-    assert env == envof(F_DEDUP, F_COMM) and fired == ["dedup", "comm_scatter"]
-    env, fired = run([envof(F_DEDUP)])
-    assert env == envof(F_DEDUP) and fired == ["dedup"]
-    # an unverified high-priority flip does not block a verified lower-priority one
-    env, fired = run([envof(F_COMM)])
-    assert env == envof(F_COMM) and fired == ["comm_scatter"]
-    # among equally large verified subsets the higher-priority one wins
-    env, fired = run([envof(F_COMM), envof(F_DEDUP)])
-    assert env == envof(F_DEDUP) and fired == ["dedup"]
-    env, fired = run([])
-    assert (env, fired) == (BASE, [])
-    env, fired = run([full], stt=None)
-    assert (env, fired) == (BASE, [])
-    # result is always base or a verified variant
-    for variants in ([full], [envof(F_DEDUP, F_COMM)], [envof(F_SPAT)], []):
-        env, _ = run(variants)
-        assert env == BASE or env in variants
-    # a flip identical to the base value is not reported as fired
-    env, fired = run([envof(F_DEDUP)], env=envof(F_DEDUP)) if False else at.apply_rules(
-        rbucket(env=envof(F_DEDUP), verified_variants=[envof(F_DEDUP, F_COMM)]), th, st)
-    assert env == envof(F_DEDUP, F_COMM) and fired == ["comm_scatter"], (env, fired)
-    # ready_group "0" is canonicalised away: no env change vs base
-    cold = stats(m_rem=0, d_in=0, d_out=0, k_tiles=100, m_max=10, mean_m=10.0)
-    env, _ = at.apply_rules(rbucket(verified_variants=[envof({"WEAVE_DEDUP_MODE": "0"}, at.SCATTER_EPI)]),
-                            th, cold)
-    assert "WEAVE_READY_GROUP_SIZE" not in env
-
-
-@isolated
-def test_selector_rules_eager_and_sticky():
+def test_selector_profile_returns_measured_base_without_rules():
     d = tmpdir("sticky")
     os.environ["WEAVE_AUTOTUNE_DIR"] = str(d)
     full = envof(F_DEDUP, F_COMM, F_SPAT, F_RG)
@@ -701,36 +658,46 @@ def test_selector_rules_eager_and_sticky():
         raise AssertionError("stats_fn must not run here")
 
     r = fs.select(512, stats_fn=sfn, buffer_key="bufA")
-    assert (r.source, r.bucket_s, r.env, r.rules_fired) == ("profile", 512, full, list(at.RULE_ORDER))
-    assert seen == [64]                                           # GEMM2 BM of the bucket env
-    # CUDA-graph capture: reuse the sticky decision, never evaluate stats
+    assert (r.source, r.bucket_s, r.env, r.rules_fired) == ("profile", 512, BASE, [])
+    assert seen == [64]
     r = fs.select(512, stats_fn=boom, buffer_key="bufA", capturing=True)
-    assert r.env == full and r.rules_fired == list(at.RULE_ORDER)
+    assert r.env == BASE and r.rules_fired == []
     r = fs.select(512, stats_fn=None, buffer_key="bufA")
-    assert r.env == full
+    assert r.env == BASE
     os.environ["WEAVE_AUTOTUNE_ROUTING"] = "off"
     r = fs.select(512, stats_fn=boom, buffer_key="bufA")
-    assert r.env == full
+    assert r.env == BASE
     del os.environ["WEAVE_AUTOTUNE_ROUTING"]
-    # other buffer / other S have no sticky entry -> bucket base
-    assert fs.select(512, stats_fn=boom, buffer_key="bufB", capturing=True).env == BASE
-    assert fs.select(600, stats_fn=boom, buffer_key="bufA", capturing=True).env == BASE
-    # eager call with benign stats re-decides and updates the sticky entry (flips not verified -> base)
-    r = fs.select(512, stats_fn=lambda bm2: stats(m_rem=0, k_tiles=100, m_max=10, mean_m=10.0), buffer_key="bufA")
-    assert r.env == BASE and r.rules_fired == []
-    assert fs.select(512, stats_fn=boom, buffer_key="bufA", capturing=True).env == BASE
-    # bucket without verified variants never calls stats_fn
     write_profile(make_profile(), B200, MK_FP4)
     fs = FakeSelector(B200)
     r = fs.select(512, stats_fn=boom, buffer_key="bufA")
     assert r.source == "profile" and r.rules_fired == []
-    # GEMM2 BM is taken from the bucket env
-    bk = [rbucket(S=512, verified_variants=[full], env={"WEAVE_GEMM1_CONFIG": "64", "WEAVE_GEMM2_CONFIG": "96:8"})]
-    write_profile(make_profile(buckets=bk), B200, MK_FP4)
-    fs = FakeSelector(B200)
-    seen.clear()
-    fs.select(512, stats_fn=sfn, buffer_key="bufC")
-    assert seen == [96]
+
+
+@isolated
+def test_model_presets_cover_all_readme_models():
+    expected = {
+        "qwen3.8-2.4t": (512, 10, 8192, 2048),
+        "qwen3.5-35b": (256, 8, 2048, 512),
+        "qwen3.5-122b": (256, 8, 3072, 1024),
+        "qwen3.5-397b": (512, 10, 4096, 1024),
+        "minimax-m3": (128, 4, 6144, 3072),
+        "dskv4-flash": (256, 6, 4096, 2048),
+    }
+    for k, dims in expected.items():
+        assert at.MODEL_PRESETS[k] == dims
+        assert at.resolve_model_preset(k) == dims
+        assert at.resolve_model_preset(k.upper()) == dims
+    for alias, canon in (
+        ("Qwen3.8-Max", "qwen3.8-2.4t"),
+        ("qwen38max", "qwen3.8-2.4t"),
+        ("Qwen3.5-35B-A3B", "qwen3.5-35b"),
+        ("Qwen3.5-122B-A10B", "qwen3.5-122b"),
+        ("Qwen3.5-397B-A17B", "qwen3.5-397b"),
+        ("minimax_m3", "minimax-m3"),
+        ("DeepSeek-V4-Flash", "dskv4-flash"),
+    ):
+        assert at.resolve_model_preset(alias) == expected[canon]
 
 
 # ============================================================================= 6. torch (CPU) routing

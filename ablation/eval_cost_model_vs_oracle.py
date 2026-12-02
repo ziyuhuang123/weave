@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Evaluate the CTA-0 cost model against an exhaustive candidate oracle.
+"""Evaluate the measured Weave cost model (deep_gemm/mega/costmodel.py) against an oracle JSON.
 
-The compact repository file data/routing_stats_3hw.json contains six real
-routing aggregates and a documented Zipf(0.9) per-expert split proxy. This
-script replays those aggregates through the pure-Python mirror of Eq.(1)-(3)
-for SM103, H20, and MI308X. It reports candidate selection, predicted latency,
-and the gap to the best predicted candidate.
+Reads a measured L1 ``OpProfile`` JSON (produced by ``deep_gemm.mega.costmodel_calibrate``)
+and a measured multi-arm validation JSON (produced by ``tests/bench_costmodel_e2e.py`` or
+supplying ``cells`` with ``measured_us`` / ``routing_hists``), then computes selection regret,
+exact oracle match rate, and prediction error without any hardcoded hardware constants.
 
-An optional --oracle-json can supply measured per-candidate latencies for a
-full 48-cell sweep. The paper's measured 48-cell summary is printed as a
-separate reference block and is never mixed into locally computed values.
+Usage:
+    python ablation/eval_cost_model_vs_oracle.py --op-profile op.json --oracle-json val.json
+    python ablation/eval_cost_model_vs_oracle.py --selftest
 """
 from __future__ import annotations
 
@@ -19,231 +18,156 @@ import json
 import math
 import sys
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-_MODEL_PATH = ROOT / "deep_gemm" / "mega" / "cost_model.py"
-_spec = importlib.util.spec_from_file_location("weave_cost_model", _MODEL_PATH)
+_MODEL_PATH = ROOT / "deep_gemm" / "mega" / "costmodel.py"
+_spec = importlib.util.spec_from_file_location("weave_measured_costmodel", _MODEL_PATH)
 if _spec is None or _spec.loader is None:
-    raise RuntimeError(f"cannot load cost model from {_MODEL_PATH}")
-M = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = M
-_spec.loader.exec_module(M)
-
-INTERMEDIATE = {
-    "qwen38max": 2048,
-    "minimax_m3": 3072,
-    "DeepSeek-V4-Flash": 2048,
-    "Qwen3.5-35B-A3B": 512,
-    "Qwen3.5-122B-A10B": 1024,
-    "Qwen3.5-397B-A17B": 1024,
-}
-
-PAPER_REFERENCE = {
-    "b300_48cell": {
-        "weave_geomean": 1.301,
-        "minus_S": 1.192,
-        "minus_S_T": 1.010,
-        "minus_S_T_C": 0.996,
-        "oracle_geomean": 1.332,
-        "exact_oracle_matches": "38/48",
-        "geomean_selection_regret_pct": 2.4,
-        "mean_absolute_latency_error_pct": 34.0,
-    },
-    "h20_48cell": {
-        "weave_geomean": 1.162,
-        "minus_S": 1.137,
-        "minus_S_T": 1.053,
-        "minus_S_T_C": 0.947,
-        "selected_fixed_vs_oracle": "99.5%",
-        "exact_oracle_matches": "32/48",
-        "within_one_percent": "41/48",
-    },
-    "mi308x_ep16_48cell": {
-        "weave_geomean": 2.147,
-        "minus_S": 1.808,
-        "minus_S_T": 1.537,
-        "minus_S_T_C": 1.362,
-    },
-    "eplb_24cell": {
-        "original_routing_speedup": 1.274,
-        "with_eplb_speedup": 1.128,
-        "over_megamoe_with_eplb": 1.144,
-        "imbalance_before": 1.37,
-        "imbalance_after": 1.27,
-    },
-}
+    raise RuntimeError(f"cannot load measured cost model from {_MODEL_PATH}")
+CM = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = CM
+_spec.loader.exec_module(CM)
 
 
-def zipf_histogram(total: int, buckets: int, exponent: float = 0.9) -> List[int]:
-    """Deterministic skew proxy used only when per-expert counts are absent."""
-    if buckets <= 0:
-        return []
-    weights = [1.0 / ((i + 1) ** exponent) for i in range(buckets)]
-    denom = sum(weights)
-    raw = [total * w / denom for w in weights]
-    counts = [int(math.floor(x)) for x in raw]
-    for idx in range(total - sum(counts)):
-        counts[idx % buckets] += 1
-    return counts
-
-
-def candidate_label(c: M.SpatialCandidate, scatter: int) -> str:
-    return f"c{c.comm_units}_{c.comp_units}_bm{c.block_m}_s{scatter}"
-
-
-def evaluate_cell(arch: str, ep: int, cell: dict,
-                  precision: str) -> dict:
-    local_experts = int(cell["experts"]) // ep
-    wl = M.WorkloadSpec(
-        local_experts=local_experts,
-        hidden=int(cell["hidden"]),
-        intermediate=INTERMEDIATE.get(cell["model"], int(cell["hidden"]) // 4),
-    )
-    m_e = zipf_histogram(int(cell["local_contributions"]), local_experts)
-    dedup_pulls = int(cell["local_contributions"] + cell["dedup_remote_scatter_rows"])
-    scatter_rows = int(cell["baseline_remote_scatter_rows"])
-
-    outcomes: List[Tuple[str, M.Breakdown]] = []
-    for cand in M.CANDIDATES[arch]:
-        for scatter in (0, 1):
-            br = M.evaluate(arch, wl, cand, scatter, m_e,
-                            dedup_pulls, scatter_rows, precision)
-            outcomes.append((candidate_label(cand, scatter), br))
-    best_label, best = min(outcomes, key=lambda kv: kv[1].t_total_us)
-    selected = M.select_policy(arch, wl, m_e, dedup_pulls, scatter_rows, precision)
-    # Identify by the public fields without relying on a private object id.
-    selected_label = next(
-        label for label, br in outcomes
-        if br.r_mask == selected.r_mask and
-        br.scatter_mode == selected.scatter_mode and
-        abs(br.t_total_us - selected.t_total_us) < 1e-9)
-    regret = (selected.t_total_us / best.t_total_us - 1.0) * 100.0
-    return {
-        "model": cell["model"],
-        "S": cell["S"],
-        "ep": ep,
-        "precision": precision,
-        "local_experts": local_experts,
-        "proxy_total_tokens": int(sum(m_e)),
-        "dedup_pulls": dedup_pulls,
-        "scatter_rows": scatter_rows,
-        "selected": selected_label,
-        "predicted_total_us": round(selected.t_total_us, 6),
-        "predicted_mid_us": round(selected.t_mid_us, 6),
-        "predicted_v_head": selected.v_head,
-        "model_oracle": best_label,
-        "model_oracle_us": round(best.t_total_us, 6),
-        "selection_regret_pct": round(regret, 6),
-        "exact_model_oracle_match": selected_label == best_label,
-        "latency_prediction_error_pct": None,
-    }
-
-
-def load_oracle(path: Path | None) -> dict | None:
-    if path is None:
-        return None
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if "cells" not in data:
-        raise ValueError("--oracle-json must contain a top-level 'cells' list")
-    return data
-
-
-def oracle_metrics(data: dict) -> dict:
+def evaluate_oracle_cells(prof: CM.OpProfile, cells: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Evaluate ``prof`` over measured validation cells."""
     exact = 0
-    regrets = []
-    abs_errors = []
-    for row in data["cells"]:
-        measured = row.get("measured_us", {})
+    regrets: List[float] = []
+    abs_errors: List[float] = []
+    rows: List[Dict[str, Any]] = []
+
+    for cell in cells:
+        measured = cell.get("measured_us") or cell.get("arm_medians_us") or {}
+        if not measured and isinstance(cell.get("arms"), dict):
+            measured = {
+                k: float(v["median_us"])
+                for k, v in cell["arms"].items()
+                if isinstance(v, dict) and v.get("median_us") is not None
+            }
         if not measured:
             continue
-        selected = row.get("selected")
-        oracle_key, oracle_us = min(measured.items(), key=lambda kv: kv[1])
-        if selected in measured:
-            exact += int(selected == oracle_key)
-            regrets.append(measured[selected] / oracle_us - 1.0)
-            if row.get("predicted_us") is not None:
-                abs_errors.append(abs(row["predicted_us"] - measured[selected]) /
-                                  measured[selected])
+        # Restrict oracle comparison to calibrated variants present in `measured`.
+        cand_measured = {v.name: float(measured[v.name]) for v in prof.variants if v.name in measured}
+        if not cand_measured:
+            continue
+        oracle_name, oracle_us = min(cand_measured.items(), key=lambda kv: kv[1])
+
+        model_info = cell.get("model") if isinstance(cell.get("model"), dict) else {}
+        selected_name: Optional[str] = (
+            cell.get("selected") or cell.get("model_variant") or model_info.get("pick")
+        )
+        predicted_us: Optional[float] = (
+            cell.get("predicted_us")
+            or cell.get("model_predicted_us")
+            or model_info.get("predicted_us_pick")
+            or model_info.get("predicted_us")
+        )
+        if not isinstance(predicted_us, (int, float)):
+            predicted_us = None
+        if cell.get("rank_hists") is not None:
+            feats = CM.features_from_hists(cell["rank_hists"], prof.block_ms())
+            for idx_r, f in enumerate(feats):
+                if cell.get("r_ins") is not None:
+                    f["r_in"] = int(cell["r_ins"][idx_r])
+                if cell.get("u_ins") is not None:
+                    f["u_in"] = int(cell["u_ins"][idx_r])
+            _, preds = CM.select_features(prof, feats)
+            selected_name = preds[0].variant
+            predicted_us = preds[0].us
+
+        if selected_name is None or selected_name not in cand_measured:
+            continue
+        sel_us = cand_measured[selected_name]
+        regret = sel_us / oracle_us - 1.0
+        exact += int(selected_name == oracle_name)
+        regrets.append(regret)
+        if predicted_us is not None:
+            abs_errors.append(abs(float(predicted_us) - sel_us) / sel_us)
+        rows.append({
+            "S": cell.get("S"),
+            "routing": cell.get("routing"),
+            "selected": selected_name,
+            "oracle": oracle_name,
+            "selected_us": round(sel_us, 4),
+            "oracle_us": round(oracle_us, 4),
+            "predicted_us": round(float(predicted_us), 4) if predicted_us is not None else None,
+            "regret_pct": round(100.0 * regret, 4),
+        })
+
     n = len(regrets)
     return {
         "cells": n,
         "exact_oracle_matches": exact,
         "geomean_selection_regret_pct": (
-            100.0 * math.exp(sum(math.log1p(x) for x in regrets) / n) - 100.0
+            round(100.0 * math.exp(sum(math.log1p(x) for x in regrets) / n) - 100.0, 5)
             if n else None),
+        "max_selection_regret_pct": round(100.0 * max(regrets), 5) if n else None,
         "mean_absolute_latency_error_pct": (
-            100.0 * sum(abs_errors) / len(abs_errors) if abs_errors else None),
+            round(100.0 * sum(abs_errors) / len(abs_errors), 5) if abs_errors else None),
+        "rows": rows,
     }
 
 
-def _report_path(path: Path) -> str:
-    """Repository-relative POSIX path for inputs inside the repository, so the
-    archived report does not change with the checkout location."""
-    try:
-        return Path(path).resolve().relative_to(ROOT).as_posix()
-    except ValueError:
-        return str(path)
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--routing", type=Path,
-                    default=ROOT / "data" / "routing_stats_3hw.json")
-    ap.add_argument("--oracle-json", type=Path)
-    ap.add_argument("--out", type=Path,
-                    default=ROOT / "results" / "ablation" /
-                            "cost_model_vs_oracle.json")
-    args = ap.parse_args()
-
-    routing = json.loads(args.routing.read_text(encoding="utf-8"))
-    platforms = [
-        ("b300_ep8", "b300", 8, "fp8xfp4"),
-        ("h20_ep8", "h20", 8, "fp8"),
-        ("mi308x_ep8", "mi308x", 8, "fp8"),
-        ("mi308x_ep16", "mi308x", 16, "fp8"),
+def run_selftest() -> int:
+    """Pure-Python self-test using a synthetic measured OpProfile (no GPU/torch)."""
+    prof = CM.OpProfile(
+        hw_id="selftest_hw",
+        model={"E": 8, "K": 2, "H": 1024, "I": 512, "shared": 0, "mma_type": "fp8xfp4", "ep": 2},
+        base_env={},
+        variants=[
+            CM.Variant("bm32", {"WEAVE_GEMM1_CONFIG": "32:16:128", "WEAVE_GEMM2_CONFIG": "32:16:128"},
+                       32, t0_us=20.0, tau_us=1.0, tau_extra_us=0.5, gamma_us=0.05),
+            CM.Variant("bm64", {"WEAVE_GEMM1_CONFIG": "64:16:128", "WEAVE_GEMM2_CONFIG": "64:16:128"},
+                       64, t0_us=22.0, tau_us=1.2, tau_extra_us=0.55, gamma_us=0.04),
+        ],
+    )
+    cells = [
+        {"S": 32, "routing": "uniform", "rank_hists": [[8, 8, 8, 8], [8, 8, 8, 8]],
+         "measured_us": {"bm32": 25.6, "bm64": 28.1}},
+        {"S": 512, "routing": "uniform", "rank_hists": [[128, 128, 128, 128], [128, 128, 128, 128]],
+         "measured_us": {"bm32": 60.0, "bm64": 54.0}},
     ]
-    rows_by_platform: Dict[str, List[dict]] = {}
-    for name, arch, ep, precision in platforms:
-        rows = [evaluate_cell(arch, ep, cell, precision)
-                for cell in routing["cells"]]
-        rows_by_platform[name] = rows
+    res = evaluate_oracle_cells(prof, cells)
+    assert res["cells"] == 2, res
+    assert res["exact_oracle_matches"] == 2, res
+    assert res["geomean_selection_regret_pct"] == 0.0, res
+    print("[PASS] eval_cost_model_vs_oracle selftest: 2/2 exact oracle matches, 0.0% regret")
+    return 0
 
-    oracle_data = load_oracle(args.oracle_json)
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--op-profile", type=Path, help="measured L1 OpProfile JSON")
+    ap.add_argument("--oracle-json", type=Path, help="measured multi-arm validation JSON")
+    ap.add_argument("--out", type=Path, default=None, help="optional output JSON path")
+    ap.add_argument("--selftest", action="store_true", help="run pure-Python self-test")
+    args = ap.parse_args(argv)
+
+    if args.selftest:
+        return run_selftest()
+    if not args.op_profile or not args.oracle_json:
+        ap.error("--op-profile and --oracle-json are required (or pass --selftest)")
+
+    prof = CM.load_op_profile(args.op_profile)
+    oracle = json.loads(args.oracle_json.read_text(encoding="utf-8"))
+    cells = oracle.get("cells", [])
+    metrics = evaluate_oracle_cells(prof, cells)
     report = {
-        "schema": "weave-cost-model-vs-oracle/v1",
-        "routing_input": _report_path(args.routing),
-        "routing_reality_boundary": routing.get("reality_boundary"),
-        "local_replay": {
-            "cells_per_platform": len(routing["cells"]),
-            "platforms": rows_by_platform,
-            "model_oracle_note": (
-                "The model-internal oracle is the minimum predicted latency "
-                "over the same public candidate set. It verifies consistency, "
-                "not measured hardware optimality."),
-        },
-        "paper_measured_reference": PAPER_REFERENCE,
-        "oracle_file_metrics": oracle_metrics(oracle_data) if oracle_data else None,
-        "verdict": "PASS",
+        "schema": "weave-costmodel-vs-oracle/v2",
+        "op_profile": str(args.op_profile),
+        "oracle_json": str(args.oracle_json),
+        "metrics": metrics,
     }
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
-    for name, rows in rows_by_platform.items():
-        matches = sum(r["exact_model_oracle_match"] for r in rows)
-        worst = max(r["selection_regret_pct"] for r in rows)
-        print(f"[PASS] {name}: cells={len(rows)} "
-              f"model_oracle_matches={matches}/{len(rows)} "
-              f"max_model_regret={worst:.4f}%")
-    print("[REFERENCE] SM103 48-cell: 38/48 exact, 2.4% geomean regret, "
-          "1.301x selected vs 1.332x oracle, 34.0% mean absolute latency error")
-    if oracle_data:
-        metrics = oracle_metrics(oracle_data)
-        print("[ORACLE]", json.dumps(metrics, sort_keys=True))
-    print(f"WROTE {args.out}")
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"[PASS] cells={metrics['cells']} exact={metrics['exact_oracle_matches']}/{metrics['cells']} "
+          f"geomean_regret={metrics['geomean_selection_regret_pct']}% "
+          f"max_regret={metrics['max_selection_regret_pct']}%")
     return 0
 
 

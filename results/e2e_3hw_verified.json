@@ -33,8 +33,8 @@
           6,
           7
         ],
-        "harness": "/root/weave_e2e_verify/harness/bench_nvfp4.py",
-        "run_dir": "/root/p5c_verify",
+        "harness": "harness/bench_nvfp4.py",
+        "run_dir": "verify_run",
         "warmup": 5,
         "iterations": 20,
         "status": "PASS",
@@ -44,8 +44,8 @@
         "commit": "fa3e98f",
         "device": "gpu-node",
         "gpu": 4,
-        "harness": "/root/weave_e2e_verify/harness/verify_fp8xfp4.py",
-        "run_dir": "/root/p5c_verify",
+        "harness": "harness/verify_fp8xfp4.py",
+        "run_dir": "verify_run",
         "status": "HANG_AT_FIRST_KERNEL_LAUNCH",
         "live_policy_readback": false
       }
@@ -236,7 +236,7 @@
               "note": "Previous pre-rail build reference retained for historical comparison; the fresh policy-wired build above was re-checked against the full FP32 reference in this pass."
             },
             "fresh_policy_wired_fp32_reference": {
-              "test": "/root/weave_e2e_verify/repo/tests/test_nvfp4_mega_moe.py",
+              "test": "tests/test_nvfp4_mega_moe.py",
               "rounds": 4,
               "per_round_calc_diff": [
                 1.163e-06,
@@ -261,7 +261,7 @@
               "max_abs_err": 1.0,
               "all_correctness_tests_passed": true,
               "inputs": "torch.randn BF16 activations and weights; full PyTorch FP32 reference per rank",
-              "log": "/root/p5c_verify/run_fp4_ref.log"
+              "log": "verify_run/run_fp4_ref.log"
             }
           },
           "latency_us": {
@@ -306,8 +306,8 @@
             }
           },
           "evidence": {
-            "run_json": "/root/p5c_verify/results/p5c_fp4_ep4_full.json",
-            "job_note": "Fresh clone of commit 12697d8 on gpu-node, CUDA_VISIBLE_DEVICES=4,5,6,7, DG_JIT_CACHE_DIR=/root/p5c_verify/jit_cache_fp4d",
+            "run_json": "verify_run/results/p5c_fp4_ep4_full.json",
+            "job_note": "Fresh clone of commit 12697d8 on gpu-node, CUDA_VISIBLE_DEVICES=4,5,6,7, DG_JIT_CACHE_DIR=verify_run/jit_cache_fp4d",
             "summary": {
               "all_finite": true,
               "all_unified_bitexact": true,
@@ -317,7 +317,7 @@
               "tflops_per_gpu": 54.41828614628073,
               "gpu_name": "NVIDIA SM103 (148-SM)        "
             },
-            "reference_log": "/root/p5c_verify/run_fp4_ref.log"
+            "reference_log": "verify_run/run_fp4_ref.log"
           }
         },
         "fp8xfp4": {
@@ -686,16 +686,16 @@
               "wired": true
             },
             "jobs": {
-              "queue": "tre_aidev_mi308x",
-              "container_image": "reg.docker.alibaba-inc.com/mdl/mdl0.6:notebook_pytorch2100_curocm720_20260417144633",
+              "queue": "mi308x-2node",
+              "container_image": "pytorch-rocm7.2-container",
               "timing_job": {
-                "task_id": "01a1f5d84b1f8c04021bd5d9425b95b0",
+                "run_id": "ep16-timing-verified",
                 "status": "FINISHED",
                 "cells_passed": 2,
                 "cells_total": 2
               },
               "receipts_job": {
-                "task_id": "01a1f5e4346fc7ed6e2eb5c0485f9a2e",
+                "run_id": "ep16-receipts-verified",
                 "status": "FINISHED",
                 "cells_passed": 2,
                 "cells_total": 2,
@@ -893,7 +893,7 @@
               }
             },
             "host_lib": {
-              "path": "/home/logs/weave_4p4_lab2/work/agy_ep8_20261115/ep16_p5b_v33_verify/pkg/src/build/libep16_turbo_host.so",
+              "path": "build/libep16_turbo_host.so",
               "bytes": 41432,
               "sha256": "a88442d6dce444cf37814a5b624fd74886cf523a1a8bd18790cb987338d2b10b",
               "warnings": 0,

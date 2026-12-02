@@ -70,7 +70,7 @@
 // ---------------------------------------------------------------------------
 // Jobs for QP q start at S.tx_offset[q] and run for S.tx_count[q] entries.
 // Returns 0 on success, nonzero on a capacity or consistency failure.
-// RACE29 TrackA: slot_chunk == 1 keeps the byte-identical legacy descriptor
+// Note: slot_chunk == 1 keeps the byte-identical legacy descriptor
 // stream.  slot_chunk > 1 replaces the per-slot dispatch descriptors with
 // bulk descriptors that each cover K contiguous slots of one peer bucket:
 //   * the descriptor's readiness gate is the ALL-OF check over its K per-slot

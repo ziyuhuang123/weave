@@ -2,10 +2,10 @@
   "schema": "weave-ep16-v62-champion-preset/v1",
   "arm": "v62_champion",
   "label": "V62 dynamic-BM {16,32,64} + GEMM2 1x4 BN256 (BM64) / BN512 (BM16, BM32)",
-  "scope": "2-Node 16xMI308X EP16 champion translation unit (arm v62_champion). Source files SHA-verified against Nebula job 01a204b684c8479453de03934774988b (local build_port.py --champion v62_champion dry-run verified; ROCm rebuild SHA check pending on MI308X host). Vendored next to (not replacing) the policy-wired EP16 port (amd/megamoe_amd.hip). Internal -D macros only; zero public WEAVE_* knobs are read.",
+  "scope": "2-Node 16xMI308X EP16 champion translation unit (arm v62_champion). Source files SHA-verified against 2-node 16xMI308X EP16 run ep16-2node-16gpu-v62 (local build_port.py --champion v62_champion dry-run verified; ROCm rebuild SHA check pending on MI308X host). Vendored next to (not replacing) the policy-wired EP16 port (amd/megamoe_amd.hip). Internal -D macros only; zero public WEAVE_* knobs are read.",
   "provenance": {
-    "benchmark_nebula_job": "01a204b684c8479453de03934774988b",
-    "capture_nebula_job": "01a204c9709e2c16d2005f8e45329f8b",
+    "benchmark_run_id": "ep16-2node-16gpu-v62",
+    "capture_run_id": "ep16-2node-16gpu-v62-capture",
     "build_host_tree": "R/<v62 build tree>/tree/v62_o2/v4",
     "build_host_builder": "R/<v62 builder dir>/src/build_v62.py (clang -S -> cuid normalise -> cc1as -> relax -> assemble -> ld.lld)",
     "evidence_ledger": "results/ep16_mi308x_v62_16gpu_champion.json"
@@ -57,7 +57,7 @@
       "sha256_lf": "3612153d33ba3531fa1eb4dd510f81ce1c604c485937f1b6553d803677a16e5b",
       "bytes_lf": 11313,
       "origin": "build_host_sha256_verified",
-      "note": "vendored from the local weave_new1_light/rebuttal/common/weave_knobs.hpp (same R/common lineage as the -I{R}/common include of the V62 builder); sha256 3612153d... verified byte-for-byte against R/common/weave_knobs.hpp on the V62 build host (sha256sum, 2026-11-22)",
+      "note": "vendored from common/weave_knobs.hpp (same R/common lineage as the -I{R}/common include of the V62 builder); sha256 3612153d... verified byte-for-byte against R/common/weave_knobs.hpp on the V62 build host (sha256sum, 2026-11-22)",
       "verified_against": {
         "host": "v62-build-host",
         "path": "R/common/weave_knobs.hpp",

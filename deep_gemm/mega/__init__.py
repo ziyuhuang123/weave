@@ -624,23 +624,19 @@ def _weave_dispatch(mode, y, l1_weights, l2_weights, sym_buffer, kwargs):
 
 
 # ---------------------------------------------------------------------------
-# Weave unified three-hardware policy API.
+# Weave measured three-hardware cost model API (L0 hwprobe / L1 op / L2 step).
 #
-# These names are pure Python and do not require a compiled extension to be
-# imported directly from deep_gemm.mega.cost_model.  When the package's native
-# _C extension is available, the C++ kernels use the identical equations from
-# deep_gemm/include/deep_gemm/scheduler/weave_cost_model.cuh.
+# These names are pure Python and do not require a compiled extension.
 # ---------------------------------------------------------------------------
-from .cost_model import (  # noqa: E402
-    HARDWARE as WEAVE_HARDWARE,
-    CANDIDATES as WEAVE_CANDIDATES,
-    HardwareSpec as WeaveHardwareSpec,
-    WorkloadSpec as WeaveWorkloadSpec,
-    SpatialCandidate as WeaveSpatialCandidate,
-    Breakdown as WeaveBreakdown,
-    encode_r_mask as weave_encode_r_mask,
-    evaluate as weave_evaluate_policy,
-    select_policy as weave_select_policy,
+from .costmodel import (  # noqa: E402
+    HwProfile as WeaveHwProfile,
+    OpProfile as WeaveOpProfile,
+    Variant as WeaveCostModelVariant,
+    Prediction as WeaveCostModelPrediction,
+    load_hw_profile as load_weave_hw_profile,
+    load_op_profile as load_weave_op_profile,
+    select as weave_select_costmodel,
+    select_features as weave_select_costmodel_features,
 )
 
 

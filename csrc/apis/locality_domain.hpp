@@ -17,20 +17,11 @@ static int get_num_locality_domains() {
 }
 
 // A true SM->die probe needs allocations whose physical home is a locality
-// domain. CUDA 13.4 exposes that natively; older drivers require MLOPart/MPS
-// (the AKA path). Detect the latter without making it mandatory.
+// domain (exposed natively on newer CUDA drivers). Keep the default probe
+// conservative and rely on the standard even-TPC mapping unless an explicit
+// locality tensor is supplied.
 static bool is_localization_available() {
-    static const bool available = []() {
-        if (deep_jit::get_env<int>("AKA_ENABLE_MLOPART", 0) == 0)
-            return false;
-        try {
-            pybind11::module_::import("aka_mlopart");
-            return true;
-        } catch (...) {
-            return false;
-        }
-    }();
-    return available;
+    return false;
 }
 
 // Canonical fallback used by upstream DeepGEMM when localization is unavailable:
@@ -66,10 +57,8 @@ static torch::Tensor balance_sm_locality_domains(const torch::Tensor& sm_domain)
 
 static torch::Tensor get_sm_locality_domains() {
     if (not runtime->sm_locality_domains.defined()) {
-        // The probe path is intentionally conservative: this host (driver
-        // 580.105.08) has neither CUDA 13.4 locality-domain mem APIs nor
-        // aka_mlopart, so use the upstream even mapping. The scheduler contract
-        // is identical once a probed tensor is supplied.
+        // Use the upstream even TPC-to-domain mapping by default; the scheduler
+        // contract is identical once a probed tensor is supplied.
         runtime->sm_locality_domains = get_even_sm_locality_domains();
     }
     return runtime->sm_locality_domains;
