@@ -333,22 +333,105 @@ def predict(v: Variant, rank_hists: Sequence[Sequence[int]]) -> Prediction:
     return predict_features(v, features_from_hists(rank_hists, sorted({int(v.block_m), v.bm2()})))
 
 
+def cta0_jit_env(hw: Optional[HwProfile], variant: Optional[Variant] = None,
+                 dispatch_warps: int = 4, active_sms: int = 0) -> Dict[str, str]:
+    """Build JIT-injected WEAVE_CTA0_* coefficients solely from measured L0/L1 profiles."""
+    if hw is None:
+        return {}
+    w_full = max(1, int(dispatch_warps or 4))
+    d_sms = int(active_sms) if int(active_sms or 0) > 0 else int(hw.num_sms)
+    d_sms = max(1, min(d_sms, int(hw.num_sms)))
+
+    in_keys = sorted(int(k) for k, pts in hw.b_in_gbps.items() if pts)
+    if not in_keys:
+        return {}
+    full_key = w_full if w_full in in_keys else min(in_keys, key=lambda k: abs(k - w_full))
+    smaller = [k for k in in_keys if k < full_key]
+    mid_key = smaller[-1] if smaller else full_key
+
+    b_in_full = hw.b_in(d_sms, full_key)
+    b_in_mid = hw.b_in(d_sms, mid_key)
+    env: Dict[str, str] = {
+        "WEAVE_CTA0_B_HBM_GBPS": f"{float(hw.b_hbm_gbps):.6g}",
+        "WEAVE_CTA0_B_COPY_GBPS": f"{float(hw.b_copy_gbps):.6g}",
+        "WEAVE_CTA0_B_IN_FULL_GBPS": f"{float(b_in_full):.6g}",
+        "WEAVE_CTA0_B_IN_MID_GBPS": f"{float(b_in_mid):.6g}",
+        "WEAVE_CTA0_MID_WARPS": str(int(mid_key)),
+        "WEAVE_CTA0_L_PEER_US": f"{float(hw.l_peer_us):.6g}",
+        "WEAVE_CTA0_L_FLAG_US": f"{float(hw.l_flag_us):.6g}",
+    }
+    if variant is not None:
+        env.update({
+            "WEAVE_CTA0_TAU_US": f"{float(variant.tau_us):.6g}",
+            "WEAVE_CTA0_TAU_EXTRA_US": f"{float(variant.tau2()):.6g}",
+            "WEAVE_CTA0_GAMMA_US": f"{float(variant.gamma_us):.6g}",
+            "WEAVE_CTA0_T0_US": f"{float(variant.t0_us):.6g}",
+        })
+    return env
+
+
+def _load_cached_hw_for_op(profile: OpProfile) -> Optional[HwProfile]:
+    path = hw_profile_path(profile.hw_id)
+    path_str = str(path)
+    cached = getattr(profile, "_cached_hw_entry", None)
+    if cached is not None and cached[0] == path_str:
+        return cached[1]
+    hw: Optional[HwProfile] = None
+    if path.is_file():
+        try:
+            loaded = load_hw_profile(path)
+            if loaded.hw_id == profile.hw_id:
+                hw = loaded
+        except Exception:
+            hw = None
+    try:
+        profile._cached_hw_entry = (path_str, hw)
+    except Exception:
+        pass
+    return hw
+
+
+def cta0_env_for_profile(profile: OpProfile, variant: Variant,
+                         hw: Optional[HwProfile] = None) -> Dict[str, str]:
+    """Resolve L0 HwProfile + L1 Variant into WEAVE_CTA0_* JIT env entries."""
+    resolved_hw = hw if hw is not None else _load_cached_hw_for_op(profile)
+    if resolved_hw is None:
+        return {}
+    merged = dict(profile.base_env)
+    merged.update(variant.env)
+    try:
+        dispatch_warps = int(merged.get("WEAVE_DISPATCH_WARPS") or os.environ.get("WEAVE_DISPATCH_WARPS") or 4)
+    except (TypeError, ValueError):
+        dispatch_warps = 4
+    try:
+        active_sms = int(merged.get("WEAVE_DISPATCH_ACTIVE_SMS") or os.environ.get("WEAVE_DISPATCH_ACTIVE_SMS") or 0)
+    except (TypeError, ValueError):
+        active_sms = 0
+    return cta0_jit_env(resolved_hw, variant, dispatch_warps=dispatch_warps, active_sms=active_sms)
+
+
 def select_features(profile: OpProfile, feats: Sequence[Dict[str, Any]],
-                    allowed: Optional[Iterable[str]] = None) -> Tuple[Dict[str, str], List[Prediction]]:
+                    allowed: Optional[Iterable[str]] = None,
+                    hw: Optional[HwProfile] = None) -> Tuple[Dict[str, str], List[Prediction]]:
     """Returns (env to launch with, predictions sorted fastest first)."""
     allow = set(allowed) if allowed is not None else None
     preds = [predict_features(v, feats) for v in profile.variants if allow is None or v.name in allow]
     if not preds:
         raise ValueError("no candidate variant")
     preds.sort(key=lambda p: p.us)
+    win = profile.variant(preds[0].variant)
     env = dict(profile.base_env)
-    env.update(profile.variant(preds[0].variant).env)
+    env.update(win.env)
+    cta0_env = cta0_env_for_profile(profile, win, hw=hw)
+    if cta0_env:
+        env.update(cta0_env)
     return env, preds
 
 
 def select(profile: OpProfile, rank_hists: Sequence[Sequence[int]],
-           allowed: Optional[Iterable[str]] = None) -> Tuple[Dict[str, str], List[Prediction]]:
-    return select_features(profile, features_from_hists(rank_hists, profile.block_ms()), allowed)
+           allowed: Optional[Iterable[str]] = None,
+           hw: Optional[HwProfile] = None) -> Tuple[Dict[str, str], List[Prediction]]:
+    return select_features(profile, features_from_hists(rank_hists, profile.block_ms()), allowed, hw=hw)
 
 
 # =============================================================================

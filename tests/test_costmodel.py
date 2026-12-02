@@ -942,6 +942,52 @@ class CostModelTests(unittest.TestCase):
         self.assertAlmostEqual(grp[0].gamma_us, grp[1].gamma_us, delta=1e-6)
         self.assertLess(grp[0].fit["rms_rel"], 0.01)
 
+    def test_cta0_measured_jit_injection_and_clean_headers(self):
+        hwp = cm.load_hw_profile(REPO / "tests" / "fixtures" / "hw_b300_ep4.json")
+        v = cm.Variant("bm64", {"WEAVE_GEMM1_CONFIG": "64:16:128"}, 64,
+                       t0_us=35.0, tau_us=4.2, tau_extra_us=3.1, gamma_us=0.012)
+        cta_env = cm.cta0_jit_env(hwp, v, dispatch_warps=4, active_sms=0)
+        self.assertEqual(cta_env["WEAVE_CTA0_MID_WARPS"], "2")
+        self.assertAlmostEqual(float(cta_env["WEAVE_CTA0_B_HBM_GBPS"]), hwp.b_hbm_gbps, places=2)
+        self.assertAlmostEqual(float(cta_env["WEAVE_CTA0_B_IN_FULL_GBPS"]), hwp.b_in(hwp.num_sms, 4), places=2)
+        self.assertAlmostEqual(float(cta_env["WEAVE_CTA0_B_IN_MID_GBPS"]), hwp.b_in(hwp.num_sms, 2), places=2)
+        self.assertAlmostEqual(float(cta_env["WEAVE_CTA0_TAU_US"]), 4.2, places=4)
+        self.assertAlmostEqual(float(cta_env["WEAVE_CTA0_TAU_EXTRA_US"]), 3.1, places=4)
+
+        with clean_weave_env(**cta_env, WEAVE_CTA0_ENABLE="1"):
+            self.assertEqual(at.manual_env_keys(), [])
+
+        prof = cm.OpProfile(
+            hwp.hw_id,
+            {"E": 8, "K": 2, "H": 64, "I": 32, "shared": 0, "mma_type": "fp8xfp4"},
+            {}, [v],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with clean_weave_env(WEAVE_COSTMODEL_DIR=tmp):
+                cm.save_json(hwp.to_dict(), cm.hw_profile_path(hwp.hw_id))
+                env, _ = cm.select(prof, [[40, 40], [40, 40]])
+                self.assertIn("WEAVE_CTA0_B_HBM_GBPS", env)
+                self.assertIn("WEAVE_CTA0_TAU_US", env)
+
+        cm_hdr = (REPO / "deep_gemm" / "include" / "deep_gemm" / "scheduler" / "weave_cost_model.cuh").read_text(encoding="utf-8")
+        for forbidden in (
+            "get_hardware_spec", "get_candidate_set", "evaluate_spatial_candidate",
+            "t_handoff_us", "48.0f", "4200.0f", "3100.0f", "255.0f", "210.0f",
+            "360.0f", "205.0f", "OnlineRoutingPolicy", "selected_scatter_mode",
+            "selected_block_m", "kReduceGbpsPerWarp",
+        ):
+            self.assertNotIn(forbidden, cm_hdr)
+
+        for rel in (
+            "deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh",
+            "deep_gemm/include/deep_gemm/impls/sm100_fp4_fp4_mega_moe.cuh",
+            "deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh",
+            "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+        ):
+            txt = (REPO / rel).read_text(encoding="utf-8")
+            self.assertNotIn("selected_scatter_mode", txt)
+            self.assertNotIn("AGY_DEDUP_STATS", txt)
+
 
     def test_fit_roofline_group_skips_singleton_comm_pool(self):
         # Hopper has only one bm>=128 variant (h128, non-swap) per comm key; pooling its small

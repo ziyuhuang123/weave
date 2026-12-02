@@ -358,11 +358,10 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     // Handoff: scatter_jobs[2] + 4 barriers + epi_scatter_mode[4] + dispatch_pull_done.
     // Queue: dispatch_pull_done only (padded to 16 B).
     const int smem_d7_meta = d7_handoff_active ? (32 * d7_ring_slots + 32) : (d7_queue_active ? 16 : 0);
-    // The kernel compiles its CTA-0 PolicyDecision block iff WEAVE_RUNTIME_POLICY,
-    // which the JIT generator emits from the resolved knobs.sm0_stream_sched
-    // (explicit WEAVE_SM0_STREAM_SCHED / DG_SM0_STREAM_SCHED, or implied by
-    // WEAVE_READY_QUEUE=sm0_fifo); plan from that same resolved value.
-    const int smem_weave_policy = knobs.sm0_stream_sched != 0u
+    // The kernel compiles its CTA-0 PolicyDecision block iff WEAVE_RUNTIME_POLICY
+    // (explicit sm0_stream_sched, reduce_warps, or WEAVE_CTA0_ENABLE=1); plan
+    // SMEM from weave_knobs::runtime_policy_enabled(knobs) so host and device match.
+    const int smem_weave_policy = weave_knobs::runtime_policy_enabled(knobs)
         ? align(static_cast<int>(sizeof(weave::PolicyDecision)) + 5 * static_cast<int>(sizeof(uint32_t)), 16)
         : 0;
     const int smem_tmem_ptr = 4 + smem_d2_meta + smem_d7_meta;

@@ -168,6 +168,8 @@ static void sm100_fp4_fp4_mega_moe(
     knob_macros << "#define WEAVE_DISPATCH_WARPS " << (config.num_dispatch_threads / 32) << "\n";
     knob_macros << "#define WEAVE_REDUCE_WARPS " << knobs.reduce_warps << "\n";
     knob_macros << "#define WEAVE_SM0_STREAM_SCHED " << knobs.sm0_stream_sched << "\n";
+    knob_macros << "#define WEAVE_RUNTIME_POLICY " << (weave_knobs::runtime_policy_enabled(knobs) ? 1 : 0) << "\n";
+    weave_knobs::emit_cta0_profile_macros(knob_macros);
     knob_macros << "#define WEAVE_L2_KBLOCK_DEP " << knobs.l2_kblock_dep << "\n";
     knob_macros << "#define WEAVE_RING_BLOCKS " << knobs.ring_blocks << "\n";
     knob_macros << "#define WEAVE_EARLY_STREAM_REDUCE " << knobs.early_stream_reduce << "\n";

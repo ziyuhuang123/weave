@@ -9,6 +9,9 @@
 #ifndef WEAVE_SM0_STREAM_SCHED
 #define WEAVE_SM0_STREAM_SCHED 0
 #endif
+#ifndef WEAVE_RUNTIME_POLICY
+#define WEAVE_RUNTIME_POLICY 0
+#endif
 #ifndef WEAVE_RING_BLOCKS
 #define WEAVE_RING_BLOCKS 0
 #endif
@@ -313,19 +316,23 @@ sm100_fp4_fp4_mega_moe_impl(void* y,
         Barrier task_info_empty_barriers[kNumScheduleStages];
         // Weave CTA-0 decision, copied once per CTA after the live histogram
         // publication barrier. Kept outside every DeepGEMM task-info slot.
+#if WEAVE_RUNTIME_POLICY
         weave::PolicyDecision weave_policy;
         uint32_t weave_policy_ready;
         uint32_t weave_epoch_base;
+#endif
         uint32_t tmem_ptr_in_smem;
     };
     constexpr uint32_t kNumReusableSmemBytes = offsetof(SharedStorage, dispatch_barriers);
     SharedStorage &shared_storage = *reinterpret_cast<SharedStorage*>(smem_buffer);
+#if WEAVE_RUNTIME_POLICY
     if (thread_idx == 0u) {
         auto* const control = workspace.get_weave_policy_control_ptr();
         shared_storage.weave_epoch_base =
             *reinterpret_cast<volatile uint32_t*>(&control->published_epoch);
         shared_storage.weave_policy_ready = 0u;
     }
+#endif
 
     // Send buffers
     constexpr auto pull_layout = layout::Data(kNumBytesPerPull);
@@ -539,6 +546,7 @@ sm100_fp4_fp4_mega_moe_impl(void* y,
         // before the dispatch/epilogue barrier so the epilogue threads never
         // proceed with a half-published policy.
         // -----------------------------------------------------------------
+#if WEAVE_RUNTIME_POLICY
         if (thread_idx == 0u) {
             auto* const control = workspace.get_weave_policy_control_ptr();
             const uint32_t weave_epoch = shared_storage.weave_epoch_base + 1u;
@@ -551,13 +559,12 @@ sm100_fp4_fp4_mega_moe_impl(void* y,
                     static_cast<uint32_t>(kIntermediateHidden)};
                 const weave::WeaveKnobs knobs =
                     weave::default_weave_knobs(weave::HardwareArch::B300_SM100, weave::PrecisionMode::NVFP4);
-                const uint32_t m_out = weave::count_remote_expert_sends(
-                    workspace, kNumExperts, kNumExpertsPerRank,
-                    static_cast<uint32_t>(sym_buffer.rank_idx));
+                const weave::MeasuredProfile prof =
+                    weave::get_measured_profile(kNumSMs, BLOCK_M, kNumDispatchWarps);
                 decision = weave::cta0_select_from_packed_hist(
-                    control, weave::HardwareArch::B300_SM100, wl, knobs,
+                    control, weave::HardwareArch::B300_SM100, prof, wl, knobs,
                     workspace.get_expert_recv_count_sum_ptr(),
-                    0u, m_out, weave_epoch);
+                    0u, weave_epoch);
                 policy_ok = weave::policy_is_valid(decision);
             } else {
                 (void) weave::load_published_policy(control);
@@ -570,6 +577,7 @@ sm100_fp4_fp4_mega_moe_impl(void* y,
             }
         }
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+#endif
 
         // Ensure the epilogue barrier cannot run with the pull barrier
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
@@ -585,6 +593,7 @@ sm100_fp4_fp4_mega_moe_impl(void* y,
         // Head/middle temporal split from the CTA-0 decision: all dispatch
         // warps pull the first selected_v_head tasks, then only N_c warps per
         // SM remain in the pull queue.
+#if WEAVE_RUNTIME_POLICY
         const bool weave_policy_ok = shared_storage.weave_policy_ready != 0u;
         const uint32_t weave_comm_warps_per_sm = weave_policy_ok
             ? weave::r_comm_units(shared_storage.weave_policy.selected_r_mask)
@@ -595,7 +604,10 @@ sm100_fp4_fp4_mega_moe_impl(void* y,
                  ? weave_comm_warps_per_sm : kNumDispatchWarps);
         const uint32_t selected_v_head = weave_policy_ok
             ? shared_storage.weave_policy.selected_v_head : 0u;
-        (void) shared_storage.weave_policy.selected_scatter_mode;
+#else
+        constexpr uint32_t active_pull_warps = kNumDispatchWarps;
+        constexpr uint32_t selected_v_head = 0u;
+#endif
         uint32_t weave_total_tokens = 0u;
         for (uint32_t weave_e = 0u; weave_e < kNumExpertsPerRank; ++weave_e)
             weave_total_tokens += scheduler.get_num_tokens(weave_e);
@@ -626,7 +638,18 @@ sm100_fp4_fp4_mega_moe_impl(void* y,
             ((kSm0StreamSchedActive and sm_idx == 0u) or pull_sm_idx >= kActiveDispatchSMs)
                 ? 0xffffffffu : pull_sm_idx * kNumDispatchWarps + warp_idx;
         constexpr uint32_t kNumGlobalWarps = kActiveDispatchSMs * kNumDispatchWarps;
-        for (uint32_t token_idx = initial_pull_warp_idx; ; token_idx += kNumGlobalWarps) {
+        const bool split_middle_pull = active_pull_warps < kNumDispatchWarps;
+        const uint32_t head_end_limit = split_middle_pull ? head_pull_end : 0xffffffffu;
+        uint32_t cur_pull_stride = kNumGlobalWarps;
+        bool pull_in_head = split_middle_pull and (initial_pull_warp_idx != 0xffffffffu);
+        for (uint32_t token_idx = initial_pull_warp_idx; ; token_idx += cur_pull_stride) {
+            if (pull_in_head and token_idx >= head_end_limit) {
+                pull_in_head = false;
+                if (warp_idx >= active_pull_warps)
+                    break;
+                token_idx = head_end_limit + pull_sm_idx * active_pull_warps + warp_idx;
+                cur_pull_stride = kActiveDispatchSMs * active_pull_warps;
+            }
             // Advance expert until within the range
             int old_expert_idx = current_expert_idx;
             while (token_idx >= expert_end_idx) {
@@ -644,11 +667,6 @@ sm100_fp4_fp4_mega_moe_impl(void* y,
             // Finish all tokens
             if (current_expert_idx >= kNumExpertsPerRank)
                 break;
-
-            // Temporal head/middle split: after the head window only
-            // active_pull_warps warps per SM continue pulling.
-            if (token_idx >= head_pull_end and warp_idx >= active_pull_warps)
-                continue;
             // Load per-rank counts when expert changes
             if (old_expert_idx != current_expert_idx) {
                 old_expert_idx = current_expert_idx;

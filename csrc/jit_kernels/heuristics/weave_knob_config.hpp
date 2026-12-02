@@ -10,10 +10,14 @@
 // =============================================================================
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <sstream>
+#include <string>
 
 #include <deep_gemm/scheduler/weave_knobs.cuh>
 
@@ -442,6 +446,88 @@ static inline uint32_t resolve_tmem_pipeline_mode(
 
 static inline const char* tmem_pipeline_mode_name(const uint32_t mode) {
     return mode == 100u ? "1.0" : (mode == 175u ? "1.75" : "2.0");
+}
+
+// ---------------------------------------------------------------------------
+// Measured L0/L1 profile injection (from deep_gemm/mega/costmodel.py) into
+// JIT kernel macros for device-side CTA-0 policy.
+// ---------------------------------------------------------------------------
+static inline double cta0_float_env(const char* name) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr or *raw == '\0')
+        return 0.0;
+    char* end = nullptr;
+    const double val = std::strtod(raw, &end);
+    if (end == raw or *end != '\0' or not std::isfinite(val) or val < 0.0)
+        return 0.0;
+    return val;
+}
+
+static inline uint32_t cta0_u32_env(const char* name) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr or *raw == '\0')
+        return 0u;
+    char* end = nullptr;
+    const unsigned long val = std::strtoul(raw, &end, 10);
+    if (end == raw or *end != '\0')
+        return 0u;
+    return static_cast<uint32_t>(val);
+}
+
+static inline bool cta0_profile_has_env() {
+    return cta0_float_env("WEAVE_CTA0_B_HBM_GBPS") > 0.0 and
+           cta0_float_env("WEAVE_CTA0_B_IN_FULL_GBPS") > 0.0;
+}
+
+static inline bool runtime_policy_enabled(const weave::WeaveKnobs& knobs) {
+    return knobs.sm0_stream_sched != 0u or
+           knobs.reduce_warps != 0u or
+           get_env<int>("WEAVE_CTA0_ENABLE", 0) != 0;
+}
+
+static inline uint64_t cta0_profile_env_hash() {
+    static constexpr const char* kKeys[] = {
+        "WEAVE_CTA0_B_HBM_GBPS", "WEAVE_CTA0_B_COPY_GBPS",
+        "WEAVE_CTA0_B_IN_FULL_GBPS", "WEAVE_CTA0_B_IN_MID_GBPS",
+        "WEAVE_CTA0_MID_WARPS", "WEAVE_CTA0_L_PEER_US", "WEAVE_CTA0_L_FLAG_US",
+        "WEAVE_CTA0_TAU_US", "WEAVE_CTA0_TAU_EXTRA_US",
+        "WEAVE_CTA0_GAMMA_US", "WEAVE_CTA0_T0_US",
+    };
+    uint64_t h = 14695981039346656037ull;
+    for (const char* key : kKeys) {
+        const char* v = std::getenv(key);
+        const char* s = v != nullptr ? v : "";
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(key); *p != 0; ++p)
+            h = (h ^ *p) * 1099511628211ull;
+        h = (h ^ '=') * 1099511628211ull;
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p != 0; ++p)
+            h = (h ^ *p) * 1099511628211ull;
+        h = (h ^ ';') * 1099511628211ull;
+    }
+    return h;
+}
+
+static inline void emit_cta0_profile_macros(std::ostringstream& out) {
+    const bool valid = cta0_profile_has_env();
+    out << "#define WEAVE_CTA0_PROFILE_VALID " << (valid ? 1 : 0) << "\n";
+    if (not valid)
+        return;
+    const auto emit_f = [&](const char* macro, const char* env_name) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.9g", cta0_float_env(env_name));
+        out << "#define " << macro << " " << buf << "\n";
+    };
+    emit_f("WEAVE_CTA0_B_HBM_GBPS", "WEAVE_CTA0_B_HBM_GBPS");
+    emit_f("WEAVE_CTA0_B_COPY_GBPS", "WEAVE_CTA0_B_COPY_GBPS");
+    emit_f("WEAVE_CTA0_B_IN_FULL_GBPS", "WEAVE_CTA0_B_IN_FULL_GBPS");
+    emit_f("WEAVE_CTA0_B_IN_MID_GBPS", "WEAVE_CTA0_B_IN_MID_GBPS");
+    out << "#define WEAVE_CTA0_MID_WARPS " << cta0_u32_env("WEAVE_CTA0_MID_WARPS") << "u\n";
+    emit_f("WEAVE_CTA0_L_PEER_US", "WEAVE_CTA0_L_PEER_US");
+    emit_f("WEAVE_CTA0_L_FLAG_US", "WEAVE_CTA0_L_FLAG_US");
+    emit_f("WEAVE_CTA0_TAU_US", "WEAVE_CTA0_TAU_US");
+    emit_f("WEAVE_CTA0_TAU_EXTRA_US", "WEAVE_CTA0_TAU_EXTRA_US");
+    emit_f("WEAVE_CTA0_GAMMA_US", "WEAVE_CTA0_GAMMA_US");
+    emit_f("WEAVE_CTA0_T0_US", "WEAVE_CTA0_T0_US");
 }
 
 }  // namespace deep_gemm::weave_knobs

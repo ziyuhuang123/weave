@@ -194,6 +194,7 @@ struct AgyFastPlanKey {
     const void* l2_w_ptr = nullptr;
     std::array<int64_t, layout::kNumMaxRanks> sym_ptrs{};
     uint64_t agy_hash = 0;
+    uint64_t cta0_hash = 0;
     int prof_mode = 0;
 
     bool operator==(const AgyFastPlanKey&) const = default;
@@ -261,6 +262,7 @@ static inline AgyFastPlanKey make_agy_fast_plan_key(
     for (size_t i = 0; i < sym_buffer_ptrs.size() and i < k.sym_ptrs.size(); ++ i)
         k.sym_ptrs[i] = sym_buffer_ptrs[i];
     k.agy_hash = agy_spec.raw_hash;
+    k.cta0_hash = weave_knobs::cta0_profile_env_hash();
     k.prof_mode = prof_mode;
     return k;
 }

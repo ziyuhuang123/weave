@@ -3616,13 +3616,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     static_cast<uint32_t>(kIntermediateHidden)};
                 const weave::WeaveKnobs knobs =
                     weave::default_weave_knobs(weave::HardwareArch::B300_SM100, weave::PrecisionMode::FP8xFP4);
-                const uint32_t m_out = weave::count_remote_expert_sends(
-                    workspace, kNumExperts, kNumExpertsPerRank,
-                    static_cast<uint32_t>(sym_buffer.rank_idx));
+                const weave::MeasuredProfile prof =
+                    weave::get_measured_profile(kNumSMs, BLOCK_M, kNumDispatchWarps);
                 shared_storage.weave_policy = weave::cta0_select_from_packed_hist(
-                    control, weave::HardwareArch::B300_SM100, wl, knobs,
+                    control, weave::HardwareArch::B300_SM100, prof, wl, knobs,
                     workspace.get_expert_recv_count_sum_ptr(),
-                    0u, m_out, weave_epoch);
+                    0u, weave_epoch);
                 policy_ok = weave::policy_is_valid(shared_storage.weave_policy);
             } else {
                 (void) weave::load_published_policy(control);
@@ -3663,20 +3662,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         const uint32_t weave_comm_warps_per_sm = weave_policy_ok
             ? weave::r_comm_units(shared_storage.weave_policy.selected_r_mask)
             : kNumDispatchWarps;
-        // Tier-3 online policy: active_v_head equals the published decision's
-        // v_head for every pinned / balanced case and only shrinks under the
-        // calibrated hot-expert skew rule (WEAVE_ADAPT_BM=1 + WEAVE_V_HEAD=0).
         const uint32_t selected_v_head = weave_policy_ok
-            ? weave::load_active_v_head(workspace.get_weave_policy_control_ptr()) : 0u;
+            ? shared_storage.weave_policy.selected_v_head : 0u;
         // KEY runtime gate: the dedicated Middle Reduce warps stream only when
-        // CTA-0's live Eq.(1)-(3) verdict keeps them (Middle HBM headroom + a
-        // tail worth amortizing).  Gated off, they leave the reduce work to the
-        // epilogue tail drain and never contend for Middle HBM.  An invalid
-        // policy keeps the compiled pin, so explicit builds stay deterministic.
+        // CTA-0's measured-profile verdict keeps them.
         const uint32_t weave_active_reduce_warps = weave_policy_ok
-            ? weave::load_active_reduce_warps(workspace.get_weave_policy_control_ptr())
+            ? shared_storage.weave_policy.active_reduce_warps
             : kDedicatedReduceWarps;
-        (void) shared_storage.weave_policy.selected_scatter_mode;
 #else
         // Runtime policy compiled out (WEAVE_SM0_STREAM_SCHED=0): the compiled
         // pins are the decision, exactly as for an invalid policy above.

@@ -24,6 +24,7 @@
 
 #include "../../utils/math.hpp"
 #include "sm90.hpp"
+#include "weave_knob_config.hpp"
 
 namespace deep_gemm {
 
@@ -919,8 +920,12 @@ static AgySm90KnobSpec get_agy_sm90_spec(const Sm90MoeHeuristicInput& input) {
 }
 
 static std::string get_agy_sm90_tag_suffix(const AgySm90KnobSpec& spec) {
-    if (not spec.enabled) return "";
-    return std::format("_agy_{:016x}", spec.raw_hash);
+    std::string out;
+    if (spec.enabled)
+        out += std::format("_agy_{:016x}", spec.raw_hash);
+    if (weave_knobs::cta0_profile_has_env())
+        out += std::format("_cta0_{:016x}", weave_knobs::cta0_profile_env_hash());
+    return out;
 }
 
 static std::string get_agy_sm90_tag_suffix() {
@@ -949,9 +954,12 @@ static int resolve_sm90_fused_interleave_mode(const AgySm90KnobSpec& spec) {
 }
 
 static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
-    if (not spec.enabled) return "";
+    std::ostringstream cta0_oss;
+    cta0_oss << "#define WEAVE_PRECISION_MODE 2u\n";
+    weave_knobs::emit_cta0_profile_macros(cta0_oss);
+    if (not spec.enabled) return cta0_oss.str();
     const bool is_fused = spec.get_int("fused", 0) > 0;
-    std::string defs;
+    std::string defs = cta0_oss.str();
     if (spec.get_int("alias", 0) > 0)
         defs += "#define AGY_ALIAS_DISPATCH_SMEM 1\n";
     if (spec.get_int("l2_nodisp", 0) > 0 and not is_fused)

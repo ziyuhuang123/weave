@@ -693,20 +693,6 @@ struct SM90MegaMoECoreRunner {
 
     // The policy header is appended after all existing workspace offsets.
     auto* const weave_control = workspace.get_weave_policy_control_ptr();
-    const uint32_t weave_epoch_base =
-        *reinterpret_cast<volatile uint32_t*>(&weave_control->published_epoch);
-    // v10 asynchronous CTA-0 policy: a late consumer (warp-uniform call) waits
-    // for THIS launch's epoch before reading the published decision.  Returns
-    // the decision's validity.  Under the synchronous rail the epoch is already
-    // published, so this is one acquire load.
-    const auto await_policy_epoch = [&]() -> bool {
-        uint32_t ok = 0u;
-        if (lane_idx == 0u) {
-            weave::PolicyDecision d{};
-            ok = weave::wait_and_copy_policy(weave_control, weave_epoch_base + 1u, &d) ? 1u : 0u;
-        }
-        return __shfl_sync(0xffffffffu, ok, 0) != 0u;
-    };
 
     constexpr auto fp8_token_layout              = layout::Data(kHidden);
     constexpr auto fp8_intermediate_token_layout = layout::Data(kIntermediateHidden);
@@ -1123,6 +1109,35 @@ struct SM90MegaMoECoreRunner {
     constexpr bool kGridFreeNotify =
         MegaMoEPhase::is_fused and kAgyCompactNotify and kAgyUseExpertCache and
         (not kAgyHeteroD8D4) and (not kCombineSyncChunkActive);
+    constexpr uint32_t kNumCTAWarpsHead =
+        (kNumDispatchThreads + kNumNonEpilogueThreads + kNumEpilogueThreads) / 32u;
+    constexpr uint32_t kHeadSlots = kDispatchActiveSms * kNumCTAWarpsHead - 1u;
+    constexpr uint32_t kHeadEPL = (kNumExpertsPerRank + 31u) / 32u;
+    constexpr uint32_t kVHeadKnob =
+        (static_cast<uint32_t>(WEAVE_V_HEAD) == 0xffffffffu) ? 0u : static_cast<uint32_t>(WEAVE_V_HEAD);
+    constexpr bool kAllWarpHead =
+        MegaMoEPhase::is_fused and MegaMoEPhase::runs_linear1 and kAgyUseExpertCache and
+        (kNumNonEpilogueThreads == 64u) and (kNumEpilogueThreads % 128u == 0u) and kAgyFastPull and kAgyCacheRankCounts and
+        (not kAgyHeteroD8D4) and (WEAVE_SM0_STREAM_SCHED == 0) and
+        (kDispatchActiveSms > 0u and kDispatchActiveSms <= kNumSMs) and
+        (WEAVE_HEAD_PULL_CHUNK == 0) and (kHeadEPL <= 8u) and (kNumRanks <= 32u) and
+        (kHidden % (32u * 16u) == 0u) and (kHidden / 128u) % 4u == 0u and (kHidden / 128u) / 4u <= 32u;
+    constexpr uint32_t kHeadQuota = kVHeadKnob > 0u ? kVHeadKnob : (kHeadSlots + 1u) / 2u;
+    constexpr bool kNeedCta0Policy =
+        (not kAllWarpHead) or (kNumReduceWarps > 0u and not kSmemStreamCombineActive) or kCombineSyncChunkActive;
+    const uint32_t weave_epoch_base = kNeedCta0Policy
+        ? *reinterpret_cast<volatile uint32_t*>(&weave_control->published_epoch) : 0u;
+    const auto await_policy_epoch = [&]() -> bool {
+        if constexpr (not kNeedCta0Policy) {
+            return false;
+        } else {
+            uint32_t ok = 0u;
+            if (lane_idx == 0u) {
+                ok = weave::wait_policy_epoch(weave_control, weave_epoch_base + 1u) ? 1u : 0u;
+            }
+            return __shfl_sync(0xffffffffu, ok, 0) != 0u;
+        }
+    };
 #if defined(AGY_REG_COMB) && AGY_REG_COMB
     constexpr int kAgyRegCombMode = AGY_REG_COMB;
 #else
@@ -1350,7 +1365,7 @@ struct SM90MegaMoECoreRunner {
         __syncthreads();
     }
     AGY_PROF_AFTER_CTA_INIT(MegaMoEPhase, sm_idx, thread_idx);
-    if constexpr (kGridFreeNotify) {
+    if constexpr (kNeedCta0Policy and kGridFreeNotify) {
         // Policy-epoch entry handshake (replaces the ordering the removed Notify
         // grid_sync used to give): every thread of this CTA has read
         // weave_epoch_base before the CTA barrier above, so one release
@@ -1716,47 +1731,8 @@ struct SM90MegaMoECoreRunner {
     };
 
     // =========================================================================
-    // v10 all-warp Head Dispatch (WEAVE_V_HEAD) + asynchronous CTA-0 policy.
-    //
-    // Head = the first kHeadQuota received tokens in expert-major order, i.e.
-    // exactly the tokens of the first m-blocks the GEMM consumes.  They are
-    // split STATICALLY over EVERY warp of EVERY SM (zero CAS, zero queue):
-    //     L = warp_idx * kNumSMs + sm_idx,  slot = L - 1,  token t -> slot t % N
-    // (N = kHeadSlots).  SM 0 / warp 0 (L = 0) owns no head token: it evaluates
-    // the CTA-0 Eq.(1)-(3) policy meanwhile, so the policy is OFF the critical
-    // path (measured on the v9 trace: every SM waited ~41 us for that single
-    // CTA-0 lane before any GEMM warp was released).  The TMA-A / TMA-B warps
-    // and all four Math+Epi WGs pull their head tokens register-direct (zero
-    // SMEM, no mbarrier) right after the pre-GEMM rendezvous and then fall
-    // through into their GEMM role without any further barrier; the dispatch
-    // warps pull their head slots and then drain the tail [kHeadQuota, total).
-    // WEAVE_V_HEAD = 0 (auto) -> kHeadQuota = ceil(N / 2) (see below): every warp
-    // still owns head slots (slot t -> warp t % N), the quota only bounds how far
-    // into the token stream the GEMM warps help before their first WGMMA.
+    // v10 all-warp Head Dispatch (WEAVE_V_HEAD) role-interleaved slot mapping.
     // =========================================================================
-    constexpr uint32_t kNumCTAWarpsHead =
-        (kNumDispatchThreads + kNumNonEpilogueThreads + kNumEpilogueThreads) / 32u;
-    // v13: only the WEAVE_DISPATCH_ACTIVE_SMS dispatch SMs (DispatchSmPol) own
-    // head slots; slot L = head_warp_rank(w) * kDispatchActiveSms + active_rank(sm).
-    // With D == kNumSMs this is the v10 slot space (active_rank(sm) == sm_idx).
-    constexpr uint32_t kHeadSlots = kDispatchActiveSms * kNumCTAWarpsHead - 1u;
-    constexpr uint32_t kHeadEPL = (kNumExpertsPerRank + 31u) / 32u;
-    constexpr uint32_t kVHeadKnob =
-        (static_cast<uint32_t>(WEAVE_V_HEAD) == 0xffffffffu) ? 0u : static_cast<uint32_t>(WEAVE_V_HEAD);
-    // Fused kernel only: in the split L1 kernel (decoupled WEAVE_BLOCK_M_L1) the
-    // all-warp head measured +1.9% (S=1024) / +2.4% (S=4096) vs the dispatch-warp
-    // head (same-run ABBA, e2), so the split L1 kernel keeps the dispatch-warp head.
-    constexpr bool kAllWarpHead =
-        MegaMoEPhase::is_fused and MegaMoEPhase::runs_linear1 and kAgyUseExpertCache and
-        (kNumNonEpilogueThreads == 64u) and (kNumEpilogueThreads % 128u == 0u) and kAgyFastPull and kAgyCacheRankCounts and
-        (not kAgyHeteroD8D4) and (WEAVE_SM0_STREAM_SCHED == 0) and
-        (kDispatchActiveSms > 0u and kDispatchActiveSms <= kNumSMs) and
-        (WEAVE_HEAD_PULL_CHUNK == 0) and (kHeadEPL <= 8u) and (kNumRanks <= 32u) and
-        (kHidden % (32u * 16u) == 0u) and (kHidden / 128u) % 4u == 0u and (kHidden / 128u) / 4u <= 32u;
-    // Auto (WEAVE_V_HEAD=0): half of the one-token-per-warp slot space.  Measured
-    // (same-run ABBA, d2 + e3): V_HEAD ~= kHeadSlots/2 beats kHeadSlots by 0.4..1.5%;
-    // past that point H20 head pulls are NVLink-bound and only delay the first WGMMA.
-    constexpr uint32_t kHeadQuota = kVHeadKnob > 0u ? kVHeadKnob : (kHeadSlots + 1u) / 2u;
 
     // Role-interleaved head slot order.  The CTA warps are [Dispatch x kHD][TMA-A,
     // TMA-B][WG0 x4][WG1 x4]...; rank r enumerates them round-robin over the role
@@ -4453,82 +4429,52 @@ struct SM90MegaMoECoreRunner {
             ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
             ptx::sync_unaligned(kPreGemmSyncThreads, kDispatchWithEpilogueBarrierIdx);
         }
-        if (warp_idx == 0u and (not kAllWarpHead or sm_idx == 0u)) {
-            const uint32_t weave_epoch = weave_epoch_base + 1u;
-            if (sm_idx == 0u) {
-                uint32_t m_out_lane = 0u;
-                for (uint32_t e = lane_idx; e < kNumExperts; e += 32u) {
-                    if (e / kNumExpertsPerRank != static_cast<uint32_t>(sym_buffer.rank_idx)) {
+        if constexpr (kNeedCta0Policy) {
+            if (warp_idx == 0u and (not kAllWarpHead or sm_idx == 0u)) {
+                const uint32_t weave_epoch = weave_epoch_base + 1u;
+                if (sm_idx == 0u) {
+                    uint32_t recv_total = 0u;
+                    if constexpr (kAgyUseExpertCache) {
+                        uint32_t recv_lane = 0u;
+                        for (uint32_t e = lane_idx; e < kNumExpertsPerRank; e += 32u)
+                            recv_lane += smem_expert_cache->recv_tokens[e];
+                        recv_total = __reduce_add_sync(0xffffffffu, recv_lane);
+                    }
+                    if (lane_idx == 0u) {
                         if constexpr (kGridFreeNotify) {
-                            // No Notify grid_sync: wait for expert e's local
-                            // completion count, then read the final cursor.
-                            uint64_t st;
+                            auto* const entry_cnt = workspace.get_weave_entry_count_ptr();
                             const auto t_wait = clock64();
-                            do {
-                                st = ptx::ld_acq_sys(workspace.get_expert_send_count_ptr(e));
+                            while (ptx::ld_acq(entry_cnt) < kNumSMs) {
                                 if (clock64() - t_wait >= comm::kNumTimeoutCycles)
                                     asm volatile("trap;");
-                            } while (static_cast<uint32_t>(st >> 32) < active_disp_sms);
-                            m_out_lane += static_cast<uint32_t>(st);
+                            }
+                            *entry_cnt = 0u;
+                        }
+                        const weave::WorkloadSpec wl{
+                            kNumExpertsPerRank,
+                            static_cast<uint32_t>(kHidden),
+                            static_cast<uint32_t>(kIntermediateHidden)};
+                        const weave::WeaveKnobs knobs = weave::default_weave_knobs(
+                            weave::HardwareArch::H20_SM90, weave::PrecisionMode::FP8xFP8);
+                        const weave::MeasuredProfile prof = weave::get_measured_profile(
+                            kNumSMs, BLOCK_M, kNumDispatchWarps);
+                        if constexpr (kAgyUseExpertCache) {
+                            (void)weave::cta0_select_and_publish(
+                                weave_control, weave::HardwareArch::H20_SM90, prof, wl, knobs,
+                                smem_expert_cache->recv_tokens, recv_total, weave_epoch);
                         } else {
-                            m_out_lane += static_cast<uint32_t>(
-                                *workspace.get_expert_send_count_ptr(e));
+                            (void)weave::cta0_select_from_packed_hist(
+                                weave_control, weave::HardwareArch::H20_SM90, prof, wl, knobs,
+                                workspace.get_expert_recv_count_sum_ptr(), 0u, weave_epoch);
                         }
                     }
+                } else if (lane_idx == 0u) {
+                    (void)weave::wait_policy_epoch(weave_control, weave_epoch);
                 }
-                const uint32_t m_out = __reduce_add_sync(0xffffffffu, m_out_lane);
-                // Histogram total: the CTA-0 selector falls back to it when the
-                // dedup pull count / remote scatter count is unknown (zero),
-                // exactly like cta0_select_from_packed_hist does.
-                uint32_t recv_total = 0u;
-                if constexpr (kAgyUseExpertCache) {
-                    uint32_t recv_lane = 0u;
-                    for (uint32_t e = lane_idx; e < kNumExpertsPerRank; e += 32u)
-                        recv_lane += smem_expert_cache->recv_tokens[e];
-                    recv_total = __reduce_add_sync(0xffffffffu, recv_lane);
-                }
-                if (lane_idx == 0u) {
-                    if constexpr (kGridFreeNotify) {
-                        // Do not publish this launch's epoch before every SM has
-                        // read its epoch base (see the entry handshake after the
-                        // CTA init barrier); then re-arm the counter for the next
-                        // launch (all kNumSMs increments of this launch are in).
-                        auto* const entry_cnt = workspace.get_weave_entry_count_ptr();
-                        const auto t_wait = clock64();
-                        while (ptx::ld_acq(entry_cnt) < kNumSMs) {
-                            if (clock64() - t_wait >= comm::kNumTimeoutCycles)
-                                asm volatile("trap;");
-                        }
-                        *entry_cnt = 0u;
-                    }
-                    const weave::WorkloadSpec wl{
-                        kNumExpertsPerRank,
-                        static_cast<uint32_t>(kHidden),
-                        static_cast<uint32_t>(kIntermediateHidden)};
-                    const weave::WeaveKnobs knobs =
-                        weave::default_weave_knobs(weave::HardwareArch::H20_SM90);
-                    if constexpr (kAgyUseExpertCache) {
-                        (void)weave::cta0_select_and_publish(
-                            weave_control, weave::HardwareArch::H20_SM90, wl, knobs,
-                            smem_expert_cache->recv_tokens,
-                            recv_total, m_out == 0u ? recv_total : m_out, weave_epoch);
-                    } else {
-                        (void)weave::cta0_select_from_packed_hist(
-                            weave_control, weave::HardwareArch::H20_SM90, wl, knobs,
-                            workspace.get_expert_recv_count_sum_ptr(),
-                            0u, m_out, weave_epoch);
-                    }
-                }
-            } else if (lane_idx == 0u) {
-                weave::PolicyDecision discarded{};
-                (void)weave::wait_and_copy_policy(
-                    weave_control, weave_epoch, &discarded);
             }
-        }
-        if constexpr (not kAllWarpHead) {
-            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
-        } else {
-            __syncwarp();
+            if constexpr (not kAllWarpHead) {
+                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+            }
         }
 
         if constexpr (kAgyHeteroD8D4) {
@@ -4537,78 +4483,6 @@ struct SM90MegaMoECoreRunner {
             }
         }
 
-        if constexpr (kAgyUseExpertCache) {
-#if defined(AGY_DEDUP_STATS) && AGY_DEDUP_STATS
-            if (sm_idx == 0 and warp_idx == 0) {
-                uint32_t m_sum = 0u, active_e = 0u;
-                uint32_t pad16 = 0u, pad32 = 0u, pad64 = 0u;
-                for (uint32_t base_e = 0u; base_e < kNumExpertsPerRank; base_e += 32u) {
-                    const uint32_t e = base_e + lane_idx;
-                    const uint32_t c = (e < kNumExpertsPerRank) ? smem_expert_cache->recv_tokens[e] : 0u;
-                    if (c > 0u) {
-                        m_sum += c;
-                        active_e += 1u;
-                        pad16 += ((c + 15u) & ~15u);
-                        pad32 += ((c + 31u) & ~31u);
-                        pad64 += ((c + 63u) & ~63u);
-                    }
-                }
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    m_sum    += __shfl_xor_sync(0xffffffff, m_sum, off);
-                    active_e += __shfl_xor_sync(0xffffffff, active_e, off);
-                    pad16    += __shfl_xor_sync(0xffffffff, pad16, off);
-                    pad32    += __shfl_xor_sync(0xffffffff, pad32, off);
-                    pad64    += __shfl_xor_sync(0xffffffff, pad64, off);
-                }
-                float cand_pred = 1e30f;
-                if (lane_idx < 8u) {
-                    constexpr uint32_t kCandBm[8]     = {16u, 16u, 16u, 32u, 32u, 64u, 64u, 64u};
-                    constexpr float kCandNc[8]        = {156.f, 156.f, 78.f, 156.f, 156.f, 312.f, 312.f, 468.f};
-                    constexpr float kCandNe[8]        = {1248.f, 1248.f, 1248.f, 1248.f, 1248.f, 624.f, 624.f, 624.f};
-                    constexpr float kCandNeSm[8]      = {16.f, 16.f, 16.f, 16.f, 16.f, 8.f, 8.f, 8.f};
-                    constexpr float kCandBmem[8]      = {3350.f, 3350.f, 3350.f, 3350.f, 3350.f, 2050.0f, 2050.0f, 2050.0f};
-                    constexpr float kCandPmma[8]      = {136.3f, 136.3f, 143.1f, 203.4f, 203.4f, 242.0f, 242.0f, 240.0f};
-                    constexpr int   kCandComm[8]      = {0, 1, 0, 0, 1, 0, 1, 1};
-                    constexpr float kCandOvh[8]       = {44.6f, 42.8f, 43.8f, 52.0f, 50.0f, 52.6f, 48.6f, 47.1f};
-                    constexpr float kCandAlpha[8]     = {0.728f, 0.728f, 0.728f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f};
-
-                    const uint32_t bm = kCandBm[lane_idx];
-                    const uint32_t pm = (bm == 16u) ? pad16 : ((bm == 32u) ? pad32 : pad64);
-                    const float extra_mb = static_cast<float>(pm / bm > active_e ? (pm / bm - active_e) : 0u);
-                    const float b_in = static_cast<float>(kHidden + (kHidden >> 7) * 4u);
-                    const float b_out = static_cast<float>(kHidden * 2u);
-                    const float w_bytes = 3.0f * static_cast<float>(kHidden) * static_cast<float>(L1_SHAPE_N / 2u);
-                    const float v_in = static_cast<float>(m_sum) * b_in;
-                    const float v_out = static_cast<float>(m_sum) * b_out;
-                    const float bw_pull = fminf(370.0f, fmaxf(20.0f, kCandNc[lane_idx] * 1.20f)) * 1e9f;
-                    const float bw_scat_e = fminf(370.0f, kCandNe[lane_idx] * 0.14f) * 1e9f;
-                    const float bw_scat_c = fminf(370.0f, fmaxf(20.0f, kCandNc[lane_idx] * 1.00f)) * 1e9f;
-                    const float t_pull = (v_in / bw_pull) * 1e6f;
-                    const float f_gemm = 6.0f * static_cast<float>(kHidden) * static_cast<float>(L1_SHAPE_N / 2u) * static_cast<float>(pm);
-                    const float v_mem = (static_cast<float>(active_e) + kCandAlpha[lane_idx] * extra_mb) * w_bytes
-                                      + static_cast<float>(pm) * static_cast<float>(kHidden + L1_SHAPE_N) * 2.0f;
-                    const float t_mem = (v_mem / (kCandBmem[lane_idx] * 1e9f)) * 1e6f;
-                    const float t_mma = (f_gemm / (kCandPmma[lane_idx] * 1e12f)) * 1e6f;
-                    const float t_epi = kCandOvh[lane_idx] + (v_out / (kCandNeSm[lane_idx] * 420e9f)) * 1e6f;
-                    const float t_comp = fmaxf(t_mem, t_mma) + t_epi;
-                    const float t_first = fmaxf(1.5f, t_comp / fmaxf(1.0f, static_cast<float>(active_e) * 2.0f));
-                    cand_pred = (kCandComm[lane_idx] == 0)
-                        ? fmaxf(t_pull, t_comp + (v_out / bw_scat_e) * 1e6f)
-                        : fmaxf(fmaxf(t_pull, t_first) + (v_out / bw_scat_c) * 1e6f, t_comp + 0.8f);
-                }
-                uint32_t best_pid = lane_idx;
-                float best_val = cand_pred;
-                #pragma unroll
-                for (int off = 4; off > 0; off >>= 1) {
-                    const float other_val = __shfl_xor_sync(0xffffffff, best_val, off);
-                    const uint32_t other_pid = __shfl_xor_sync(0xffffffff, best_pid, off);
-                    if (other_val < best_val) { best_val = other_val; best_pid = other_pid; }
-                }
-                asm volatile("" :: "r"(best_pid), "f"(best_val) : "memory");
-            }
-#endif
-        }
         // Sync with TMA & epilogue warps before pulling tokens (the v10
         // all-warp head already released them right after the expert cache).
         if constexpr (not kAllWarpHead) {
@@ -4718,11 +4592,8 @@ struct SM90MegaMoECoreRunner {
             : kNumDispatchWarps;
         const uint32_t active_pull_warps = policy_comm_warps == 0u ? 1u :
             (policy_comm_warps < active_d_warps ? policy_comm_warps : active_d_warps);
-        // Tier-3 online policy: identical to the decision's v_head for every
-        // pinned / balanced case; only the calibrated hot-expert skew rule
-        // (WEAVE_ADAPT_BM=1 + WEAVE_V_HEAD=0) shrinks the head budget.
         const uint32_t selected_v_head = weave_policy_ok
-            ? weave::load_active_v_head(weave_control) : 0u;
+            ? weave_policy.selected_v_head : 0u;
         const uint32_t head_pull_end = selected_v_head == 0u
             ? total_recv_tokens
             : (selected_v_head < total_recv_tokens ? selected_v_head : total_recv_tokens);

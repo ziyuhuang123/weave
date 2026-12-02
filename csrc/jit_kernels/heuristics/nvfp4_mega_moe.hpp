@@ -110,7 +110,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int& block_m, const int& block_n, const int& block_k,
     const int& num_bytes_per_pull, const int& store_block_m,
     const int& sf_block_m, const int& sf_block_n, const int& gran_k,
-    const int& num_dispatch_warps, const int& num_epilogue_warps) {
+    const int& num_dispatch_warps, const int& num_epilogue_warps,
+    const weave::WeaveKnobs& knobs) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
@@ -130,9 +131,9 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     constexpr int kNumScheduleStages = 2;
     const int smem_task_info = kNumScheduleStages * static_cast<int>(sizeof(sched::nvfp4::TaskInfo<true>));
     const int smem_barriers = (num_dispatch_warps + kNumEpilogueStages * 2 + num_epilogue_warps * 2 + kNumScheduleStages * 2) * 8;
-    const int smem_weave_policy = align(
-        static_cast<int>(sizeof(weave::PolicyDecision)) + 5 * static_cast<int>(sizeof(uint32_t)),
-        16);
+    const int smem_weave_policy = weave_knobs::runtime_policy_enabled(knobs)
+        ? align(static_cast<int>(sizeof(weave::PolicyDecision)) + 5 * static_cast<int>(sizeof(uint32_t)), 16)
+        : 0;
     const int smem_tmem_ptr = 4;
     const int smem_sfa_per_stage = sf_block_m * (block_k / gran_k);
     const int smem_sfb_per_stage = sf_block_n * (block_k / gran_k);
@@ -223,7 +224,8 @@ static MegaMoEConfig get_mega_moe_config(
         num_experts, hidden,
         block_m, block_n, block_k, num_bytes_per_pull, store_block_m,
         sf_block_m, sf_block_n, gran_k,
-        num_dispatch_threads / 32, num_epilogue_threads / 32);
+        num_dispatch_threads / 32, num_epilogue_threads / 32,
+        knobs);
 
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
