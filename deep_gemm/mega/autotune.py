@@ -909,13 +909,17 @@ def _unpack_feature_rows(values: Sequence[Sequence[int]], bm_list: Tuple[int, ..
                          has_comm: bool) -> List[Dict[str, Any]]:
     n_bm = len(bm_list)
     if has_comm:
+        h_col = 4 + n_bm
         return [dict(experts=int(row[0]), rows=int(row[1]),
                      k_tiles={bm: int(row[i + 2]) for i, bm in enumerate(bm_list)},
-                     r_in=int(row[2 + n_bm]), u_in=int(row[3 + n_bm]))
+                     r_in=int(row[2 + n_bm]), u_in=int(row[3 + n_bm]),
+                     hot_rows=int(row[h_col]) if len(row) > h_col else 0)
                 for row in values]
+    h_col = 2 + n_bm
     return [dict(experts=int(row[0]), rows=int(row[1]),
                  k_tiles={bm: int(row[i + 2]) for i, bm in enumerate(bm_list)},
-                 r_in=0, u_in=0)
+                 r_in=0, u_in=0,
+                 hot_rows=int(row[h_col]) if len(row) > h_col else 0)
             for row in values]
 
 
@@ -989,11 +993,14 @@ def _gpu_routing_features_tensor(sym_buffer, num_tokens: int, bm_list: Tuple[int
         dist.all_reduce(vec, op=dist.ReduceOp.SUM, group=group)
         h = vec[:E].view(world, epr)
         agg = ((h.unsqueeze(-1) + bm_offset) // bm_div).sum(1, dtype=torch.int32)
+        hot = h.amax(dim=1, keepdim=True)
         ru = vec[E:].view(2, world).t()
-        return torch.cat([agg, ru], dim=-1), True
+        return torch.cat([agg, ru, hot], dim=-1), True
 
     h = hist_local.view(1, epr)
-    return ((h.unsqueeze(-1) + bm_offset) // bm_div).sum(1, dtype=torch.int32), False
+    agg = ((h.unsqueeze(-1) + bm_offset) // bm_div).sum(1, dtype=torch.int32)
+    hot = h.amax(dim=1, keepdim=True)
+    return torch.cat([agg, hot], dim=-1), False
 
 
 def _gpu_routing_features(sym_buffer, num_tokens: int, bms: Iterable[int]) -> List[Dict[str, Any]]:
@@ -1001,7 +1008,7 @@ def _gpu_routing_features(sym_buffer, num_tokens: int, bms: Iterable[int]) -> Li
     bm_list = tuple(int(bm) for bm in bms)
     if num_tokens <= 0:
         z = {bm: 0 for bm in bm_list}
-        return [dict(experts=0, rows=0, k_tiles=dict(z), r_in=0, u_in=0) for _ in range(world)]
+        return [dict(experts=0, rows=0, k_tiles=dict(z), r_in=0, u_in=0, hot_rows=0) for _ in range(world)]
     mat, has_comm = _gpu_routing_features_tensor(sym_buffer, num_tokens, bm_list)
     return _unpack_feature_rows(mat.tolist(), bm_list, has_comm)
 

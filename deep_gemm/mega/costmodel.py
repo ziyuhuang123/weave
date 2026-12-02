@@ -171,6 +171,7 @@ class Variant:
     psi_us: float = 0.0                   # exposed cost per unique remote (src rank, token)
     dup_us: float = 0.0                   # exposed cost per duplicate remote slot max(0, r_in - u_in)
     overlap_inv_p: float = 1.0            # 1/p in (0, 1]; 1.0 = additive comp+comm, <=0.02 = max(comp, comm)
+    hot_us: float = 0.0                   # exposed per-row penalty on the hottest local expert (max_e m_e)
 
     def tau2(self) -> float:
         return self.tau_us if self.tau_extra_us is None else self.tau_extra_us
@@ -255,6 +256,7 @@ def features_from_hists(rank_hists: Sequence[Sequence[int]], bms: Iterable[int])
             "experts": sum(1 for m in h if m > 0),
             "rows": sum(int(m) for m in h if m > 0),
             "k_tiles": {bm: sum(math.ceil(m / bm) for m in h if m > 0) for bm in bm_list},
+            "hot_rows": max((int(m) for m in h if m > 0), default=0),
         })
     return features
 
@@ -314,6 +316,9 @@ def _cost_terms(v: Variant, f: Dict[str, Any]) -> Tuple[float, int, int]:
         p = 1.0 / inv_p
         mx = max(comp, comm)
         c = mx * ((comp / mx) ** p + (comm / mx) ** p) ** inv_p
+    hot_us = float(getattr(v, "hot_us", 0.0))
+    if hot_us > 0.0:
+        c += hot_us * int(f.get("hot_rows", 0))
     return c, k1, rows
 
 
@@ -567,7 +572,7 @@ def fit_variant_roofline(points: Sequence[Dict[str, Any]], block_m: int,
                          gam_max: Optional[float] = None,
                          fixed_comm: Optional[Tuple[float, float, float]] = None) -> Dict[str, Any]:
     """Non-negative p-norm roofline fit on calibration points {feat, us}:
-        T = t0 + (comp^p + comm^p)^(1/p),  inv_p = 1/p in [inv_p_min, 1.0]
+        T = t0 + (comp^p + comm^p)^(1/p) + hot * hot_rows,  inv_p = 1/p in [inv_p_min, 1.0]
         comp = tau * experts + tau_x1 * (k1 - experts) + tau_x2 * (k2 - experts)
         comm = gamma * rows + psi * u_in + dup * max(0, r_in - u_in)
     Uses multi-start coordinate search plus joint (tau_x1, gamma) moves to avoid local minima.
@@ -585,41 +590,48 @@ def fit_variant_roofline(points: Sequence[Dict[str, Any]], block_m: int,
         r_in = float(f.get("r_in", 0))
         u_in = float(f.get("u_in", 0))
         dup_in = max(0.0, r_in - u_in)
-        xs.append((e, kx1, kx2, rows, u_in, dup_in, float(pt["us"])))
+        hot = float(f.get("hot_rows", 0))
+        xs.append((e, kx1, kx2, rows, u_in, dup_in, hot, float(pt["us"])))
 
     has_kx1 = any(x[1] > 0.0 for x in xs)
     has_kx2 = asym and any(x[2] > 0.0 for x in xs)
     has_u = any(x[4] > 0.0 for x in xs)
     has_dup = any(x[5] > 0.0 for x in xs)
+    max_hot = max((x[6] for x in xs), default=0.0)
+    conc_hi = max((x[6] / max(x[3], 1.0) for x in xs if x[3] >= 1024.0), default=0.0)
+    conc_lo = min((x[6] / max(x[3], 1.0) for x in xs if x[3] >= 1024.0), default=1.0)
+    has_hot = max_hot >= 2048.0 and (conc_hi - conc_lo) >= 0.25
 
     def pred_one(p, x):
-        t0, tau, tx1, tx2, gam, psi, dup, inv_p = p
+        t0, tau, tx1, tx2, gam, psi, dup, inv_p, hot_c = p
         comp = tau * x[0] + tx1 * x[1] + tx2 * x[2]
         comm = gam * x[3] + psi * x[4] + dup * x[5]
         if inv_p >= 0.999 or comp <= 0.0 or comm <= 0.0:
-            return t0 + comp + comm
-        if inv_p <= 0.02:
-            return t0 + max(comp, comm)
-        pwr = 1.0 / inv_p
-        mx = max(comp, comm)
-        return t0 + mx * ((comp / mx) ** pwr + (comm / mx) ** pwr) ** inv_p
+            base = t0 + comp + comm
+        elif inv_p <= 0.02:
+            base = t0 + max(comp, comm)
+        else:
+            pwr = 1.0 / inv_p
+            mx = max(comp, comm)
+            base = t0 + mx * ((comp / mx) ** pwr + (comm / mx) ** pwr) ** inv_p
+        return base + hot_c * x[6]
 
     def loss(p):
         s = 0.0
         for x in xs:
-            err = (pred_one(p, x) - x[6]) / max(x[6], 1e-6)
+            err = (pred_one(p, x) - x[7]) / max(x[7], 1e-6)
             s += err * err
         return s
 
-    min_y = min(x[6] for x in xs)
+    min_y = min(x[7] for x in xs)
     max_e = max(1.0, max(x[0] for x in xs))
     max_rows_x = max(xs, key=lambda x: x[3])
     max_kx_x = max(xs, key=lambda x: x[1])
-    gam_hi = max(1e-4, (max_rows_x[6] - min_y * 0.4) / max(1.0, max_rows_x[3]))
+    gam_hi = max(1e-4, (max_rows_x[7] - min_y * 0.4) / max(1.0, max_rows_x[3]))
     if gam_max is not None:
         gam_hi = min(gam_hi, float(gam_max))
     tau0 = (min_y * 0.5) / max_e
-    tx_hi = max(1e-3, (max_kx_x[6] - tau0 * max_kx_x[0] - min_y * 0.4) / max(1.0, max_kx_x[1]))
+    tx_hi = max(1e-3, (max_kx_x[7] - tau0 * max_kx_x[0] - min_y * 0.4) / max(1.0, max_kx_x[1]))
 
     active = [0, 1]
     if has_kx1:
@@ -633,18 +645,27 @@ def fit_variant_roofline(points: Sequence[Dict[str, Any]], block_m: int,
         if has_dup:
             active.append(6)
     active.append(7)
+    if has_hot:
+        active.append(8)
 
+    hot_init = min(0.005, gam_hi * 0.3) if has_hot else 0.0
     inits = []
     for inv_p0 in (1.0, 0.7, 0.45, max(inv_p_min, 0.25)):
         if fixed_comm is not None:
             g0, ps0, d0 = fixed_comm
             inits.append([min_y * 0.4, tau0, min(tau0, tx_hi) if has_kx1 else 0.0,
-                          0.3 * tau0 if has_kx2 else 0.0, float(g0), float(ps0), float(d0), inv_p0])
+                          0.3 * tau0 if has_kx2 else 0.0, float(g0), float(ps0), float(d0), inv_p0, 0.0])
+            if has_hot:
+                inits.append([min_y * 0.4, tau0, min(tau0, tx_hi) if has_kx1 else 0.0,
+                              0.3 * tau0 if has_kx2 else 0.0, float(g0), float(ps0), float(d0), inv_p0, hot_init])
         else:
             inits.append([min_y * 0.4, tau0, min(tau0, tx_hi) if has_kx1 else 0.0,
-                          0.3 * tau0 if has_kx2 else 0.0, min(0.015, gam_hi * 0.3), 0.0, 0.0, inv_p0])
+                          0.3 * tau0 if has_kx2 else 0.0, min(0.015, gam_hi * 0.3), 0.0, 0.0, inv_p0, 0.0])
             inits.append([min_y * 0.4, tau0, 0.5 * tau0 if has_kx1 else 0.0,
-                          0.3 * tau0 if has_kx2 else 0.0, gam_hi * 0.7, 0.0, 0.0, inv_p0])
+                          0.3 * tau0 if has_kx2 else 0.0, gam_hi * 0.7, 0.0, 0.0, inv_p0, 0.0])
+            if has_hot:
+                inits.append([min_y * 0.4, tau0, min(tau0, tx_hi) if has_kx1 else 0.0,
+                              0.3 * tau0 if has_kx2 else 0.0, min(0.015, gam_hi * 0.3), 0.0, 0.0, inv_p0, hot_init])
 
     best_loss, best_p = 1e30, None
     for p0 in inits:
@@ -654,7 +675,7 @@ def fit_variant_roofline(points: Sequence[Dict[str, Any]], block_m: int,
             for _ in range(30):
                 improved = False
                 for idx in active:
-                    floor_step = 1e-5 if idx in (4, 5, 6) else (0.02 if idx == 7 else 1e-3)
+                    floor_step = 1e-5 if idx in (4, 5, 6, 8) else (0.02 if idx == 7 else 1e-3)
                     delta = max(abs(p[idx]) * frac, floor_step)
                     for sgn in (-1.0, 1.0):
                         cand = p[:]
@@ -685,19 +706,32 @@ def fit_variant_roofline(points: Sequence[Dict[str, Any]], block_m: int,
                                 cur_loss = l
                                 p = cand
                                 improved = True
+                if has_hot and fixed_comm is None:
+                    d_hot = max(p[8] * frac, 1e-4)
+                    for sgn in (-1.0, 1.0):
+                        cand = p[:]
+                        cand[8] = cand[8] + sgn * d_hot
+                        cand[4] = cand[4] - sgn * d_hot
+                        if cand[8] >= 0.0 and cand[4] >= 0.0 and (gam_max is None or cand[4] <= float(gam_max)):
+                            l = loss(cand)
+                            if l < cur_loss:
+                                cur_loss = l
+                                p = cand
+                                improved = True
                 if not improved:
                     break
         if cur_loss < best_loss:
             best_loss = cur_loss
             best_p = p
 
-    names = ["t0", "tau", "tau_x1", "tau_x2", "gamma", "psi", "dup", "inv_p"]
+    names = ["t0", "tau", "tau_x1", "tau_x2", "gamma", "psi", "dup", "inv_p", "hot"]
     dropped = [names[i] for i in range(len(names)) if i not in active]
     pred = [pred_one(best_p, x) for x in xs]
-    rel = [(a - x[6]) / max(x[6], 1e-6) for a, x in zip(pred, xs)]
+    rel = [(a - x[7]) / max(x[7], 1e-6) for a, x in zip(pred, xs)]
     return dict(
         t0=best_p[0], tau=best_p[1], tau_x1=best_p[2], tau_x2=best_p[3],
         gamma=best_p[4], pi=0.0, psi=best_p[5], dup=best_p[6], inv_p=best_p[7],
+        hot=best_p[8],
         dropped=dropped,
         stats=dict(n=len(xs), rms_rel=math.sqrt(sum(r * r for r in rel) / len(rel)),
                    max_abs_rel=max(abs(r) for r in rel), form="roofline_pnorm"),
@@ -721,17 +755,22 @@ def fit_roofline_group(variants: Sequence[Variant], meas: Sequence[Dict[str, Any
                                                    inv_p_min=inv_p_min)["gamma"])
     gam_cap = 1.35 * max(large_gams) if large_gams else None
 
+    def has_gemm_cfg(env: Dict[str, str]) -> bool:
+        return any(k.startswith("WEAVE_GEMM") for k in env)
+
     first: Dict[str, Dict[str, Any]] = {}
     by_ck: Dict[Tuple[Tuple[str, str], ...], List[Dict[str, Any]]] = {}
     for v in variants:
         coef = fit_variant_roofline(pts_for(v.name), v.block_m, v.bm2(),
                                     inv_p_min=inv_p_min, gam_max=gam_cap)
         first[v.name] = coef
-        if int(v.block_m) >= 128:
+        if int(v.block_m) >= 128 and has_gemm_cfg(v.env):
             by_ck.setdefault(comm_key(v.env), []).append(coef)
 
     shared_comm: Dict[Tuple[Tuple[str, str], ...], Tuple[float, float, float]] = {}
     for ck, lst in by_ck.items():
+        if len(lst) < 2:
+            continue
         mid = len(lst) // 2
         shared_comm[ck] = (
             sorted(c["gamma"] for c in lst)[mid],
@@ -741,7 +780,7 @@ def fit_roofline_group(variants: Sequence[Variant], meas: Sequence[Dict[str, Any
 
     for v in variants:
         ck = comm_key(v.env)
-        if ck in shared_comm and int(v.block_m) >= 64:
+        if ck in shared_comm and int(v.block_m) >= 64 and has_gemm_cfg(v.env):
             coef = fit_variant_roofline(pts_for(v.name), v.block_m, v.bm2(),
                                         inv_p_min=inv_p_min, fixed_comm=shared_comm[ck])
         else:
@@ -759,6 +798,7 @@ def apply_fit_roofline(v: Variant, coef: Dict[str, Any]) -> Variant:
     v.psi_us = round(coef.get("psi", 0.0), 7)
     v.dup_us = round(coef.get("dup", 0.0), 7)
     v.overlap_inv_p = round(coef.get("inv_p", 1.0), 4)
+    v.hot_us = round(coef.get("hot", 0.0), 7)
     v.fit = dict(coef["stats"], dropped=coef.get("dropped", []))
     return v
 

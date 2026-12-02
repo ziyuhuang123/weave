@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -126,22 +127,17 @@ def variants_roofline(family: str, hw=None, hwp=None, ep: int = 1, row_bytes: in
                              "WEAVE_REG_PULL_BYTES": str(q)},
                         block_m=bm, block_m2=cm.tuple_block_m(g2)))
     elif family == "hopper":
-        for name, g1, g2 in HOPPER_V3_TUPLES:
+        out.append(cm.Variant(name="h_split", env={}, block_m=64, block_m2=64))
+        for name, g1, g2 in (("h32", "32", "32"), ("h32x64", "32", "64"),
+                             ("h64", "64", "64"), ("h128", "128", "128")):
             out.append(cm.Variant(name=name, env={"WEAVE_GEMM1_CONFIG": g1, "WEAVE_GEMM2_CONFIG": g2},
                                   block_m=cm.tuple_block_m(g1), block_m2=cm.tuple_block_m(g2)))
         if ep > 1:
-            for name, g1, g2 in (("h32x64", "32", "64"), ("h64", "64", "64"), ("h128", "128", "128")):
+            for name, g1, g2 in (("h32x64", "32", "64"), ("h64", "64", "64")):
                 out.append(cm.Variant(
                     name=f"{name}+comm",
                     env={"WEAVE_GEMM1_CONFIG": g1, "WEAVE_GEMM2_CONFIG": g2, **SCATTER_COMM},
                     block_m=cm.tuple_block_m(g1), block_m2=cm.tuple_block_m(g2)))
-            out.append(cm.Variant(name="h64+epi",
-                                  env={"WEAVE_GEMM1_CONFIG": "64", "WEAVE_GEMM2_CONFIG": "64", **SCATTER_EPI},
-                                  block_m=64, block_m2=64))
-            out.append(cm.Variant(name="h64+dw8",
-                                  env={"WEAVE_GEMM1_CONFIG": "64", "WEAVE_GEMM2_CONFIG": "64",
-                                       "WEAVE_DISPATCH_WARPS": "8"},
-                                  block_m=64, block_m2=64))
             if hwp is not None:
                 d = hwp.dispatch_active_sms(4)
                 if d > 0:
@@ -230,6 +226,25 @@ def design_comm(num_experts: int, num_topk: int, world: int, s_max: int) -> List
 def design_roofline(num_experts: int, num_topk: int, world: int, s_max: int) -> List[Dict[str, Any]]:
     """Combined grid + communication-diversity calibration design for roofline fitting."""
     pts: List[Dict[str, Any]] = [dict(kind="grid", **p) for p in design(num_experts, num_topk, world, s_max)]
+    epr = num_experts // world
+    def _legal(a: int, r: int) -> bool:
+        return (a * world * r) % (num_topk * world) == 0 and a * world >= num_topk
+    a_hi = max(a for a in range(1, epr + 1) if all(_legal(a, r) for r in (1, 2, 3)))
+    seen_grid = {(p["a"], p["r"]) for p in pts if p["kind"] == "grid"}
+    for r in (36, 68, 132):
+        if (a_hi, r) not in seen_grid and _legal(a_hi, r) and a_hi * world * r // num_topk <= s_max:
+            pts.append(dict(kind="grid", a=a_hi, r=r))
+            seen_grid.add((a_hi, r))
+    a_hot = max(1, -(-num_topk // world))
+    if a_hot < a_hi and epr >= 4 * a_hot:
+        step_r = num_topk // math.gcd(a_hot, num_topk)
+        r_max = ((s_max * num_topk) // (a_hot * world) // step_r) * step_r
+        for frac in (0.5, 1.0):
+            r_h = (int(r_max * frac) // step_r) * step_r
+            if (r_h >= 2048 and (a_hot, r_h) not in seen_grid
+                    and _legal(a_hot, r_h) and a_hot * world * r_h // num_topk <= s_max):
+                pts.append(dict(kind="grid", a=a_hot, r=r_h))
+                seen_grid.add((a_hot, r_h))
     if world > 1:
         epr = num_experts // world
         a_c = min(250, epr)
@@ -387,7 +402,8 @@ def worker(local_rank: int, args):
             topk, s = set_point(p)
             times = timer.measure_set(arms)
             feats = cm.features_from_topk(topk, E, world, all_bms)
-            feat = max(feats, key=lambda f: (f["rows"], f.get("r_in", 0), sum(f["k_tiles"].values())))
+            feat = max(feats, key=lambda f: (f["rows"], f.get("r_in", 0), f.get("hot_rows", 0),
+                                             sum(f["k_tiles"].values())))
             row = dict(p, S=s, feat=feat, us={n: round(t, 3) for n, t in zip(arm_names, times)})
             meas.append(row)
             log(f"[cm-calib] {p['kind']:12s} a={p['a']:4d} S={s:6d} " +
@@ -397,7 +413,8 @@ def worker(local_rank: int, args):
             topk, s = set_comm(p["a"], p["t_r"], p["kr"])
             times = timer.measure_set(arms)
             feats = cm.features_from_topk(topk, E, world, all_bms)
-            feat = max(feats, key=lambda f: (f["rows"], f.get("r_in", 0), sum(f["k_tiles"].values())))
+            feat = max(feats, key=lambda f: (f["rows"], f.get("r_in", 0), f.get("hot_rows", 0),
+                                             sum(f["k_tiles"].values())))
             row = dict(a=p["a"], t_r=p["t_r"], kr=p["kr"], S=s, feat=feat,
                        us={n: round(t, 3) for n, t in zip(arm_names, times)})
             meas.append(row)
@@ -419,7 +436,7 @@ def worker(local_rank: int, args):
             log(f"[cm-calib] fit {v.name:14s} BM={v.block_m:3d}/{v.bm2():3d} "
                 f"T0={v.t0_us:6.2f} tau={v.tau_us:6.3f} tx1={v.tau_extra_us:6.3f} "
                 f"gam={v.gamma_us*1e3:5.2f}ns psi={v.psi_us*1e3:5.2f}ns dup={v.dup_us*1e3:5.2f}ns "
-                f"inv_p={v.overlap_inv_p:.2f} rms={v.fit['rms_rel']*100:4.2f}%")
+                f"hot={v.hot_us*1e3:5.2f}ns inv_p={v.overlap_inv_p:.2f} rms={v.fit['rms_rel']*100:4.2f}%")
     elif is_comm:
         for v in variants:
             fpts = [dict(feat=m["feat"], us=m["us"][v.name]) for m in meas]

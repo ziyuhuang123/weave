@@ -486,6 +486,12 @@ class CostModelTests(unittest.TestCase):
                     return FakeTensor(self._sum_row(self.data), dtype=dtype or self.dtype)
                 raise AssertionError(dim)
 
+            def amax(self, dim, keepdim=False):
+                if dim == 1:
+                    vals = [max(row) if row else 0 for row in self.data]
+                    return FakeTensor([[v] for v in vals] if keepdim else vals, dtype=self.dtype)
+                raise AssertionError(dim)
+
             def tolist(self):
                 tolist_calls.append(self.data)
                 return self.data
@@ -514,7 +520,8 @@ class CostModelTests(unittest.TestCase):
                     out.extend(t.data)
                 return FakeTensor(out, dtype=tensors[0].dtype)
             if dim == -1:
-                return FakeTensor([a + b for a, b in zip(tensors[0].data, tensors[1].data)],
+                return FakeTensor([[x for part in parts for x in part]
+                                   for parts in zip(*(t.data for t in tensors))],
                                   dtype=tensors[0].dtype)
             raise AssertionError(dim)
 
@@ -935,6 +942,104 @@ class CostModelTests(unittest.TestCase):
         self.assertAlmostEqual(grp[0].gamma_us, grp[1].gamma_us, delta=1e-6)
         self.assertLess(grp[0].fit["rms_rel"], 0.01)
 
+
+    def test_fit_roofline_group_skips_singleton_comm_pool(self):
+        # Hopper has only one bm>=128 variant (h128, non-swap) per comm key; pooling its small
+        # gamma onto bm=64 (4-WG Swap-AB) or onto env={} h_split must NOT happen.
+        pts_d = cc.design_roofline(256, 8, 8, 8192)
+        h_split = cm.Variant("h_split", {}, 64)
+        h64 = cm.Variant("h64", {"WEAVE_GEMM1_CONFIG": "64", "WEAVE_GEMM2_CONFIG": "64"}, 64)
+        h128 = cm.Variant("h128", {"WEAVE_GEMM1_CONFIG": "128", "WEAVE_GEMM2_CONFIG": "128"}, 128)
+        true_split = cm.Variant("ts", {}, 64, t0_us=90.0, tau_us=3.5, tau_extra_us=3.4,
+                                gamma_us=0.020, psi_us=0.002, dup_us=0.001, overlap_inv_p=0.5)
+        true_64 = cm.Variant("t64", {}, 64, t0_us=60.0, tau_us=3.0, tau_extra_us=2.0,
+                             gamma_us=0.080, psi_us=0.002, dup_us=0.001, overlap_inv_p=0.5)
+        true_128 = cm.Variant("t128", {}, 128, t0_us=70.0, tau_us=6.0, tau_extra_us=5.8,
+                              gamma_us=0.010, psi_us=0.002, dup_us=0.001, overlap_inv_p=0.5)
+        mpts = []
+        for p in pts_d:
+            gtk, _ = (cm.grid_topk(256, 8, 8, p["a"], p["r"]) if p["kind"] == "grid"
+                      else cm.grid_topk_comm(256, 8, 8, p["a"], p["t_r"], p["kr"]) if p["kind"] == "comm"
+                      else cm.grid_topk_concentrated(256, 8, 8, p["a"], p["t_r"]))
+            f = cm.features_from_topk(gtk, 256, 8, [64, 128])[0]
+            mpts.append(dict(feat=f, us={
+                "h_split": cm.predict_features(true_split, [f]).us,
+                "h64": cm.predict_features(true_64, [f]).us,
+                "h128": cm.predict_features(true_128, [f]).us,
+            }))
+        cm.fit_roofline_group([h_split, h64, h128], mpts)
+        self.assertGreater(h64.gamma_us, 0.05)
+        self.assertLess(h64.fit["rms_rel"], 0.01)
+        self.assertLess(h_split.fit["rms_rel"], 0.01)
+
+    def test_variants_roofline_hopper_and_boundary_points(self):
+        h20 = at.HardwareFingerprint(9, 0, "NVIDIA H20", 78, 232448, 52428800, 8)
+        vs = cc.variants_roofline("hopper", hw=h20, ep=8)
+        names = [v.name for v in vs]
+        self.assertIn("h_split", names)
+        self.assertEqual(vs[0].env, {})
+        for v in vs:
+            self.assertIsNone(at.static_legal(v.env, "hopper", ep=8))
+            at.normalize_env(v.env)
+        spec = importlib.util.spec_from_file_location("bench_costmodel_e2e", REPO / "tests" / "bench_costmodel_e2e.py")
+        e2e = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(e2e)
+        _, _, _, alias_of = e2e.plan_arms({}, [(v.name, v.env) for v in vs])
+        self.assertEqual(alias_of["compiled_default"], "h_split")
+        pts = cc.design_roofline(256, 8, 8, 16384)
+        rs_hi = {p["r"] for p in pts if p["kind"] == "grid" and p["a"] == 32}
+        self.assertTrue({36, 68, 132}.issubset(rs_hi))
+        hot_pts = [(p["a"], p["r"]) for p in pts if p["kind"] == "grid" and p["r"] >= 2048]
+        self.assertIn((1, 8192), hot_pts)
+        self.assertIn((1, 16384), hot_pts)
+
+    def test_fit_roofline_hot_expert_penalty_and_b300_compat(self):
+        for E, K, world in [(256, 8, 8), (256, 6, 8), (128, 4, 8), (512, 10, 8), (512, 10, 4)]:
+            pts = cc.design_roofline(E, K, world, 16384)
+            hot_pts = [p for p in pts if p["kind"] == "grid" and p["r"] >= 2048]
+            self.assertEqual(len(hot_pts), 2, (E, K, world, hot_pts))
+            for p in hot_pts:
+                gtk, s = cm.grid_topk(E, K, world, p["a"], p["r"])
+                self.assertLessEqual(s, 16384)
+                f0 = cm.features_from_topk(gtk, E, world, [32, 64, 128])[0]
+                self.assertEqual(f0["hot_rows"], p["r"])
+
+        pts_d = cc.design_roofline(256, 8, 8, 16384)
+        v_hot = cm.Variant("h32x64", {"WEAVE_GEMM1_CONFIG": "32", "WEAVE_GEMM2_CONFIG": "64"}, 32, block_m2=64)
+        v_clean = cm.Variant("h_split", {}, 64)
+        true_hot = cm.Variant("th", {}, 32, block_m2=64, t0_us=56.0, tau_us=1.0, tau_extra_us=0.1,
+                              tau_extra2_us=0.05, gamma_us=0.032, psi_us=0.003, dup_us=0.0,
+                              overlap_inv_p=0.9, hot_us=0.012)
+        true_clean = cm.Variant("tc", {}, 64, t0_us=76.0, tau_us=1.0, tau_extra_us=0.65,
+                                gamma_us=0.020, psi_us=0.009, dup_us=0.009,
+                                overlap_inv_p=0.95, hot_us=0.0)
+        mpts = []
+        for p in pts_d:
+            gtk, _ = (cm.grid_topk(256, 8, 8, p["a"], p["r"]) if p["kind"] == "grid"
+                      else cm.grid_topk_comm(256, 8, 8, p["a"], p["t_r"], p["kr"]) if p["kind"] == "comm"
+                      else cm.grid_topk_concentrated(256, 8, 8, p["a"], p["t_r"]))
+            f = cm.features_from_topk(gtk, 256, 8, [32, 64, 128])[0]
+            mpts.append(dict(feat=f, us={
+                "h32x64": cm.predict_features(true_hot, [f]).us,
+                "h_split": cm.predict_features(true_clean, [f]).us,
+            }))
+        cm.fit_roofline_group([v_clean, v_hot], mpts)
+        self.assertAlmostEqual(v_hot.hot_us, 0.012, delta=0.0015)
+        self.assertLess(v_clean.hot_us, 0.001)
+        self.assertLess(v_hot.fit["rms_rel"], 0.01)
+        self.assertLess(v_clean.fit["rms_rel"], 0.01)
+
+        legacy_pts = [dict(feat={k: v for k, v in m["feat"].items() if k != "hot_rows"},
+                           us=m["us"]["h_split"]) for m in mpts]
+        coef_leg = cm.fit_variant_roofline(legacy_pts, 64)
+        self.assertEqual(coef_leg["hot"], 0.0)
+        self.assertIn("hot", coef_leg["dropped"])
+
+        old_rows = [[32, 1024, 32, 32, 896, 512]]
+        new_rows = [[32, 1024, 32, 32, 896, 512, 777]]
+        self.assertEqual(at._unpack_feature_rows(old_rows, (32, 64), True)[0]["hot_rows"], 0)
+        self.assertEqual(at._unpack_feature_rows(new_rows, (32, 64), True)[0]["hot_rows"], 777)
+        self.assertEqual(at._unpack_feature_rows([[32, 1024, 32, 555]], (32,), False)[0]["hot_rows"], 555)
 
 if __name__ == "__main__":
     unittest.main()

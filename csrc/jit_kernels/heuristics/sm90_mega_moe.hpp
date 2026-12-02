@@ -1062,8 +1062,10 @@ static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
             defs += std::format("#define WEAVE_POOL_BLOCK_M {}u\n", std::max(l1_bm, l2_bm));
         }
     }
-    if (spec.get_int("dedup_disp", 0) > 0)
+    if (spec.get_int("dedup_disp", 0) > 0) {
         defs += "#define WEAVE_DEDUP_DISPATCH 1\n";
+        defs += "#define WEAVE_DEDUP_MODE 1u\n";
+    }
     if (spec.get_int("dedup_scat", 0) > 0 or use_hbm_dedup or scatter_sms > 0)
         defs += "#define WEAVE_DEDUP_SCATTER 1\n";
     if (spec.get_int("fast_comb", 0) > 0)
@@ -1104,6 +1106,7 @@ static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
     if (meta_g > 0) {
         DG_HOST_ASSERT(meta_g == 1 or meta_g == 2 or meta_g == 4 or meta_g == 8 or meta_g == 16);
         defs += std::format("#define AGY_META_GROUP_G {}\n", meta_g);
+        defs += std::format("#define WEAVE_READY_GROUP_SIZE {}u\n", meta_g);
     }
     const int tile_sync = spec.get_int("tile_sync", 0);
     if (tile_sync > 0) {
@@ -1118,6 +1121,8 @@ static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
     if (d_mask_mode > 0)
         defs += std::format("#define WEAVE_HETERO_MASK_MODE {}\n", d_mask_mode);
     const int reg_bal = spec.get_int("reg_balance", 0);
+    if (reg_bal > 0)
+        defs += "#define WEAVE_REG_BALANCE 1u\n";
     const int front_regs = spec.get_int("front_regs", reg_bal > 0 ? 40 : 0);
     if (front_regs > 0)
         defs += std::format("#define AGY_FRONT_REGS {}\n", front_regs);
