@@ -10,7 +10,7 @@ Weave is a routing-adaptive fused MoE megakernel system implemented in unified C
 |---|---|---|---|
 | NVIDIA SM100 / SM103 (148-SM) | CUDA C++ | `0=fp8xfp4` (default), `1=fp4xfp4` (NVFP4), `3=bf16` | `sm100_fp8_fp4_mega_moe.cuh` / `sm100_fp4_fp4_mega_moe.cuh` |
 | NVIDIA H20 (SM90, 78-SM) | CUDA C++ | `2=fp8` (`fp8xfp8`) | `sm90_fp8_mega_moe.cuh` |
-| AMD MI308X (gfx942, 80-CU) | HIP C++ | `2=fp8` (`fp8xfp8`, single-node EP8 & 2-node EP16) | `gfx942_fp8_mega_moe.cuh` and `amd/ep16/` |
+| AMD MI308X (gfx942, 80-CU) | HIP C++ | `2=fp8` (`fp8xfp8`, single-node EP8 & 2-node EP16) | `amd/ep8/megamoe_amd_ep8.hip` and `amd/ep16/` |
 
 ![Weave System Design Overview](docs/figures/weave_design_overview.png)
 

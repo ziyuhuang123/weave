@@ -50,13 +50,14 @@ python ablation/run_progressive_ablation.py --backend mi308x --presets 0,1,2,3 -
 
 ## 2. 代价模型选参精度验证
 
-使用紧凑路由统计回放验证代价模型的候选排序精度：
+基于实测标定生成的 L1 `OpProfile` JSON 与 `tests/bench_costmodel_e2e.py` 多臂验证 JSON 评测代价模型的选参遗憾与预测误差：
 
 ```bash
-python ablation/eval_cost_model_vs_oracle.py
+python ablation/eval_cost_model_vs_oracle.py --op-profile op.json --oracle-json val.json
+python ablation/eval_cost_model_vs_oracle.py --selftest
 ```
 
-输出文件 `results/ablation/cost_model_vs_oracle.json`。在 48 个 SM103 评测格上，代价模型在 38/48 格命中穷举最优候选，几何平均选择遗憾仅 `2.4%`（所选配置加速比 `1.301x` vs 穷举最优 `1.332x`）。
+直接输出相对实测最优配置的命中率、几何平均/最大选择遗憾与逐格预测误差。
 
 ## 3. EPLB 专家负载均衡兼容性（Table V）
 

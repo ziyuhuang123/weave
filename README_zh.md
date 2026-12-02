@@ -10,7 +10,7 @@ Weave 是一个面向混合专家（MoE）推理的路由自适应融合 Megaker
 |---|---|---|---|
 | NVIDIA SM100 / SM103 (148-SM) | CUDA C++ | `0=fp8xfp4`（默认）、`1=fp4xfp4`（NVFP4）、`3=bf16` | `sm100_fp8_fp4_mega_moe.cuh` / `sm100_fp4_fp4_mega_moe.cuh` |
 | NVIDIA H20（SM90, 78-SM） | CUDA C++ | `2=fp8`（`fp8xfp8`） | `sm90_fp8_mega_moe.cuh` |
-| AMD MI308X（gfx942, 80-CU） | HIP C++ | `2=fp8`（`fp8xfp8`，单机 EP8 与双机 EP16） | `gfx942_fp8_mega_moe.cuh` 与 `amd/ep16/` |
+| AMD MI308X（gfx942, 80-CU） | HIP C++ | `2=fp8`（`fp8xfp8`，单机 EP8 与双机 EP16） | `amd/ep8/megamoe_amd_ep8.hip` 与 `amd/ep16/` |
 
 ![Weave 系统架构总览](docs/figures/weave_design_overview.png)
 

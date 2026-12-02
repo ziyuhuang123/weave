@@ -32,21 +32,3 @@ target_link_libraries(_C PRIVATE ${TORCH_LIBRARIES} torch_python)
 
 # Enable kernel code indexing with CMake-based IDEs
 cuda_add_library(deep_gemm_indexing_cuda STATIC csrc/indexing/main.cu)
-
-
-# Standalone C++17 cost-model test.  It deliberately does not link Torch/CUDA
-# and can also be configured from tests/CMakeLists.txt on a CPU-only machine.
-option(WEAVE_BUILD_COST_MODEL_TEST "Build the Eq.(1)-(3) CTA-0 unit test" ON)
-if (WEAVE_BUILD_COST_MODEL_TEST)
-  add_executable(weave_test_cost_model_eq123 tests/test_cost_model_eq123.cpp)
-  target_include_directories(weave_test_cost_model_eq123 PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/deep_gemm/include)
-  set_target_properties(weave_test_cost_model_eq123 PROPERTIES
-    CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-
-  add_executable(weave_test_ablation_presets tests/test_ablation_presets.cpp)
-  target_include_directories(weave_test_ablation_presets PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/deep_gemm/include)
-  set_target_properties(weave_test_ablation_presets PROPERTIES
-    CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-endif()

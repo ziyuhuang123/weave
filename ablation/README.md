@@ -50,13 +50,14 @@ Per-cell JSON receipts re-measured directly on the unified 14-knob codebase are 
 
 ## 2. Cost-model candidate ranking
 
-Replay the analytical cost model across recorded routing statistics:
+Evaluate a calibrated L1 `OpProfile` JSON against a measured multi-arm validation JSON (from `tests/bench_costmodel_e2e.py`):
 
 ```bash
-python ablation/eval_cost_model_vs_oracle.py
+python ablation/eval_cost_model_vs_oracle.py --op-profile op.json --oracle-json val.json
+python ablation/eval_cost_model_vs_oracle.py --selftest
 ```
 
-Writes `results/ablation/cost_model_vs_oracle.json`. Across the 48 SM103 cells, the cost model matches the recorded optimum on 38/48 cells with `2.4%` geomean regret (`1.301x` selected vs. `1.332x` exhaustive oracle).
+Reports exact oracle match rate, geomean/max selection regret, and per-cell latency prediction error directly from measured hardware runs.
 
 ## 3. EPLB compatibility (Table V)
 
