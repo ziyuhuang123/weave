@@ -1,6 +1,4 @@
 #include <deep_gemm/scheduler/weave_knobs.cuh>
-#include <deep_gemm/scheduler/weave_policy_runtime.cuh>
-#include <deep_gemm/scheduler/weave_cost_model.cuh>
 // MI308X_EP16_KNOB_GATE_BEGIN
 // Fail-closed support gate for the unified WEAVE_* knobs on the MI308X EP16
 // kernel (stage_ep16_turbo_overlap).  weave_knobs.cuh supplies the defaults
@@ -1350,17 +1348,6 @@ void stage_ep16_turbo_overlap(V983Envelope envelope,
     }
   }
 
-  // -----------------------------------------------------------------------
-  // Weave runtime selection.  route_plan has already published the live
-  // post-dispatch histogram and released pf+6 (and Step 4 released pf+1 for
-  // waves 4..7); every surviving CTA/wave now observes the same acquire-loaded
-  // decision with zero cross-CTA race.  Do not mutate `dual` here because
-  // waves 4..7 already exited at the `if (!dual)` gate above.
-  // -----------------------------------------------------------------------
-  const weave::PolicyDecision weave_decision =
-      weave::load_published_policy(&g_weave_policy_control);
-  const bool weave_policy_ok = weave_decision.magic == weave::kPolicyMagic &&
-      weave_decision.version == weave::kPolicyVersion && weave_decision.valid != 0u;
   if(!weave_v4_group_no_error((const unsigned*)e.error,arena)){FI_CLOSE();return;}
   weave_v4_gemm1_direct(env,o,arena,dual FI_CTX_ARG);
   if(!weave_v4_group_no_error((const unsigned*)e.error,arena)){FI_CLOSE();return;}
@@ -1369,15 +1356,7 @@ void stage_ep16_turbo_overlap(V983Envelope envelope,
 #if (!defined(WEAVE_ALL_WAVE_COMBINE) || (WEAVE_ALL_WAVE_COMBINE != 0)) && (!defined(WEAVE_OVERLAP_PIPELINE) || (WEAVE_OVERLAP_PIPELINE != 0))
   // One-pass zero-poll post-GEMM Scatter_xGMI reclamation (up to 608 waves!)
   if(weave_v4_group_no_error((const unsigned*)e.error,arena)){
-    // main's PolicyDecision dropped selected_scatter_mode (no NVIDIA kernel
-    // read it).  The MI308X scatter-reclaim choice is republished CTA-0-side
-    // into g_weave_amd_scatter_mode and acquire-loaded here after the pf+6/pf+1
-    // waits (same ordering as the policy epoch), so the gate is bit-identical
-    // to the pre-refactor field with no cross-CTA race.
-    const uint32_t weave_scatter_mode =
-        weave::policy_load_acquire(&g_weave_amd_scatter_mode);
-    const bool weave_scatter_dual =
-        (weave_policy_ok && weave_scatter_mode == 0u) ? false : dual;
+    const bool weave_scatter_dual = dual;
     if (wave < 4u || weave_scatter_dual) {
       ep16_scatter_reclaim(env,o,x,weave_scatter_dual FI_CTX_ARG);
     }

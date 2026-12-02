@@ -3,7 +3,6 @@
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
-#include <deep_gemm/scheduler/weave_policy_runtime.cuh>
 
 // ============================================================================
 // WEAVE v11 Turbo 4-Wave (tid >= 256, waves 4..7, 0 B LDS) Communication Engine
@@ -241,12 +240,6 @@ __device__ __forceinline__ void v983_local_plan_4wave(
   // bucket_count, bucket_cursor, and plan_flags are host-prezeroed before launch
   // (ep16_turbo_layout.hpp marks all three zero_on_reset=1, and the runner calls
   // ep16_turbo_reset() every generation): ZERO 85us startup barrier!
-  //
-  // CTAs 32..79 waves 4..7 execute v983_local_plan_4wave concurrently with
-  // v983_route_plan_parallel_80cta (which publishes g_weave_policy_control only
-  // after meta_ready from every source arrives).  Never read
-  // g_weave_policy_control here: reading it before pf+6/pf+1 release creates a
-  // cross-CTA data race and observes stale decisions from prior launches.
   const unsigned kBatchBase = (e.t_local <= 32u) ? 2u : ((e.t_local <= 128u) ? 4u : ((e.t_local <= 512u) ? 16u : 64u));
 #if defined(WEAVE_V_HEAD) && (WEAVE_V_HEAD != 0u) && (WEAVE_V_HEAD != 0xffffffffu)
   // Compile-time WEAVE_V_HEAD override (MI308X EP16, shrink-only; kBatch <= kBatchBase <= 64 lanes).

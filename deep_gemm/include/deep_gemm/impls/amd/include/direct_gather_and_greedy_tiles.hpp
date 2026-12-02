@@ -6,92 +6,6 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include "v1262_subwave_barrier.hpp"
-#include <deep_gemm/scheduler/weave_policy_runtime.cuh>
-
-// One policy header per AMD device translation unit. CTA 0 publishes
-// before route-plan release; all 80 CTAs observe the same decision.
-__device__ __align__(64) weave::PolicyControl g_weave_policy_control;
-
-// MI308X scatter-reclaim mode, republished CTA-0-side.  main's CTA-0 refactor
-// (23c20f6) removed weave::PolicyDecision::selected_scatter_mode because no
-// NVIDIA kernel read it, but the EP16 scatter gate in megamoe_amd.hip still
-// needs that decision.  Rather than guess a constant, CTA 0 recomputes the
-// exact pre-refactor MI308X choice from the live histogram and publishes it
-// here with the same release ordering as the policy epoch (consumed after the
-// pf+6 / pf+1 acquire waits, so no cross-CTA race).
-__device__ uint32_t g_weave_amd_scatter_mode;
-
-// Faithful specialization of the pre-refactor evaluate_spatial_candidate() +
-// cta0_select_policy() scatter search for MI308X_GFX942 (preset 0,
-// reduce_warps=0, FP8xFP4 spec literals, WEAVE_TAIL_FINE_GRAINED=1).  Evidence
-// that this reproduces the historical field: host evaluation of
-// weave_cost_model.cuh @ 835ea95 (amd_perf/scatter_mode_evidence.{py,cpp}) gives
-// s=0 only for tiny h=256 workloads (repro t32/t128) and s=1 for every real
-// model shape and repro t>=512.  The fine-grained tail term is identical for
-// s=0 and s=1, so it cancels in the argmin; it is kept for structural parity.
-__device__ __forceinline__ void weave_amd_candidate_scatter(
-    uint32_t comm, uint32_t comp, uint32_t block_m, float p_tc,
-    uint32_t le, float hf, float iff, const uint32_t* m_e, uint32_t total,
-    float t_tail_reduce, float& out_total, uint32_t& out_s) {
-  const float B_HBM = 3684.0f, B_LINK = 287.2f;
-  const float B_PULL = 0.92f, B_SCAT_COMM = 0.82f, B_SCAT_EPI = 0.28f;
-  const float B_EPI_WRITE = 8.0f, T_HEAD = 22.0f, T_HANDOFF = 1.5f;
-  const float W_BYTES = 1.0f, ACT_BYTES = 1.03125f, OUT_BYTES = 2.0f;
-  const uint32_t NUM_SMS = 80u;
-  float gemm_flops = 0.0f, weight_bytes = 0.0f;
-  for (uint32_t e = 0u; e < le; ++e) {
-    const uint32_t k_e = (m_e[e] + block_m - 1u) / block_m;
-    gemm_flops += static_cast<float>(k_e) * static_cast<float>(block_m) * 6.0f * hf * iff;
-    weight_bytes += static_cast<float>(k_e) * 3.0f * hf * iff * W_BYTES;
-  }
-  const float activation_bytes = static_cast<float>(total) * ACT_BYTES * (hf + iff);
-  const float v_mem = weight_bytes + activation_bytes;
-  const float t_mem = v_mem / (B_HBM * 1000.0f);
-  const float t_mma = gemm_flops / (p_tc * 1000000.0f);
-  const float t_mma_us = fmaxf(t_mem, t_mma);
-  const float v_epi = static_cast<float>(total) * (ACT_BYTES * iff + OUT_BYTES * hf);
-  const float b_epi = fminf(B_HBM, fmaxf(1.0f, static_cast<float>(NUM_SMS * comp) * B_EPI_WRITE));
-  const float t_epi = v_epi / (b_epi * 1000.0f);
-  const float t_comp = t_mma_us + t_epi;  // MI308X serializes MMA + epilogue
-  const uint32_t eff_comm = comm == 0u ? comp : comm;
-  const float gpu_comm = static_cast<float>(NUM_SMS * eff_comm);
-  const float gpu_epi = static_cast<float>(NUM_SMS * comp);
-  const float b_pull = fminf(B_LINK, fmaxf(1.0f, gpu_comm * B_PULL));
-  const float t_pull = total == 0u ? 0.0f
-      : static_cast<float>(total) * hf * ACT_BYTES / (b_pull * 1000.0f);
-  const float b_scat0 = fminf(B_LINK, fmaxf(1.0f, gpu_epi * B_SCAT_EPI));
-  const float b_scat1 = fminf(B_LINK, fmaxf(1.0f, gpu_comm * B_SCAT_COMM));
-  const float t_scat = total == 0u ? 0.0f
-      : static_cast<float>(total) * hf * OUT_BYTES;
-  const float t_scat0 = t_scat / (b_scat0 * 1000.0f);
-  const float t_scat1 = t_scat / (b_scat1 * 1000.0f);
-  const float t_total0 = T_HEAD + fmaxf(t_pull, t_comp + t_scat0) + t_tail_reduce;
-  const float t_total1 = T_HEAD + fmaxf(t_pull + t_scat1, t_comp + T_HANDOFF) + t_tail_reduce;
-  // s=0 is considered first; a strict improvement is required to switch to s=1.
-  if (t_total1 < t_total0) { out_total = t_total1; out_s = 1u; }
-  else { out_total = t_total0; out_s = 0u; }
-}
-
-__device__ __forceinline__ uint32_t weave_amd_select_scatter_mode(
-    uint32_t le, uint32_t h, uint32_t i, const uint32_t* m_e, uint32_t total) {
-  const float hf = static_cast<float>(h), iff = static_cast<float>(i);
-  const float b_tail = fminf(3684.0f, fmaxf(1.0f, static_cast<float>(80u * 8u) * 0.55f));
-  const float t_tail_reduce =
-      static_cast<float>(total) * hf * 2.0f * 2.0f / (b_tail * 1000.0f);
-  float best = 3.402823466e+38f;
-  uint32_t best_s = 0u, s;
-  float tt;
-  // MI308X candidate set (Paper III-D): (0 comm, 8 math, BM128) and
-  // (4 comm, 4 math, BM64).  Literal arguments avoid dynamic small-array
-  // indexing (device-stack spill pitfall).
-  weave_amd_candidate_scatter(0u, 8u, 128u, 360.0f, le, hf, iff, m_e, total,
-                              t_tail_reduce, tt, s);
-  if (tt < best) { best = tt; best_s = s; }
-  weave_amd_candidate_scatter(4u, 4u, 64u, 205.0f, le, hf, iff, m_e, total,
-                              t_tail_reduce, tt, s);
-  if (tt < best) { best = tt; best_s = s; }
-  return best_s;
-}
 #endif
 
 #ifndef V809_MAX_TOPK
@@ -494,24 +408,8 @@ __device__ __forceinline__ bool v983_route_plan_parallel_80cta(
         lds + 65476u);
     if (tid == 0u) {
         __threadfence();
-        (void)__hip_atomic_fetch_add(g_stat + 0u, 1u, __ATOMIC_ACQ_REL,
-                                     __HIP_MEMORY_SCOPE_AGENT);
-        unsigned leader = 0u;
-        if (cta == 0u) {
-            // Deterministic publisher: CTA 0 waits until every CTA has
-            // contributed its LDS histogram to g_hist.  The last-arriver
-            // election used by DeepGEMM is deliberately replaced here so the
-            // policy decision is always made by CTA 0.
-            unsigned spins = 0u;
-            while (__hip_atomic_load(g_stat + 0u, __ATOMIC_ACQUIRE,
-                                     __HIP_MEMORY_SCOPE_AGENT) < 80u) {
-                if ((spins++ & 1023u) == 0u) {
-                    __builtin_amdgcn_s_sleep(1);
-                }
-            }
-            leader = 1u;
-        }
-        *sh_last = leader;
+        *sh_last = (__hip_atomic_fetch_add(g_stat + 0u, 1u, __ATOMIC_ACQ_REL,
+                                           __HIP_MEMORY_SCOPE_AGENT) + 1u == 80u) ? 1u : 0u;
     }
     weave_4wave_barrier_65440();
 
@@ -651,34 +549,6 @@ __device__ __forceinline__ bool v983_route_plan_parallel_80cta(
                 }
             }
             weave_4wave_barrier_65440();
-        }
-        // The route plan has just materialized the live post-dispatch
-        // histogram in plan_counts[].  CTA 0 evaluates Eq.(1)-(3) before the
-        // pf+6 release below; every waiting CTA observes a complete policy.
-        if (tid == 0u && *fail_lds == 0u) {
-            auto* const control = &g_weave_policy_control;
-            const uint32_t epoch = weave::policy_load_acquire(&control->published_epoch) + 1u;
-            uint32_t total = 0u;
-            for (uint32_t lid = 0u; lid < local_experts; ++lid) {
-                control->histogram[lid] = plan_counts[lid];
-                total += plan_counts[lid];
-            }
-            control->stats_ready_epoch = epoch;
-            const weave::WorkloadSpec wl{
-                local_experts, ck.ck_hidden, ck.ck_intermediate};
-            const weave::WeaveKnobs knobs =
-                weave::default_weave_knobs(weave::HardwareArch::MI308X_GFX942);
-            const auto decision = weave::cta0_select_and_publish(
-                control, weave::HardwareArch::MI308X_GFX942, wl, knobs,
-                control->histogram, total, total, epoch);
-            (void)decision;
-            // Republish the MI308X scatter-reclaim mode dropped from main's
-            // PolicyDecision (see weave_amd_select_scatter_mode above).  Written
-            // before the pf+6 release below; consumed after the pf+6/pf+1 waits.
-            __hip_atomic_store(&g_weave_amd_scatter_mode,
-                weave_amd_select_scatter_mode(local_experts, ck.ck_hidden,
-                    ck.ck_intermediate, control->histogram, total),
-                __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         }
         if (tid == 0u) {
             __threadfence();
