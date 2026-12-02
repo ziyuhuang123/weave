@@ -242,26 +242,18 @@ __device__ __forceinline__ void v983_local_plan_4wave(
   // (ep16_turbo_layout.hpp marks all three zero_on_reset=1, and the runner calls
   // ep16_turbo_reset() every generation): ZERO 85us startup barrier!
   //
-  // Weave policy rail: selected_v_head may only *shrink* the deterministic
-  // bucket batch, never enlarge it, so a stale/invalid decision degrades to the
-  // v33 default instead of changing semantics.
-  const auto& weave_decision = g_weave_policy_control.decision;
-  const bool weave_policy_ok = weave_decision.magic == weave::kPolicyMagic &&
-      weave_decision.version == weave::kPolicyVersion && weave_decision.valid != 0u;
+  // CTAs 32..79 waves 4..7 execute v983_local_plan_4wave concurrently with
+  // v983_route_plan_parallel_80cta (which publishes g_weave_policy_control only
+  // after meta_ready from every source arrives).  Never read
+  // g_weave_policy_control here: reading it before pf+6/pf+1 release creates a
+  // cross-CTA data race and observes stale decisions from prior launches.
   const unsigned kBatchBase = (e.t_local <= 32u) ? 2u : ((e.t_local <= 128u) ? 4u : ((e.t_local <= 512u) ? 16u : 64u));
 #if defined(WEAVE_V_HEAD) && (WEAVE_V_HEAD != 0u) && (WEAVE_V_HEAD != 0xffffffffu)
-  // Compile-time WEAVE_V_HEAD override (MI308X EP16): CTAs 32..79 waves 4..7 run
-  // this local plan concurrently with the CTA-0 policy publish, so reading
-  // g_weave_policy_control here can observe a stale decision from the previous
-  // launch.  Use the compile-time value directly (shrink-only, identical
-  // semantics to the policy path below; kBatch <= kBatchBase <= 64 lanes).
+  // Compile-time WEAVE_V_HEAD override (MI308X EP16, shrink-only; kBatch <= kBatchBase <= 64 lanes).
   const unsigned kBatch = (static_cast<unsigned>(WEAVE_V_HEAD) < kBatchBase)
       ? static_cast<unsigned>(WEAVE_V_HEAD) : kBatchBase;
-  (void)weave_policy_ok;
 #else
-  const unsigned kBatch = (weave_policy_ok && weave_decision.selected_v_head > 0u &&
-                           weave_decision.selected_v_head < kBatchBase)
-      ? weave_decision.selected_v_head : kBatchBase;
+  const unsigned kBatch = kBatchBase;
 #endif
 
   for (;;) {

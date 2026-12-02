@@ -11,8 +11,9 @@ Provenance (see v62_champion_preset.json, the single source of truth):
     e915ce1f51f53cbba0b4739b1e6497f578a5126590a2f0e4bd238fd59386e8b2,
     375960 bytes, 230 VGPR / 0 spill / 0 scratch / 1 s_barrier / 64 KiB LDS.
   * Source: the V62 build-host tree <v62 build tree>/tree/v62_o2/v4, vendored
-    verbatim under tree/ (sha256 manifest in the preset; three headers that are
-    byte-identical to amd/include/ are shared instead of duplicated).
+    under tree/ with only the knob include redirected to the unified scheduler
+    header (sha256 manifest in the preset; three headers that are byte-identical
+    to amd/include/ are shared instead of duplicated).
   * Pipeline: byte-for-byte the recorded V62 builder (<v62 builder dir>/
     src/build_v62.py): clang -S -> __hip_cuid normalisation -> cc1as ->
     relax_amdgpu_inline_branches_v1 -> assemble -> ld.lld -> audit_isa.
@@ -48,9 +49,11 @@ from typing import Dict, List, Optional, Tuple
 V62 = pathlib.Path(__file__).resolve().parent          # .../amd/ep16/v62
 EP16 = V62.parent                                      # .../amd/ep16
 AMD = EP16.parent                                      # .../amd
+REPO_INCLUDE = AMD.parents[2]                           # .../deep_gemm/include
 TREE = V62 / "tree"
 SRC = TREE / "megamoe_amd.hip"
 PRESET_PATH = V62 / "v62_champion_preset.json"
+ENTRY_SYMBOL = "stage_ep16_turbo_overlap"
 
 
 def load_preset() -> Dict:
@@ -68,15 +71,16 @@ def tool_paths() -> Dict[str, pathlib.Path]:
 
 
 def include_dirs() -> List[str]:
-    """-I order of the recorded V62 builder (tv, tv/include, R/common, SNAP/overlay_gemm2,
-    SNAP, V3225, aiter/torch/rocm), with amd/include appended LAST for the three
-    shared byte-identical headers (gda_mesh, v1262_subwave_barrier, weave_ck_512_configs)."""
+    """-I order of the recorded V62 builder (tv, tv/include, SNAP/overlay_gemm2,
+    SNAP, V3225, aiter/torch/rocm), plus repo deep_gemm/include for the unified
+    scheduler header, with amd/include appended LAST for the three shared
+    byte-identical headers (gda_mesh, v1262_subwave_barrier, weave_ck_512_configs)."""
     t = tool_paths()
     site = os.environ.get("WEAVE_AITER_SITE",
                           "/opt/conda/envs/python3.10.13/lib/python3.10/site-packages/aiter_meta")
     ps = os.environ.get("WEAVE_PY_SITE", "/opt/conda/envs/python3.10.13/lib/python3.10/site-packages")
     return [
-        f"-I{TREE}", f"-I{TREE / 'include'}", f"-I{V62 / 'common'}",
+        f"-I{TREE}", f"-I{TREE / 'include'}", f"-I{REPO_INCLUDE}",
         f"-I{t['snap'] / 'overlay_gemm2'}", f"-I{t['snap']}", f"-I{t['v3225']}",
         f"-I{site}/3rdparty/ck_helper",
         f"-I{site}/3rdparty/composable_kernel/include",
@@ -125,15 +129,15 @@ def defines_of(cmd: List[str]) -> Dict[str, str]:
     return d
 
 
-_INC_RX = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
+_INC_RX = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
 
 
 def include_closure() -> Tuple[Dict[str, pathlib.Path], List[str]]:
-    """Quoted-include closure of the TU, resolved like clang: includer dir first,
-    then the -I order of include_dirs() restricted to repository directories.
+    """Quoted/angle-include closure of the TU, resolved like clang: includer dir
+    first, then the -I order of include_dirs() restricted to repository directories.
     Independent of #if state, so it is a superset of what any flag set reads."""
     t = tool_paths()
-    dirs = [TREE, TREE / "include", V62 / "common", t["snap"] / "overlay_gemm2", t["snap"],
+    dirs = [TREE, TREE / "include", REPO_INCLUDE, t["snap"] / "overlay_gemm2", t["snap"],
             t["v3225"], AMD / "include"]
     seen: Dict[pathlib.Path, bool] = {SRC.resolve(): True}
     external = set()
@@ -147,7 +151,7 @@ def include_closure() -> Tuple[Dict[str, pathlib.Path], List[str]]:
             elif hit not in seen:
                 seen[hit] = True
                 stack.append(hit)
-    rel = {p.relative_to(AMD.resolve()).as_posix(): p for p in seen}
+    rel = {pathlib.Path(os.path.relpath(p, AMD.resolve())).as_posix(): p for p in seen}
     return dict(sorted(rel.items())), sorted(external)
 
 
@@ -199,6 +203,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "exact_v62_extra_flags": preset["exact_v62_extra_flags"],
             "defines": defines_of(cmd),
             "expected_co_sha256": preset["expected_co"]["sha256"],
+            "audit_symbol": ENTRY_SYMBOL,
             "include_closure": {"files": len(closure), "external": external,
                                 "manifest_ok": not errs, "manifest_errors": errs},
         }, indent=2))
@@ -228,7 +233,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     run([str(t["lld"]), "-flavor", "gnu", "--no-undefined", "-shared", "-o", str(out / "P.co"),
          str(out / "stage.o")], out / "logs/link.log", env)
     audit_txt = run([str(t["py"]), str(AMD / "tools/audit_isa.py"), str(out / "stage.s"),
-                     "--co", str(out / "P.co"), "--advisory"], out / "logs/isa_audit.json", env)
+                     "--co", str(out / "P.co"), "--symbol", ENTRY_SYMBOL, "--advisory"],
+                    out / "logs/isa_audit.json", env)
     audit = json.loads(audit_txt[audit_txt.find("{"):])
     pl = audit.get("post_link_elf") or {}
     strict = (int(audit.get("vgpr_spill_count_max", -1)) == 0

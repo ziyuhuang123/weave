@@ -9,7 +9,7 @@
 #define FI_LDS_CNT 31744u
 #endif
 #endif
-#include "../common/weave_knobs.hpp"
+#include <deep_gemm/scheduler/weave_knobs.cuh>
 #include "weave_21knobs.hpp"   // official 21-knob surface (exactly 21 compile-time knobs)
 // MEGA_OPT_OPTIONS_BEGIN
 #ifndef WEAVE_OPT_RELAXED_SPIN

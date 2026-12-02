@@ -6,7 +6,7 @@ Supports any CDNA3 family SKU dynamically without hardcoding CU or XCD counts
   - Stage 1 (Compile + Warmup ABBA Calibration -> JSON LUT):
       Queries dynamic `(gcn_arch, num_cus, num_xcds, l2_bytes, ep_world, nic_gbps)`,
       compiles legal 0-spill `.co` candidates across the finalized 14-knob surface,
-      and records the winning `(co_name, grid=2*num_cus, block=256, knobs, thresholds)`
+      and records the winning `(co_name, grid=2*num_cus, block=256, knobs)`
       per token bucket `S_bucket in (16, 128, 512, 1024, 4096, 8192, 16384)`.
   - Stage 2 (<1 us Runtime Selection):
       Looks up `ceil_bucket(S_global)` in an in-memory dict (`O(1)`, < 1 us) and
@@ -19,7 +19,7 @@ import bisect
 import json
 import pathlib
 from dataclasses import asdict, dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 S_BUCKETS: Tuple[int, ...] = (16, 128, 512, 1024, 4096, 8192, 16384)
 
@@ -157,11 +157,6 @@ class V70RuntimeLutSelector:
         self.topology = lut_data["topology"]
         self.buckets = sorted(int(k) for k in lut_data["buckets"].keys())
         self.entries = {int(k): v for k, v in lut_data["buckets"].items()}
-        self.thresholds = lut_data.get("runtime_thresholds", {
-            "dedup_min_saved_rows": 32,
-            "comm_scatter_min_rows": 256,
-            "skew_rgs_ratio": 2.5,
-        })
 
     @classmethod
     def from_json(cls, path: pathlib.Path) -> "V70RuntimeLutSelector":
@@ -179,16 +174,10 @@ def export_calibrated_lut(
     topo: Cdna3Topology,
     model_key: str,
     bucket_winners: Dict[int, Dict],
-    thresholds: Optional[Dict] = None,
 ) -> Dict:
     return {
         "schema": "weave.cdna3.stage1_lut.v1",
         "model": model_key,
         "topology": asdict(topo) | {"pathb_grid": topo.pathb_grid, "pathb_block": topo.pathb_block},
         "buckets": {str(k): v for k, v in sorted(bucket_winners.items())},
-        "runtime_thresholds": thresholds or {
-            "dedup_min_saved_rows": 32,
-            "comm_scatter_min_rows": 256,
-            "skew_rgs_ratio": 2.5,
-        },
     }

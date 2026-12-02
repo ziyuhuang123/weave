@@ -1,4 +1,4 @@
-#include "../common/weave_knobs.hpp"
+#include <deep_gemm/scheduler/weave_knobs.cuh>
 // MEGA_OPT_OPTIONS_BEGIN
 #ifndef WEAVE_OPT_RELAXED_SPIN
 #define WEAVE_OPT_RELAXED_SPIN 0

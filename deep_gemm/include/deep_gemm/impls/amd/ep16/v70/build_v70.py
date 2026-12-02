@@ -34,6 +34,7 @@ from typing import Dict, List, Optional, Tuple
 V70 = pathlib.Path(__file__).resolve().parent          # .../amd/ep16/v70
 EP16 = V70.parent                                      # .../amd/ep16
 AMD = EP16.parent                                      # .../amd
+REPO_INCLUDE = AMD.parents[2]                           # .../deep_gemm/include
 TREE = V70 / "tree"
 SRC = TREE / "megamoe_amd.hip"
 PRESET_PATH = V70 / "v70_champion_preset.json"
@@ -59,7 +60,7 @@ def include_dirs() -> List[str]:
                           "/opt/conda/envs/python3.10.13/lib/python3.10/site-packages/aiter_meta")
     ps = os.environ.get("WEAVE_PY_SITE", "/opt/conda/envs/python3.10.13/lib/python3.10/site-packages")
     return [
-        f"-I{TREE}", f"-I{TREE / 'include'}", f"-I{V70 / 'common'}",
+        f"-I{TREE}", f"-I{TREE / 'include'}", f"-I{REPO_INCLUDE}",
         f"-I{t['snap'] / 'overlay_gemm2'}", f"-I{t['snap']}", f"-I{t['v3225']}",
         f"-I{site}/3rdparty/ck_helper",
         f"-I{site}/3rdparty/composable_kernel/include",
@@ -258,12 +259,12 @@ def defines_of(cmd: List[str]) -> Dict[str, str]:
     return d
 
 
-_INC_RX = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
+_INC_RX = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
 
 
 def include_closure() -> Tuple[Dict[str, pathlib.Path], List[str]]:
     t = tool_paths()
-    dirs = [TREE, TREE / "include", V70 / "common",
+    dirs = [TREE, TREE / "include", REPO_INCLUDE,
             t["snap"] / "overlay_gemm2", t["snap"], t["v3225"], AMD / "include"]
     seen: Dict[pathlib.Path, bool] = {SRC.resolve(): True}
     external = set()
@@ -277,7 +278,7 @@ def include_closure() -> Tuple[Dict[str, pathlib.Path], List[str]]:
             elif hit not in seen:
                 seen[hit] = True
                 stack.append(hit)
-    rel = {p.relative_to(AMD.resolve()).as_posix(): p for p in seen}
+    rel = {pathlib.Path(os.path.relpath(p, AMD.resolve())).as_posix(): p for p in seen}
     return dict(sorted(rel.items())), sorted(external)
 
 

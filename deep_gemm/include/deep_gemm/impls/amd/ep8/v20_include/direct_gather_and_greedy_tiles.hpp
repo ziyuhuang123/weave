@@ -21,6 +21,18 @@
 #define V809_PROGRESS_MAGIC 0x44385052u  /* "D8PR" */
 #endif
 
+// Cross-rank readiness budget.  s_memrealtime runs at 100 MHz on MI308X, so
+// 20,000,000 ticks = 200 ms.  This MUST match weave_comm_wait_ge_lane0's budget
+// (weave_comm_4wave_turbo.hpp): the route-plan / payload waits and the comm
+// dispatch waits are part of the same cross-rank rendezvous, so a host launch
+// skew that is tolerable for one must be tolerable for all.  The previous 20 ms
+// (meta/payload) and 40 ms (rp_wait) budgets fired spuriously under natural
+// multi-process launch skew (device_error=120) while the comm path still had
+// 180 ms of headroom, tearing down an otherwise-correct launch.
+#ifndef WEAVE_EP8_READY_TIMEOUT_TICKS
+#define WEAVE_EP8_READY_TIMEOUT_TICKS 20000000ull
+#endif
+
 struct alignas(16) WeaveMTileDesc {
     uint32_t expert_id;
     uint32_t row_start;
@@ -252,7 +264,7 @@ __device__ __forceinline__ bool weave_wait_tile_payload_ready(
             unsigned spins = 0u;
             while (__hip_atomic_load(recv_ready + phys_slot, __ATOMIC_RELAXED,
                                      __HIP_MEMORY_SCOPE_SYSTEM) < 1u) {
-                if ((spins & 63u) == 0u && (weave_clock() - t_start >= 2000000ull)) {
+                if ((spins & 63u) == 0u && (weave_clock() - t_start >= WEAVE_EP8_READY_TIMEOUT_TICKS)) {
                     if (trace_slot) *trace_slot = 203ull;
                     weave_error(error_slot, 203u);
                     *fail_sh = 1u;
@@ -284,7 +296,7 @@ __device__ __forceinline__ unsigned weave_rp_wait_val_4wave(
         unsigned spins = 0u;
         unsigned val = __hip_atomic_load(flag_ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         while (val == 0u) {
-            if ((spins & 63u) == 63u && (weave_clock() - t0 >= 4000000ull)) {
+            if ((spins & 63u) == 63u && (weave_clock() - t0 >= WEAVE_EP8_READY_TIMEOUT_TICKS)) {
                 weave_error(error, err_code);
                 val = 2u;
                 break;
@@ -353,6 +365,9 @@ __device__ __forceinline__ bool v983_route_plan_parallel_80cta(
             if (tid == 0u) {
                 weave_error(reinterpret_cast<unsigned*>(e.error), 123u);
                 __hip_atomic_store(pf + 5u, 2u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                // Fail-fast: release comm waves 4..7 (they wait on pf[1]) so the
+                // kernel exits promptly instead of spinning the full wait budget.
+                __hip_atomic_store(pf + 1u, 2u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             }
             return false;
         }
@@ -369,7 +384,7 @@ __device__ __forceinline__ bool v983_route_plan_parallel_80cta(
             const unsigned* meta_p = reinterpret_cast<const unsigned*>(&recv_progress[src].meta_ready);
             unsigned spins = 0u;
             while (__hip_atomic_load(meta_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != V809_PROGRESS_MAGIC) {
-                if ((spins & 63u) == 0u && (weave_clock() - started >= 2000000ull)) {
+                if ((spins & 63u) == 0u && (weave_clock() - started >= WEAVE_EP8_READY_TIMEOUT_TICKS)) {
                     if (tid == 0u) v983_store_system(reinterpret_cast<unsigned*>(trace + 31u), 8u);
                     weave_error(reinterpret_cast<unsigned*>(e.error), 120u);
                     *fail_lds = 1u;
@@ -406,8 +421,12 @@ __device__ __forceinline__ bool v983_route_plan_parallel_80cta(
 
         if (tid == 0u) {
             __threadfence();
-            __hip_atomic_store(pf + 5u, (*fail_lds != 0u) ? 2u : 1u,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            const unsigned s1 = (*fail_lds != 0u) ? 2u : 1u;
+            __hip_atomic_store(pf + 5u, s1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            // Fail-fast: on Step-1 failure also publish pf[1]=2 so comm waves 4..7
+            // (and the final combine gate) exit immediately instead of spinning the
+            // full v983_wait_ge budget (~400 ms) waiting for a plan that never comes.
+            if (s1 == 2u) __hip_atomic_store(pf + 1u, 2u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
     }
 
@@ -600,8 +619,11 @@ __device__ __forceinline__ bool v983_route_plan_parallel_80cta(
         }
         if (tid == 0u) {
             __threadfence();
-            __hip_atomic_store(pf + 6u, (*fail_lds != 0u) ? 2u : 1u,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            const unsigned s3 = (*fail_lds != 0u) ? 2u : 1u;
+            __hip_atomic_store(pf + 6u, s3, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            // Fail-fast: mirror Step-1 so a Step-3 plan failure also releases the
+            // comm waves promptly via pf[1]=2.
+            if (s3 == 2u) __hip_atomic_store(pf + 1u, 2u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
     }
 

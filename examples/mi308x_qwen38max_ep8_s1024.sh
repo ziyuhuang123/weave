@@ -27,10 +27,6 @@ fail() {
 [[ -n "$RUN_ROOT" && "$RUN_ROOT" != "/" ]] || fail "WEAVE_RUN_ROOT must be a non-root, non-empty path"
 [[ "$PROFILE_LEVEL" == "0" || "$PROFILE_LEVEL" == "2" ]] || fail "PROFILE_LEVEL must be 0 or 2"
 
-: "${WEAVE_EP8_LAUNCHER:?Set WEAVE_EP8_LAUNCHER to the host launcher .so}"
-: "${WEAVE_EP8_IPC_LIB:?Set WEAVE_EP8_IPC_LIB to the IPC driver .so}"
-: "${WEAVE_EP8_ROUTES:?Set WEAVE_EP8_ROUTES to the route-table directory}"
-
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OVERLAY="$RUN_ROOT/overlay-$STAMP"
 mkdir -p "$OVERLAY/deep_gemm" "$RUN_ROOT/tmp" "$RUN_ROOT/cache/hip" "$RUN_ROOT/cache/comgr" "$RUN_ROOT/results"
@@ -41,6 +37,10 @@ EP8_DIR="$OVERLAY/deep_gemm/include/deep_gemm/impls/amd/ep8"
 export TMPDIR="$RUN_ROOT/tmp" TMP="$RUN_ROOT/tmp" TEMP="$RUN_ROOT/tmp"
 export HIP_CACHE_DIR="$RUN_ROOT/cache/hip" AMD_COMGR_CACHE_DIR="$RUN_ROOT/cache/comgr"
 export PYTHONDONTWRITEBYTECODE=1
+
+ROUTES="${WEAVE_EP8_ROUTES:-$RUN_ROOT/routes}"
+"$WEAVE_PY" "$SRC_ROOT/deep_gemm/include/deep_gemm/impls/amd/ep8/make_route.py" \
+    --model qwen38max --rows 1024 --out-dir "$ROUTES" --force
 
 # ---- Spatial ----------------------------------------------------------------
 export WEAVE_DISPATCH_ACTIVE_SMS="${WEAVE_DISPATCH_ACTIVE_SMS:-0}"
@@ -77,10 +77,10 @@ cd "$SRC_ROOT"
     --seqlens 1024 \
     --co "$CO" \
     --out-dir "$RUN_ROOT/results" \
-    --package-root "$SRC_ROOT/deep_gemm/include/deep_gemm/impls/amd/ep8" \
-    --routes-dir "$WEAVE_EP8_ROUTES" \
-    --launcher "$WEAVE_EP8_LAUNCHER" \
-    --ipc-lib "$WEAVE_EP8_IPC_LIB" \
+    --package-root "$EP8_DIR" \
+    --routes-dir "$ROUTES" \
+    --launcher "$EP8_DIR/runtime/frozen_host_launcher.so" \
+    --ipc-lib "$EP8_DIR/support/libc406_ipc_driver.so" \
     --warmup 5 \
     --rounds 3 \
     --weight-device cuda \

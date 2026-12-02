@@ -16,6 +16,8 @@ BUILD_V70 = V70 / "build_v70.py"
 BUILD_PORT = AMD / "ep16" / "build_port.py"
 PRESET = V70 / "v70_champion_preset.json"
 KNOBS_PY = ROOT / "deep_gemm" / "mega" / "knobs.py"
+PUBLIC_KNOBS = ROOT / "deep_gemm" / "include" / "deep_gemm" / "scheduler" / "weave_knobs.cuh"
+PUBLIC_KNOBS_MANIFEST = "../../scheduler/weave_knobs.cuh"
 
 ACTIVE_17_KNOBS = [
     "WEAVE_CU_WAVE_SPLIT",
@@ -90,8 +92,22 @@ def main() -> int:
           + ("" if not errs else f": {errs[:4]}"))
     closure, external = b.include_closure()
     check(not any(rel.startswith("ep8/") for rel in closure), "V70 closure never reads EP8 sources")
-    check(all(name.startswith("ck/") or name.endswith(".cuh") for name in external),
-          f"external includes are aiter/CK only ({len(external)})")
+    check("ep16/v70/common/weave_knobs.hpp" not in preset["source_manifest"] and
+          not (V70 / "common" / "weave_knobs.hpp").exists(),
+          "private V70 weave_knobs.hpp is deleted and absent from the manifest")
+    knobs = preset["source_manifest"].get(PUBLIC_KNOBS_MANIFEST, {})
+    knobs_lf = PUBLIC_KNOBS.read_bytes().replace(b"\r\n", b"\n")
+    check(knobs.get("origin") == "repo_shared" and knobs.get("sha256_lf") == b.sha256_lf(PUBLIC_KNOBS)
+          and knobs.get("bytes_lf") == len(knobs_lf) and
+          closure.get(PUBLIC_KNOBS_MANIFEST) == PUBLIC_KNOBS.resolve(),
+          "angle-include closure and manifest share scheduler/weave_knobs.cuh")
+    check('#include <deep_gemm/scheduler/weave_knobs.cuh>' in b.SRC.read_text(encoding="utf-8") and
+          f"-I{b.REPO_INCLUDE}" in b.include_dirs() and
+          not any("v70\\common" in tok.lower() or "v70/common" in tok.lower() for tok in b.include_dirs()),
+          "V70 uses the public angle include, repo include root, and no old common -I")
+    check("ck/ck.hpp" in external and
+          {"hip/hip_runtime.h", "hip/hip_fp16.h", "stdint.h", "type_traits"} <= set(external),
+          f"angle includes are tracked alongside aiter/CK externals ({len(external)})")
 
     print("\n== V70 build_port.py --champion v70_champion delegation & FI0/FI2 ==")
     rc0, fi0, out0 = dry_run(BUILD_PORT, ["--champion", "v70_champion", "--dry-run"])
@@ -99,6 +115,8 @@ def main() -> int:
           f"build_port.py --champion v70_champion --dry-run FI0 exits 0 (rc={rc0})")
     check(fi0 is not None and fi0["launch"] == {"grid": 160, "block": 256, "dynamic_lds_bytes": 32768},
           "Path B launch geometry 160x256 + 32 KiB dynamic LDS")
+    check(fi0 is not None and fi0["defines"].get("WEAVE_COMBINE_SYNC_CHUNK") == "4096",
+          "champion WEAVE_COMBINE_SYNC_CHUNK remains 4096")
     rc2, fi2, out2 = dry_run(BUILD_PORT, ["--champion", "v70_champion", "--dry-run", "--fi", "2"])
     check(rc2 == 0 and fi2 is not None and fi2["fi"] == 2 and fi2["defines"]["FI_LEVEL"] == "2",
           f"build_port.py --champion v70_champion --fi 2 resolves FI_LEVEL=2 (rc={rc2})")

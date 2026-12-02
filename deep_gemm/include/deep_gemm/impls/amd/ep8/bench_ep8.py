@@ -15,7 +15,7 @@ Key properties:
   2) Computes independent FP32/BF16 reference via `actual_input_reference.compute(..., save_route_stages=False)`.
   3) Launches candidate `.co` once, checks `device_error == 0` on all 8 ranks, and runs
      full-tensor 8-rank verification `ep8_reference.verify_all_ranks` (`full_compare_f64`,
-     `rel_l2 <= 0.02`, `max_row_rel_l2 <= 0.05` -> `PASS_REAL_EP8_FULL_OUTPUT`).
+     `rel_l2 <= 0.02`, `max_row_rel_l2 <= 0.05`, `cosine > 0.99` -> `PASS_REAL_EP8_FULL_OUTPUT`).
   4) Runs `rounds` (default 3) of `warmup` (default 5) + adaptive `repeat`
      (`30` for `S<=128`, `20` for `S=1024`, `10` for `S>=8192`), recording both
      cross-rank median and slowest-rank median (`us`), single-GPU TFLOPS
@@ -254,7 +254,7 @@ def make_activation_cpu(local_tokens: int, source_rank: int, hidden: int, seed_b
     """Exact deterministic BF16 activation matching `ep8_common.make_activation`."""
     g = torch.Generator(device="cpu")
     g.manual_seed(stable_seed(seed_base, "activation", local_tokens, source_rank, hidden))
-    x32 = torch.randn((local_tokens, hidden), generator=g, dtype=torch.float32)
+    x32 = torch.randn((local_tokens, hidden), generator=g, dtype=torch.float32, device="cpu")
     return x32.to(torch.bfloat16).contiguous()
 
 
@@ -262,7 +262,7 @@ def _quantize_weight_box_cpu(rows: int, cols: int, generator: Any, out: Any, sca
     if rows % BLOCK or cols % BLOCK:
         raise ValueError(f"weight dimensions ({rows}, {cols}) must be 128-aligned")
     for rb in range(0, rows, BLOCK):
-        raw = torch.randn((BLOCK, cols), generator=generator, dtype=torch.float32)
+        raw = torch.randn((BLOCK, cols), generator=generator, dtype=torch.float32, device="cpu")
         blocks = raw.reshape(BLOCK, cols // BLOCK, BLOCK)
         amax = blocks.abs().amax(dim=(0, 2))
         scale = (amax * (1.0 / FP8_MAX)).clamp_min(1e-12)
@@ -292,10 +292,10 @@ def generate_model_weights(spec: ModelSpec, rank: int, world_size: int, seed_bas
         try:
             g = torch.Generator(device="cpu")
             g.manual_seed(seed)
-            w13 = torch.empty((el, 2 * inter, h), dtype=torch.uint8)
-            sf13 = torch.empty((el, 2 * inter // BLOCK, h // BLOCK), dtype=torch.float32)
-            w2 = torch.empty((el, h, inter), dtype=torch.uint8)
-            sf2 = torch.empty((el, h // BLOCK, inter // BLOCK), dtype=torch.float32)
+            w13 = torch.empty((el, 2 * inter, h), dtype=torch.uint8, device="cpu")
+            sf13 = torch.empty((el, 2 * inter // BLOCK, h // BLOCK), dtype=torch.float32, device="cpu")
+            w2 = torch.empty((el, h, inter), dtype=torch.uint8, device="cpu")
+            sf2 = torch.empty((el, h // BLOCK, inter // BLOCK), dtype=torch.float32, device="cpu")
             for e in range(el):
                 _quantize_weight_box_cpu(2 * inter, h, g, w13[e], sf13[e], torch)
                 _quantize_weight_box_cpu(h, inter, g, w2[e], sf2[e], torch)
@@ -383,7 +383,7 @@ def slice_cell_dynamic_cpu(spec: ModelSpec, global_s: int, rank: int, world: int
     if bool((sorted_ids[:, 1:] == sorted_ids[:, :-1]).any()):
         raise RuntimeError(f"{spec.name} S={global_s} rank={rank}: duplicate expert in token topk row")
     x_bf16 = make_activation_cpu(t_local, rank, spec.hidden, act_seed, torch)
-    e_arange = torch.arange(spec.experts, dtype=torch.int32)
+    e_arange = torch.arange(spec.experts, dtype=torch.int32, device="cpu")
     expert_map = (((e_arange // local_experts) << 16) | (e_arange % local_experts)).to(torch.int32).contiguous()
     hist_row = torch.bincount(ids.long().reshape(-1), minlength=spec.experts).to(torch.int32).contiguous()
     return {
@@ -410,7 +410,7 @@ def quantize_activation(x: Any, torch: Any) -> tuple[Any, Any]:
 
 def full_compare_f64(actual: Any, expected: Any, rank: int, actual_path: Any, expected_path: Any,
                      rel_l2_gate: float = 0.02, max_row_gate: float = 0.05, save_arrays: bool = False) -> dict[str, Any]:
-    """Full-tensor elementwise verification in FP64 with unchanged hard gates."""
+    """Full-tensor elementwise verification in FP64 with rel-L2, row and cosine gates."""
     import torch
     import ep8_reference as reference_module
     if actual.shape != expected.shape or actual.ndim != 2:
@@ -435,19 +435,21 @@ def full_compare_f64(actual: Any, expected: Any, rank: int, actual_path: Any, ex
         "hash_dtype": "little-endian float32, full tensor row-major",
         "arrays_retained": bool(save_arrays),
         "all_elements_compared": True,
-        "diagnostic_arithmetic": "FP64 subtraction/ratio/reduction; hard gates unchanged",
+        "diagnostic_arithmetic": "FP64 subtraction/ratio/reduction and cosine",
     }
     if save_arrays:
         result.update(actual_path=str(actual_path), expected_path=str(expected_path))
     if not finite:
         result.update(correct=False, reason="nonfinite actual or reference",
-                      rel_l2=None, max_row_rel_l2=None, max_abs=None, max_rel=None)
+                      rel_l2=None, max_row_rel_l2=None, cosine=None, max_abs=None, max_rel=None)
         return result
     mismatch = 0
     max_abs = 0.0
     max_rel = 0.0
     error2 = 0.0
+    actual2 = 0.0
     reference2 = 0.0
+    dot = 0.0
     max_row = 0.0
     for lo in range(0, actual.shape[0], 32):
         a = actual[lo:lo + 32].double()
@@ -457,18 +459,22 @@ def full_compare_f64(actual: Any, expected: Any, rank: int, actual_path: Any, ex
         max_rel = max(max_rel, float((diff.abs() / b.abs().clamp_min(1e-6)).max().item()))
         mismatch += int((diff.abs() > (0.02 + 0.02 * b.abs())).sum().item())
         error2 += float(diff.square().sum().item())
+        actual2 += float(a.square().sum().item())
         reference2 += float(b.square().sum().item())
+        dot += float((a * b).sum().item())
         max_row = max(max_row, float((diff.square().sum(1) / b.square().sum(1).clamp_min(1e-30)).sqrt().max().item()))
     rel_l2 = (error2 / max(reference2, 1e-30)) ** 0.5
+    cosine = dot / max((actual2 * reference2) ** 0.5, 1e-30)
     result.update(
-        correct=bool(rel_l2 <= rel_l2_gate and max_row <= max_row_gate),
+        correct=bool(rel_l2 <= rel_l2_gate and max_row <= max_row_gate and cosine > 0.99),
         rel_l2=rel_l2,
         max_row_rel_l2=max_row,
+        cosine=cosine,
         max_abs=max_abs,
         max_rel=max_rel,
         rel_denominator_floor=1e-6,
         mismatches_atol0p02_rtol0p02=mismatch,
-        thresholds={"rel_l2": rel_l2_gate, "max_row_rel_l2": max_row_gate},
+        thresholds={"rel_l2": rel_l2_gate, "max_row_rel_l2": max_row_gate, "cosine_exclusive_min": 0.99},
         comparison="every element of every token row and output channel on this rank",
     )
     return result
@@ -616,7 +622,8 @@ def allocate_ep8_general(*, torch: Any, dist: Any, abi: Any, ov1_abi: Any,
                          spec: ModelSpec, device: Any, ck_b: Any, ck_b_scale: Any,
                          ck_w2: Any, ck_w2_scale: Any, x_fp8: Any, x_scale: Any,
                          ids: Any, weights: Any, expert_map: Any,
-                         role_config: int = 0, block_m: int = 16, gemm_width: int = 128) -> dict[str, Any]:
+                         role_config: int = 0, block_m: int = 16, gemm_width: int = 128,
+                         final_output: Any = None) -> dict[str, Any]:
     """Generalized EP8 allocator for arbitrary `(H, I, E, K)` model specs."""
     CTAS = 80
     local_experts = spec.experts // world
@@ -748,7 +755,8 @@ def allocate_ep8_general(*, torch: Any, dist: Any, abi: Any, ov1_abi: Any,
     bucket_sent = torch.zeros(n_route_keys, dtype=torch.uint32, device=device)
     row_route_id = torch.zeros(ck_route_rows, dtype=torch.uint32, device=device)
     stage2_weights = torch.zeros(ck_route_rows, dtype=torch.float32, device=device)
-    final_output = torch.zeros((t_local, spec.hidden), dtype=torch.bfloat16, device=device)
+    if final_output is None:
+        final_output = torch.zeros((t_local, spec.hidden), dtype=torch.bfloat16, device=device)
     gemm2_output = torch.zeros((ck_route_rows, spec.hidden), dtype=torch.bfloat16, device=device)
     trace = torch.zeros(16 + CTAS * 16 + CTAS * 48, dtype=torch.uint64, device=device)
     byte_counters = torch.zeros(16, dtype=torch.uint64, device=device)
@@ -903,6 +911,14 @@ def allocate_ep8_general(*, torch: Any, dist: Any, abi: Any, ov1_abi: Any,
         if not in_stream:
             torch.cuda.synchronize(device)
             dist.barrier()
+            # Make the closing barrier CPU-blocking so prepare() returns with every
+            # rank aligned.  The NCCL barrier alone is async: without this sync a
+            # rank's CPU can lag arbitrarily between prepare() and launch_prepared(),
+            # launching its megamoe late while peers already wait for its meta.  That
+            # host launch skew is what tripped the (now 200 ms) meta_ready budget as
+            # device_error=120 and inflated the timed window.  Aligning here removes
+            # the skew at the source; the kernel budget is the backstop.
+            torch.cuda.synchronize(device)
 
     def close_cell() -> None:
         if owns_views and views is not None:
@@ -921,17 +937,24 @@ class PersistentLauncherPool:
 
     def __init__(self, launcher_so: Path, work_dir: Path, rank: int,
                  grid_x: int = 80, block_x: int = 512) -> None:
-        self.launcher_so = Path(launcher_so).resolve()
-        self.launcher_sha = file_sha256(self.launcher_so)
+        source_launcher = Path(launcher_so).resolve()
+        source_sha = file_sha256(source_launcher)
         self.work_dir = Path(work_dir) / f".launcher_cache_rank{rank}"
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.launcher_so = self.work_dir / "launcher_base.so"
+        shutil.copyfile(source_launcher, self.launcher_so)
+        self.launcher_sha = file_sha256(self.launcher_so)
+        if self.launcher_sha != source_sha:
+            raise RuntimeError("launcher base snapshot SHA mismatch")
         self.rank = rank
         self.grid_x = int(grid_x)
         self.block_x = int(block_x)
-        self._handles: dict[tuple[str, str], dict[str, Any]] = {}
+        self._handles: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     def get(self, co_path: Path, symbol: str) -> dict[str, Any]:
         co_resolved = str(Path(co_path).resolve())
-        key = (co_resolved, symbol)
+        co_sha256 = file_sha256(Path(co_resolved))
+        key = (co_resolved, symbol, co_sha256)
         if key in self._handles:
             return self._handles[key]
         if len(self._handles) == 0:
@@ -962,7 +985,7 @@ class PersistentLauncherPool:
             "err": err,
             "co_bytes": co_bytes,
             "sym_bytes": sym_bytes,
-            "co_sha256": file_sha256(Path(co_resolved)),
+            "co_sha256": co_sha256,
             "packet": None,
         }
         self._handles[key] = entry
@@ -1274,6 +1297,7 @@ def main() -> int:
     here = Path(__file__).resolve().parent
     extra_paths = [
         str(here),
+        str(here / "support"),
         *( [os.environ["WEAVE_EP8_RUNTIME_DIR"]] if os.environ.get("WEAVE_EP8_RUNTIME_DIR") else [] ),
         str(package / "runtime/code"),
         str(package / "support"),
@@ -1626,6 +1650,9 @@ def main() -> int:
                     "max_row_rel_l2_across_ranks": max(
                         float(item["max_row_rel_l2"]) for item in correctness["per_rank"]
                     ),
+                    "min_cosine_across_ranks": min(
+                        float(item["cosine"]) for item in correctness["per_rank"]
+                    ),
                     "valid_routes_on_rank0": valid_routes_rank0,
                     "valid_routes_per_rank": valid_routes_all,
                     "flops_per_gpu_rank0": flops_rank0,
@@ -1682,7 +1709,8 @@ def main() -> int:
                      ratio_vs_off=round(ratio_vs_best_official, 3) if ratio_vs_best_official else None,
                      pass_10pct=passes_10pct_bar,
                      meet_30pct=meets_30pct_target,
-                     max_rel_l2=round(cell_summary["max_rel_l2_across_ranks"], 6))
+                     max_rel_l2=round(cell_summary["max_rel_l2_across_ranks"], 6),
+                     min_cosine=round(cell_summary["min_cosine_across_ranks"], 9))
 
                 # Free cell-specific tensors cleanly while keeping persistent IPC arena & model weights
                 ctx["close_cell"]()

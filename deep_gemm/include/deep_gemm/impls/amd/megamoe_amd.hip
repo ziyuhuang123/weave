@@ -741,7 +741,7 @@ __device__ __forceinline__ bool weave_v4_wait_eq1_4wave(
   weave_4wave_barrier_65440(arena);
   if ((threadIdx.x & 255u) == 0u) {
     const bool ok = v983_wait_ge(p, 1u, spin, error, code) &&
-                    (__hip_atomic_load(const_cast<unsigned*>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == 1u);
+                    (__hip_atomic_load(const_cast<unsigned*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == 1u);
     sh[0] = ok ? 1u : 0u;
   }
   weave_4wave_barrier_65440(arena);
@@ -1351,23 +1351,16 @@ void stage_ep16_turbo_overlap(V983Envelope envelope,
   }
 
   // -----------------------------------------------------------------------
-  // Weave CTA-0 runtime selection.  route_plan has already published the live
-  // post-dispatch histogram and released pf+6; every CTA now observes the same
-  // decision.  Keep the deterministic cost-model rail: selected_r_mask drives
-  // the V1864 role split, selected_scatter_mode drives scatter reclamation,
-  // and selected_v_head is consumed by weave_comm_4wave_turbo.hpp.
+  // Weave runtime selection.  route_plan has already published the live
+  // post-dispatch histogram and released pf+6 (and Step 4 released pf+1 for
+  // waves 4..7); every surviving CTA/wave now observes the same acquire-loaded
+  // decision with zero cross-CTA race.  Do not mutate `dual` here because
+  // waves 4..7 already exited at the `if (!dual)` gate above.
   // -----------------------------------------------------------------------
-  (void) weave::load_published_policy(&g_weave_policy_control);
-  const auto& weave_decision = g_weave_policy_control.decision;
+  const weave::PolicyDecision weave_decision =
+      weave::load_published_policy(&g_weave_policy_control);
   const bool weave_policy_ok = weave_decision.magic == weave::kPolicyMagic &&
       weave_decision.version == weave::kPolicyVersion && weave_decision.valid != 0u;
-  if(weave_policy_ok){
-    const unsigned comm_per_sm = weave::r_comm_units(weave_decision.selected_r_mask);
-    if(comm_per_sm == 0u) roles = {76u,76u,4u};
-    else if(comm_per_sm >= 4u) roles = {64u,64u,16u};
-    else roles = {72u,72u,8u};
-    dual = (comm_per_sm == 0u) ? true : dual;
-  }
   if(!weave_v4_group_no_error((const unsigned*)e.error,arena)){FI_CLOSE();return;}
   weave_v4_gemm1_direct(env,o,arena,dual FI_CTX_ARG);
   if(!weave_v4_group_no_error((const unsigned*)e.error,arena)){FI_CLOSE();return;}
@@ -1376,9 +1369,18 @@ void stage_ep16_turbo_overlap(V983Envelope envelope,
 #if (!defined(WEAVE_ALL_WAVE_COMBINE) || (WEAVE_ALL_WAVE_COMBINE != 0)) && (!defined(WEAVE_OVERLAP_PIPELINE) || (WEAVE_OVERLAP_PIPELINE != 0))
   // One-pass zero-poll post-GEMM Scatter_xGMI reclamation (up to 608 waves!)
   if(weave_v4_group_no_error((const unsigned*)e.error,arena)){
+    // main's PolicyDecision dropped selected_scatter_mode (no NVIDIA kernel
+    // read it).  The MI308X scatter-reclaim choice is republished CTA-0-side
+    // into g_weave_amd_scatter_mode and acquire-loaded here after the pf+6/pf+1
+    // waits (same ordering as the policy epoch), so the gate is bit-identical
+    // to the pre-refactor field with no cross-CTA race.
+    const uint32_t weave_scatter_mode =
+        weave::policy_load_acquire(&g_weave_amd_scatter_mode);
     const bool weave_scatter_dual =
-        (weave_policy_ok && weave_decision.selected_scatter_mode == 0u) ? false : dual;
-    ep16_scatter_reclaim(env,o,x,weave_scatter_dual FI_CTX_ARG);
+        (weave_policy_ok && weave_scatter_mode == 0u) ? false : dual;
+    if (wave < 4u || weave_scatter_dual) {
+      ep16_scatter_reclaim(env,o,x,weave_scatter_dual FI_CTX_ARG);
+    }
   }
 #endif
   FI_CLOSE();

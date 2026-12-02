@@ -4,10 +4,10 @@
 Checks, without any ROCm toolchain or GPU:
   * preset provenance: run ep16-2node-16gpu-v62, production
     P.co sha256 e915ce1f..., 375960 bytes, 0-spill / 1-s_barrier ISA gate;
-  * source integrity: the live quoted-include closure of ep16/v62/tree/megamoe_amd.hip
-    equals the preset sha256 manifest file-for-file (LF-normalised), the V62 TU
-    resolves its own pre-v59 sub6_6models_generalize.hpp, and
-    common/weave_knobs.hpp carries the build-host verified sha256 3612153d...;
+  * source integrity: the live quoted/angle-include closure of
+    ep16/v62/tree/megamoe_amd.hip equals the preset sha256 manifest file-for-file
+    (LF-normalised), the V62 TU resolves its own pre-v59 sub6_6models_generalize.hpp,
+    and the private knob header is replaced by the unified scheduler header;
   * honest scope wording: source SHA-verified + local dry run only, ROCm rebuild
     SHA check still pending, no absolute build-host paths in the preset;
   * exact flags: every -D macro of the recorded V62 command line is consumed by
@@ -44,8 +44,8 @@ KNOBS_PY = ROOT / "deep_gemm" / "mega" / "knobs.py"
 
 RUN_ID = "ep16-2node-16gpu-v62"
 CO_SHA = "e915ce1f51f53cbba0b4739b1e6497f578a5126590a2f0e4bd238fd59386e8b2"
-# sha256sum R/common/weave_knobs.hpp on the V62 build host (2026-11-22).
-KNOBS_HPP_SHA = "3612153d33ba3531fa1eb4dd510f81ce1c604c485937f1b6553d803677a16e5b"
+PUBLIC_KNOBS = ROOT / "deep_gemm" / "include" / "deep_gemm" / "scheduler" / "weave_knobs.cuh"
+PUBLIC_KNOBS_MANIFEST = "../../scheduler/weave_knobs.cuh"
 SCOPE_PROVENANCE = ("Source files SHA-verified against 2-node 16xMI308X EP16 run ep16-2node-16gpu-v62 "
                     "(local build_port.py --champion v62_champion dry-run verified; ROCm rebuild SHA "
                     "check pending on MI308X host)")
@@ -142,25 +142,34 @@ def source_suite(preset: dict, b) -> None:
     check(all(rel.startswith("ep16/v62/tree/") for rel, v in man.items()
               if v["origin"] == "build_host_v62_pull"), "build-host V62 files live under ep16/v62/tree/")
     check(sum(v["origin"] == "build_host_v62_pull" for v in man.values()) == 25,
-          "25 verbatim build-host V62 files (megamoe_amd.hip + 24 headers)")
+          "25 build-host V62 files (megamoe_amd.hip include redirect + 24 headers)")
     shared = sorted(rel for rel, v in man.items() if v["origin"] == "repo_shared_identical")
     check(shared == ["include/gda_mesh.hpp", "include/v1262_subwave_barrier.hpp",
                      "include/weave_ck_512_configs.hpp"],
           "exactly 3 shared byte-identical amd/include headers")
-    knobs = man.get("ep16/v62/common/weave_knobs.hpp", {})
-    ver = knobs.get("verified_against", {})
-    check(knobs.get("origin") == "build_host_sha256_verified" and knobs.get("sha256_lf") == KNOBS_HPP_SHA
-          and ver.get("sha256") == KNOBS_HPP_SHA and ver.get("host") == "v62-build-host"
-          and ver.get("path") == "R/common/weave_knobs.hpp",
-          "common/weave_knobs.hpp sha256 3612153d... verified against the V62 build host R/common/weave_knobs.hpp")
+    check("ep16/v62/common/weave_knobs.hpp" not in man and
+          not (V62 / "common" / "weave_knobs.hpp").exists(),
+          "private V62 weave_knobs.hpp is deleted and absent from the manifest")
+    knobs = man.get(PUBLIC_KNOBS_MANIFEST, {})
+    knobs_lf = PUBLIC_KNOBS.read_bytes().replace(b"\r\n", b"\n")
+    check(knobs.get("origin") == "repo_shared" and knobs.get("sha256_lf") == b.sha256_lf(PUBLIC_KNOBS)
+          and knobs.get("bytes_lf") == len(knobs_lf),
+          "manifest pins the unified scheduler/weave_knobs.cuh (LF sha256 + bytes)")
+    check(closure.get(PUBLIC_KNOBS_MANIFEST) == PUBLIC_KNOBS.resolve() and
+          '#include <deep_gemm/scheduler/weave_knobs.cuh>' in b.SRC.read_text(encoding="utf-8"),
+          "angle-include closure resolves the public header outside the AMD directory")
+    check(f"-I{b.REPO_INCLUDE}" in b.include_dirs() and
+          not any("v62\\common" in tok.lower() or "v62/common" in tok.lower() for tok in b.include_dirs()),
+          "compile line includes repo deep_gemm/include and drops the old V62 common -I")
     check(not any(v["origin"] == "candidate_unverified" for v in man.values()),
           "no header left in candidate_unverified state")
     check("ep16/v62/tree/include/sub6_6models_generalize.hpp" in closure and
           "include/sub6_6models_generalize.hpp" not in closure,
           "V62 TU resolves its own pre-v59 sub6 header (v59 shared-experts nibble stays on the port)")
     check(not any(rel.startswith("ep8/") for rel in closure), "V62 closure never reads EP8 sources")
-    check(all(name.startswith("ck/") or name.endswith(".cuh") for name in external),
-          f"external includes are aiter/CK only ({len(external)})")
+    check("ck/ck.hpp" in external and
+          {"hip/hip_runtime.h", "hip/hip_fp16.h", "stdint.h", "type_traits"} <= set(external),
+          f"angle includes are tracked alongside aiter/CK externals ({len(external)})")
     lines = [ln for p in closure.values() for ln in p.read_bytes().split(b"\n")]
     check(not any(b"\r" in ln for ln in lines) or os.name == "nt",
           "LF sources (CRLF tolerated only on a Windows autocrlf checkout)")

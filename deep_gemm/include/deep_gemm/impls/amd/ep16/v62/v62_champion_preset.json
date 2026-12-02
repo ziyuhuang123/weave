@@ -53,18 +53,11 @@
     }
   },
   "source_manifest": {
-    "ep16/v62/common/weave_knobs.hpp": {
-      "sha256_lf": "3612153d33ba3531fa1eb4dd510f81ce1c604c485937f1b6553d803677a16e5b",
-      "bytes_lf": 11313,
-      "origin": "build_host_sha256_verified",
-      "note": "vendored from common/weave_knobs.hpp (same R/common lineage as the -I{R}/common include of the V62 builder); sha256 3612153d... verified byte-for-byte against R/common/weave_knobs.hpp on the V62 build host (sha256sum, 2026-11-22)",
-      "verified_against": {
-        "host": "v62-build-host",
-        "path": "R/common/weave_knobs.hpp",
-        "tool": "sha256sum",
-        "date": "2026-11-22",
-        "sha256": "3612153d33ba3531fa1eb4dd510f81ce1c604c485937f1b6553d803677a16e5b"
-      }
+    "../../scheduler/weave_knobs.cuh": {
+      "sha256_lf": "5858e8f60d891dbd3870cd7a75bdaf3d4ed53425325ca619d25d4a76e5d013f3",
+      "bytes_lf": 29420,
+      "origin": "repo_shared",
+      "note": "unified scheduler knob header shared by the CUDA and HIP backends"
     },
     "ep16/v62/tree/include/direct_gather_and_greedy_tiles.hpp": {
       "sha256_lf": "490de191d2c04528fc6c1908da732ce37c39676850e3addedf3f5585670c6985",
@@ -211,10 +204,10 @@
       "note": "byte-identical to the V62 build-host pull of tree/v62_o2/v4/include/weave_gemm_400t_v6.hpp"
     },
     "ep16/v62/tree/megamoe_amd.hip": {
-      "sha256_lf": "316b0cc2f6e8e8f8e00a515e366be2edbc7086e033532e38a79ffe6d5b5710b5",
-      "bytes_lf": 66334,
+      "sha256_lf": "253d47b80e35fbe6d95465d7eeae333d940d16defee150e0cc0fb199d3ee8660",
+      "bytes_lf": 66344,
       "origin": "build_host_v62_pull",
-      "note": "byte-identical to the V62 build-host pull of tree/v62_o2/v4/megamoe_amd.hip"
+      "note": "V62 build-host pull of tree/v62_o2/v4/megamoe_amd.hip with only the private knob include redirected to the unified scheduler header"
     },
     "include/gda_mesh.hpp": {
       "sha256_lf": "ffeacf51546bac0f75db5fd16798aff211a9474416f29509d045c1b74553b909",
@@ -272,12 +265,32 @@
     }
   },
   "external_includes": [
+    "algorithm",
+    "array",
+    "cerrno",
     "ck/ck.hpp",
     "ck/tensor_operation/gpu/device/impl/device_moe_gemm_blockscale.hpp",
     "ck/tensor_operation/gpu/device/tensor_layout.hpp",
     "ck/tensor_operation/gpu/element/element_wise_operation.hpp",
     "ck/tensor_operation/gpu/element/unary_element_wise_operation.hpp",
     "ck/utility/type_convert.hpp",
-    "gemm_moe_ck2stages_common_blockscale.cuh"
+    "cmath",
+    "cstdint",
+    "cstdio",
+    "cstdlib",
+    "cstring",
+    "gemm_moe_ck2stages_common_blockscale.cuh",
+    "hip/hip_fp16.h",
+    "hip/hip_runtime.h",
+    "infiniband/fic2dv.h",
+    "infiniband/verbs.h",
+    "iterator",
+    "map",
+    "mutex",
+    "stddef.h",
+    "stdint.h",
+    "string",
+    "type_traits",
+    "vector"
   ]
 }

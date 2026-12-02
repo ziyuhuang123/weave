@@ -201,10 +201,13 @@ CLANG="${WEAVE_CLANG:-/opt/rocm-7.2.0/lib/llvm/bin/clang}"
 LLD="${WEAVE_LLD:-/opt/rocm-7.2.0/lib/llvm/bin/ld.lld}"
 PY="${WEAVE_PY:-/opt/conda/envs/python3.10.13/bin/python}"
 
-OUT="$WORK/$NAME"
+bash "$WORK/build_runtime.sh"
+
+BUILD_ROOT="${WEAVE_BUILD_DIR:-$WORK}"
+OUT="$BUILD_ROOT/$NAME"
 rm -rf "$OUT"
-mkdir -p "$OUT/scratch" "$OUT/cache" "$OUT/logs" "$WORK/compiler_work"
-export TMPDIR="$WORK/compiler_work" TMP="$WORK/compiler_work" TEMP="$WORK/compiler_work"
+mkdir -p "$OUT/scratch" "$OUT/cache" "$OUT/logs" "$BUILD_ROOT/compiler_work"
+export TMPDIR="$BUILD_ROOT/compiler_work" TMP="$BUILD_ROOT/compiler_work" TEMP="$BUILD_ROOT/compiler_work"
 export HIP_CACHE_DIR="$OUT/cache" AMD_COMGR_CACHE_DIR="$OUT/cache"
 
 SRC_HIP="$WORK/megamoe_amd_ep8.hip"

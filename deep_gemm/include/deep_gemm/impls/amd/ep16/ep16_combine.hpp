@@ -331,6 +331,7 @@ __device__ __forceinline__ void ep16_combine(const V968DispatchExt& env,const V9
 __device__ __forceinline__ void ep16_scatter_reclaim(const V968DispatchExt& env,const V983Ov1Ext& o,const Ep16TurboContext& x,bool dual FI_CTX_PARAM){
  auto& e=env.base;unsigned lane=threadIdx.x&63u;
  const unsigned w=threadIdx.x>>6u;
+ if(!dual && w>=4u)return;
 #if (WEAVE_SCATTER_ACTIVE_SMS > 0 && WEAVE_SCATTER_ACTIVE_SMS < 80) || WEAVE_CU_WAVE_SPLIT == 3
  // Restricted reclaim participation (compile-time, uniform):
  //   WEAVE_SCATTER_ACTIVE_SMS = K (0<K<80): only CTAs < K help;

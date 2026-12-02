@@ -97,7 +97,7 @@ Weave exposes **14 unified parameters across 3 axes** (Spatial 5 / Temporal 3 / 
 
 | Parameter | Category | Values (`0` = auto) | Mechanism | Code (`host` / `kernel`) |
 |---|---|---|---|---|
-| `WEAVE_PRECISION_MODE` | Implementation | `0=fp8xfp4`, `1=fp4xfp4`, `2=fp8`, `3=bf16` | Tensor/Matrix Core numeric format across GEMM1 and GEMM2 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:409` / `deep_gemm/include/deep_gemm/scheduler/weave_knobs.cuh:619` |
+| `WEAVE_PRECISION_MODE` | Implementation | `0=fp8xfp4`, `1=fp4xfp4`, `2=fp8`, `3=bf16` | Tensor/Matrix Core numeric format across GEMM1 and GEMM2 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:409` / `deep_gemm/include/deep_gemm/scheduler/weave_knobs.cuh:621` |
 | `WEAVE_GEMM1_CONFIG` | Implementation | `0=auto` or `BM[:STORE_BM[:BK[:ST[:EPI]]]]` (`EPI=1..4`) | Independent FC1 tile & multi-stage mainloop/epilogue configuration | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:133` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1253` |
 | `WEAVE_GEMM2_CONFIG` | Implementation | `0=auto` or `BM[:STORE_BM[:BK[:ST[:EPI]]]]` (decoupled) | Independent FC2 tile & multi-stage configuration decoupled from GEMM1 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:136` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1255` |
 | `WEAVE_REG_PULL_BYTES` | Implementation | `0=SMEM`, `1024/2048/4096` (NV/EP8), `8192` (MI308X EP16) | Dispatch register-direct pull chunk width per warp/wavefront (preserves SMEM/LDS for GEMM) | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:135` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:143` |

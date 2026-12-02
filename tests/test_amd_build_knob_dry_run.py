@@ -251,6 +251,9 @@ def ep16_v62_champion_suite() -> None:
     check(obj is not None and obj["include_closure"]["manifest_ok"] and
           obj.get("expected_co_sha256") == preset["expected_co"]["sha256"],
           "sha256 source manifest OK; expected P.co sha256 reported")
+    check(obj is not None and obj.get("audit_symbol") == "stage_ep16_turbo_overlap" and
+          "void stage_ep16_turbo_overlap(" in (AMD / "ep16" / "v62" / "tree" / "megamoe_amd.hip").read_text(encoding="utf-8"),
+          "V62 ISA audit uses the real EP16 entry symbol")
     rc2, obj2 = champ({"WEAVE_BLOCK_M_L1": "48", "WEAVE_DEDUP_MODE": "2"})
     check(rc2 == 0 and obj2 is not None and obj is not None and obj2["defines"] == obj["defines"],
           "invalid public WEAVE_* values do not touch the champion compile line")

@@ -60,10 +60,10 @@
     }
   },
   "source_manifest": {
-    "ep16/v70/common/weave_knobs.hpp": {
-      "sha256_lf": "e083f03c2fdba3e2601c5310386d566e5916fcb42f217bfe72505900fc255437",
-      "bytes_lf": 28142,
-      "origin": "v70_prod_tree"
+    "../../scheduler/weave_knobs.cuh": {
+      "sha256_lf": "5858e8f60d891dbd3870cd7a75bdaf3d4ed53425325ca619d25d4a76e5d013f3",
+      "bytes_lf": 29420,
+      "origin": "repo_shared"
     },
     "ep16/v70/tree/include/direct_gather_and_greedy_tiles.hpp": {
       "sha256_lf": "3fcd51275f5e7247aff9f475b9fc7540353248253b1bdce5917d695a30b5b211",
@@ -246,8 +246,8 @@
       "origin": "v70_prod_tree"
     },
     "ep16/v70/tree/megamoe_amd.hip": {
-      "sha256_lf": "29ae162e086d4d934c24ee94f19f5bf9b48780f3dee1f005843af4b2d47f254a",
-      "bytes_lf": 66905,
+      "sha256_lf": "385282f5550aaeea7264a19c02edefadd961f90239e99ac4c26da378a4cdbeaa",
+      "bytes_lf": 66915,
       "origin": "v70_prod_tree"
     },
     "third_party_overlay/gemm2_configs_v1010_hip.hpp": {
@@ -277,12 +277,32 @@
     }
   },
   "external_includes": [
+    "algorithm",
+    "array",
+    "cerrno",
     "ck/ck.hpp",
     "ck/tensor_operation/gpu/device/impl/device_moe_gemm_blockscale.hpp",
     "ck/tensor_operation/gpu/device/tensor_layout.hpp",
     "ck/tensor_operation/gpu/element/element_wise_operation.hpp",
     "ck/tensor_operation/gpu/element/unary_element_wise_operation.hpp",
     "ck/utility/type_convert.hpp",
-    "gemm_moe_ck2stages_common_blockscale.cuh"
+    "cmath",
+    "cstdint",
+    "cstdio",
+    "cstdlib",
+    "cstring",
+    "gemm_moe_ck2stages_common_blockscale.cuh",
+    "hip/hip_fp16.h",
+    "hip/hip_runtime.h",
+    "infiniband/fic2dv.h",
+    "infiniband/verbs.h",
+    "iterator",
+    "map",
+    "mutex",
+    "stddef.h",
+    "stdint.h",
+    "string",
+    "type_traits",
+    "vector"
   ]
 }
