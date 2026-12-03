@@ -466,7 +466,7 @@ def allocate_symm_buffer(
 ) -> BaseSymmBuffer:
     """Allocate a hardware-appropriate symmetric communication buffer for Weave MoE.
 
-    On SM10x, ``kernel_base`` (or ``WEAVE_KERNEL_BASE``, default ``'v2'``) selects
+    On SM10x, ``kernel_base`` (or ``WEAVE_KERNEL_BASE``) selects
     the shared v2 base across ``fp8xfp4`` (v2_inference) and ``fp4xfp4``
     (``SymmBufferV2``); pass ``'v1'`` (or ``'legacy'``) for the v1 fallback.
     """

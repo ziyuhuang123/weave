@@ -383,15 +383,23 @@ class UnifiedV2EntryTests(unittest.TestCase):
              patch.dict(os.environ, {}, clear=False):
             os.environ.pop("WEAVE_KERNEL_BASE", None)
 
-            # Default env (v2): fp8xfp4 -> SymmBuffer(v2), fp4xfp4 -> SymmBufferV2, bf16 -> SymmBuffer(v1)
+            # Default env: fp8xfp4 -> SymmBuffer(v2), fp4xfp4 -> SymmBuffer(v1), bf16 -> SymmBuffer(v1)
             b_fp8 = mega.create_sm100_symm_buffer(
                 group, 4, 1920, 2, 512, 256, canonical_precision="fp8xfp4")
             self.assertIsInstance(b_fp8, mega.SymmBuffer)
             self.assertEqual(b_fp8.kernel_base, "v2")
 
-            events.clear()
-            b_fp4 = mega.create_sm100_symm_buffer(
+            # v2 does not receive per-token activation scales from the input staging yet, so a
+            # real quantized checkpoint is wrong on it: never the default, and a loud opt-in.
+            b_fp4_default = mega.create_sm100_symm_buffer(
                 group, 4, 1920, 2, 512, 256, canonical_precision="fp4xfp4")
+            self.assertIsInstance(b_fp4_default, mega.SymmBuffer)
+            self.assertEqual((b_fp4_default.mma_type, b_fp4_default.kernel_base), ("fp4xfp4", "v1"))
+
+            events.clear()
+            with self.assertWarnsRegex(RuntimeWarning, "experimental for fp4xfp4"):
+                b_fp4 = mega.create_sm100_symm_buffer(
+                    group, 4, 1920, 2, 512, 256, canonical_precision="fp4xfp4", kernel_base="v2")
             self.assertIsInstance(b_fp4, mega.SymmBufferV2)
             self.assertEqual(b_fp4.mma_type, "nvfp4xnvfp4")
             self.assertEqual(b_fp4.weave_precision, "fp4xfp4")

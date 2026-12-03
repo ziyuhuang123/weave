@@ -87,12 +87,12 @@ class V2WeightTransformRouting(unittest.TestCase):
             os.environ.pop("WEAVE_KERNEL_BASE", None)
             got_default = transform_moe_weights(
                 w13, w2, w13_scale=s13, w2_scale=s2, precision_mode="fp4xfp4", sym_buffer=None)
-            self.assertTrue(torch.equal(got_default.l1_weights[0], want_v2_l1[0]))
+            self.assertTrue(torch.equal(got_default.l1_weights[0], want_v1_l1[0]))
 
-            os.environ["WEAVE_KERNEL_BASE"] = "v1"
-            got_v1 = transform_moe_weights(
+            os.environ["WEAVE_KERNEL_BASE"] = "v2"
+            got_v2 = transform_moe_weights(
                 w13, w2, w13_scale=s13, w2_scale=s2, precision_mode="fp4xfp4", sym_buffer=None)
-            self.assertTrue(torch.equal(got_v1.l1_weights[0], want_v1_l1[0]))
+            self.assertTrue(torch.equal(got_v2.l1_weights[0], want_v2_l1[0]))
 
 
 if __name__ == "__main__":

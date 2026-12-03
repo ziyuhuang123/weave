@@ -263,8 +263,9 @@ def create_sm100_symm_buffer(
     - ``fp8xfp4``: ``v2`` (default) -> ``SymmBuffer`` on the v2_inference base
       (DeepGEMM 09e7d8e + verified v2-Opt); ``v1``/``legacy`` -> legacy v1;
       ``v2_sgl`` -> ``SymmBufferV2`` (sgl_deep_gemm 0.2.9 parity base).
-    - ``fp4xfp4``: ``v2`` (default) -> ``SymmBufferV2`` (``nvfp4xnvfp4`` on ``_C.v2``);
-      ``v1``/``legacy`` -> legacy v1 ``SymmBuffer(mma_type='fp4xfp4')``.
+    - ``fp4xfp4``: ``v1`` (default) -> ``SymmBuffer(mma_type='fp4xfp4')``; ``v2`` ->
+      ``SymmBufferV2`` (``nvfp4xnvfp4`` on ``_C.v2``), experimental: input staging does not
+      write the per-token ``x_scales`` yet, so real quantized checkpoints give wrong outputs.
     - ``bf16``: always ``SymmBuffer(mma_type='bf16xbf16')`` on v1.
     """
     kb_raw = kernel_base
@@ -275,7 +276,8 @@ def create_sm100_symm_buffer(
             kb_raw = config.to_env_dict().get("WEAVE_KERNEL_BASE")
     if kb_raw is None:
         kb_raw = os.environ.get("WEAVE_KERNEL_BASE")
-    kb = _normalize_kernel_base(kb_raw, default="v2", allow_sgl=True)
+    default_kb = "v1" if canonical_precision == "fp4xfp4" else "v2"
+    kb = _normalize_kernel_base(kb_raw, default=default_kb, allow_sgl=True)
 
     if canonical_precision == "bf16":
         return SymmBuffer(
@@ -285,6 +287,11 @@ def create_sm100_symm_buffer(
             mma_type="bf16xbf16", activation=activation, base=base, config=config,
         )
     if canonical_precision == "fp4xfp4" and kb in ("v2", "v2_sgl"):
+        warnings.warn(
+            "WEAVE_KERNEL_BASE=v2 is experimental for fp4xfp4: `stage_inputs` / `hidden_states=` do not "
+            "write the per-token activation scales this kernel expects, so quantized checkpoints with "
+            "activation scales produce wrong outputs. Use the default (v1) for real models.",
+            RuntimeWarning, stacklevel=2)
         return SymmBufferV2(
             group, num_experts, num_max_tokens_per_rank, num_topk,
             hidden, intermediate_hidden,
@@ -340,7 +347,7 @@ def transform_sm100_mega_moe_weights(
                 kb = getattr(inner, "kernel_base", None)
             use_v2_fp4 = _normalize_kernel_base(kb, default="v1", allow_sgl=True) in ("v2", "v2_sgl")
         else:
-            use_v2_fp4 = weave_kernel_base() == "v2"
+            use_v2_fp4 = weave_kernel_base(default="v1") == "v2"
         if use_v2_fp4:
             return transform_weights_for_mega_moe_v2(
                 l1_weights, l2_weights, activation=activation, mma_type="nvfp4xnvfp4"
