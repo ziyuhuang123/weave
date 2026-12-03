@@ -607,6 +607,26 @@ __device__ __forceinline__ bool v983_wait_ge(const unsigned* p, unsigned target,
 #endif
   return true;
 }
+__device__ __forceinline__ bool v983_wait_ge_agent(const unsigned* p, unsigned target,
+                                                   unsigned long long* spin,
+                                                   unsigned* error, unsigned code) {
+  unsigned backoff = 1u, spins = 0u;
+  while(__hip_atomic_load(const_cast<unsigned*>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) {
+    v983_sleep(backoff);
+    if(spin && ((spins & 255u) == 0u)) atomicAdd(spin, 1ull);
+    ++spins;
+    if(spins >= V1895_WAIT_SPINS) {
+      const unsigned observed = __hip_atomic_load(const_cast<unsigned*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+      if(spin) spin[0] = V1895_TIMEOUT_TAG | ((unsigned long long)code << 32) |
+                         (unsigned long long)observed;
+      v983_error(error, code);
+      return false;
+    }
+    if (backoff <= 512u) ++backoff;
+  }
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  return true;
+}
 __device__ __forceinline__ uint16_t v983_weight_bits(float value, bool fp16) {
   if(fp16) return __half_as_ushort(__float2half_rn(value));
   const unsigned u = __float_as_uint(value);
@@ -774,6 +794,18 @@ __device__ __forceinline__ bool weave_v4_wait_ge_4wave(
   weave_4wave_barrier_65440(arena);
   if ((threadIdx.x & 255u) == 0u)
     sh[0] = v983_wait_ge(p, target, spin, error, code) ? 1u : 0u;
+  weave_4wave_barrier_65440(arena);
+  return sh[0] != 0u;
+}
+
+__device__ __forceinline__ bool weave_v4_wait_ge_agent_4wave(
+    const unsigned* p, unsigned target, unsigned long long* spin,
+    unsigned* error, unsigned code, unsigned char* arena) {
+  const unsigned grp_sh = (threadIdx.x >= 256u) ? 32u : 0u;
+  volatile WeaveBk64LocalU32* sh = reinterpret_cast<volatile WeaveBk64LocalU32*>(reinterpret_cast<uintptr_t>(g_v1262_phase_arena + 65476u + grp_sh)); (void)arena;
+  weave_4wave_barrier_65440(arena);
+  if ((threadIdx.x & 255u) == 0u)
+    sh[0] = v983_wait_ge_agent(p, target, spin, error, code) ? 1u : 0u;
   weave_4wave_barrier_65440(arena);
   return sh[0] != 0u;
 }
@@ -1013,7 +1045,7 @@ __device__ __forceinline__ void weave_v4_gemm2_direct(
     d.valid_rows = static_cast<uint16_t>(__builtin_amdgcn_readfirstlane(d_raw.valid_rows));
     d.tile_idx   = __builtin_amdgcn_readfirstlane(d_raw.tile_idx);
     FI_BG(V1988_FI_DETAIL, V1988_EV_GEMM2_TILE_WAIT, mt);
-    const bool s1_ok = weave_v4_wait_ge_4wave(
+    const bool s1_ok = weave_v4_wait_ge_agent_4wave(
             reinterpret_cast<const unsigned*>(o.stage1_tile_done) + mt, n1_blocks,
             trace + 16u + cta * 16u + 14u, reinterpret_cast<unsigned*>(e.error),
             207u, arena);
@@ -1238,25 +1270,56 @@ __device__ __forceinline__ void weave_v4_gemm2_direct(
     const unsigned completed = sh_done[0];
     if (completed == n2_blocks_eff) {
       const WeaveMTileDesc done_desc = tiles[done_mt];
-      for (unsigned r = tid; r < done_desc.valid_rows; r += 256u) {
-        const unsigned row = done_desc.row_start + r;
-        const unsigned id = row_route_id[row];
-        if (id == 0xffffffffu) continue;
-        const unsigned g2p = id & 0xffffffu;
-        const unsigned long long divmod = v983_divmod_u32(g2p, e.capacity + 1u);
-        const unsigned src = (unsigned)(divmod >> 32);
-        const unsigned slot = (unsigned)divmod;
-        const unsigned bucket_key = src * e.capacity + slot;
-        const unsigned old = __hip_atomic_fetch_add(
-            reinterpret_cast<unsigned*>(o.bucket_done) + bucket_key, 1u,
-            __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        const auto* m = reinterpret_cast<const V809Meta*>(
-            reinterpret_cast<const unsigned char*>(e.recv_meta) +
-            static_cast<uint64_t>(src) * region_bytes + V809_META_HEADER +
-            static_cast<uint64_t>(slot) * V809_META_STRIDE);
-        if (old + 1u == m->nexp)
-          v1988_post_publish(reinterpret_cast<V1988PostControl*>(o.post_control),
-                             v1988_post_bucket(bucket_key));
+      auto* post_ctrl = reinterpret_cast<V1988PostControl*>(o.post_control);
+      unsigned* post_q = v1988_post_queue(post_ctrl);
+      const unsigned lane = tid & 63u;
+      // Wave-ballot aggregated AGENT-scope publish: post_control/queue are
+      // GPU-local, so 1 agent-scope atomic + 1 agent release fence per wave
+      // replaces up to 64 serialized system-scope tail atomics and L2 flushes.
+      // Upgrading bucket_done to ACQ_REL transitively publishes all m->nexp
+      // contributing GEMM2 tiles before post_q becomes visible.
+      for (unsigned r_base = 0u; r_base < done_desc.valid_rows; r_base += 256u) {
+        const unsigned r = r_base + tid;
+        bool publish_me = false;
+        unsigned bucket_key = 0u;
+        if (r < done_desc.valid_rows) {
+          const unsigned row = done_desc.row_start + r;
+          const unsigned id = row_route_id[row];
+          if (id != 0xffffffffu) {
+            const unsigned g2p = id & 0xffffffu;
+            const unsigned long long divmod = v983_divmod_u32(g2p, e.capacity + 1u);
+            const unsigned src = (unsigned)(divmod >> 32);
+            const unsigned slot = (unsigned)divmod;
+            bucket_key = src * e.capacity + slot;
+            const unsigned old = __hip_atomic_fetch_add(
+                reinterpret_cast<unsigned*>(o.bucket_done) + bucket_key, 1u,
+                __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            const auto* m = reinterpret_cast<const V809Meta*>(
+                reinterpret_cast<const unsigned char*>(e.recv_meta) +
+                static_cast<uint64_t>(src) * region_bytes + V809_META_HEADER +
+                static_cast<uint64_t>(slot) * V809_META_STRIDE);
+            if (old + 1u == m->nexp) publish_me = true;
+          }
+        }
+        const uint64_t pub_mask = __ballot(publish_me);
+        if (pub_mask != 0ull) {
+          const unsigned pub_cnt = __popcll(pub_mask);
+          const unsigned leader = __builtin_ctzll(pub_mask);
+          unsigned base_slot = 0u;
+          if (lane == leader) {
+            base_slot = (unsigned)__hip_atomic_fetch_add(
+                &post_ctrl->tail, static_cast<uint64_t>(pub_cnt),
+                __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          }
+          base_slot = __shfl(base_slot, leader);
+          __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+          if (publish_me) {
+            const unsigned rank_in_wave = __popcll(pub_mask & ((1ull << lane) - 1ull));
+            __hip_atomic_store(post_q + base_slot + rank_in_wave,
+                               v1988_post_bucket(bucket_key),
+                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          }
+        }
       }
     }
   }

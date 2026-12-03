@@ -502,142 +502,166 @@ __device__ __forceinline__ void v983_dispatch_4wave(
   if (cta == 0u) {
   } else
 #endif
-  for (;;) {
-    unsigned token = 0u;
-    if (lane == 0u) {
-      token = __hip_atomic_fetch_add(reinterpret_cast<unsigned*>(e.bucket_cursor), 1u,
-                                     __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    }
-    token = __shfl(token, 0u);
-    if (token >= e.t_local) break;
-
-    uint8_t dst_list[V809_MAX_WORLD];
-    uint32_t slot_list[V809_MAX_WORLD];
-    unsigned n_dst = 0u;
-    unsigned remote_cnt = 0u;
-
-    for (unsigned d = 0u; d < e.world; ++d) {
-      const unsigned slot = home_slots[static_cast<uint64_t>(token) * e.world + d];
-      if (slot != 0xffffffffu) {
-        dst_list[n_dst] = static_cast<uint8_t>(d);
-        slot_list[n_dst] = slot;
-        if (d != e.rank) ++remote_cnt;
-        n_dst++;
+  // Batch up to 4 tokens per claim at large S (t_local >= 512, world <= 8 ->
+  // at most 32 (dst, slot) ready pairs <= 64 lanes) to amortize system-scope
+  // release fences (buffer_wbl2) and avoid a duplicate release fence on the
+  // subsequent peer_ready stores.
+  {
+    const unsigned disp_batch = (e.t_local >= 512u && e.world <= 8u) ? 4u : 1u;
+    for (;;) {
+      unsigned tok_base = 0u;
+      if (lane == 0u) {
+        tok_base = __hip_atomic_fetch_add(reinterpret_cast<unsigned*>(e.bucket_cursor), disp_batch,
+                                          __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       }
-    }
+      tok_base = __shfl(tok_base, 0u);
+      if (tok_base >= e.t_local) break;
+      const unsigned tok_cnt = min(disp_batch, e.t_local - tok_base);
 
-    if (n_dst == 0u) continue;
+      unsigned my_rdy_dst = 0xffffffffu;
+      unsigned my_rdy_slot = 0u;
+      unsigned total_pairs = 0u;
 
-    if (is_prequantized) {
-      const auto* src = reinterpret_cast<const unsigned char*>(e.x) +
-                        static_cast<uint64_t>(token) * e.payload_bytes;
-      for (unsigned off = lane * 16u; off < e.payload_bytes; off += 64u * 16u) {
-        const uint4 reg_val = *reinterpret_cast<const uint4*>(src + off);
-        #pragma unroll
-        for (unsigned i = 0u; i < n_dst; ++i) {
-          const unsigned dst = dst_list[i];
-          const unsigned slot = slot_list[i];
-          auto* dstp = reinterpret_cast<unsigned char*>(peer_payload[dst]) +
-                       static_cast<uint64_t>(slot) * e.payload_bytes;
-#if defined(WEAVE_SELECTIVE_DEDUP) && (WEAVE_SELECTIVE_DEDUP == 0)
-          const auto* lm = reinterpret_cast<const V809Meta*>(
-              reinterpret_cast<const uint64_t*>(e.local_meta_table)[dst] +
-              V809_META_HEADER + static_cast<uint64_t>(slot) * V809_META_STRIDE);
-          for (unsigned dup = 0u; dup < lm->nexp; ++dup) {
-            volatile unsigned* vdst = reinterpret_cast<volatile unsigned*>(dstp + off);
-            vdst[0] = reg_val.x; vdst[1] = reg_val.y; vdst[2] = reg_val.z; vdst[3] = reg_val.w;
+      for (unsigned bi = 0u; bi < tok_cnt; ++bi) {
+        const unsigned token = tok_base + bi;
+        uint8_t dst_list[V809_MAX_WORLD];
+        uint32_t slot_list[V809_MAX_WORLD];
+        unsigned n_dst = 0u;
+        unsigned remote_cnt = 0u;
+
+        for (unsigned d = 0u; d < e.world; ++d) {
+          const unsigned slot = home_slots[static_cast<uint64_t>(token) * e.world + d];
+          if (slot != 0xffffffffu) {
+            dst_list[n_dst] = static_cast<uint8_t>(d);
+            slot_list[n_dst] = slot;
+            if (d != e.rank) ++remote_cnt;
+            n_dst++;
           }
+        }
+
+        if (n_dst == 0u) continue;
+
+        if (is_prequantized) {
+          const auto* src = reinterpret_cast<const unsigned char*>(e.x) +
+                            static_cast<uint64_t>(token) * e.payload_bytes;
+          for (unsigned off = lane * 16u; off < e.payload_bytes; off += 64u * 16u) {
+            const uint4 reg_val = *reinterpret_cast<const uint4*>(src + off);
+            #pragma unroll
+            for (unsigned i = 0u; i < n_dst; ++i) {
+              const unsigned dst = dst_list[i];
+              const unsigned slot = slot_list[i];
+              auto* dstp = reinterpret_cast<unsigned char*>(peer_payload[dst]) +
+                           static_cast<uint64_t>(slot) * e.payload_bytes;
+#if defined(WEAVE_SELECTIVE_DEDUP) && (WEAVE_SELECTIVE_DEDUP == 0)
+              const auto* lm = reinterpret_cast<const V809Meta*>(
+                  reinterpret_cast<const uint64_t*>(e.local_meta_table)[dst] +
+                  V809_META_HEADER + static_cast<uint64_t>(slot) * V809_META_STRIDE);
+              for (unsigned dup = 0u; dup < lm->nexp; ++dup) {
+                volatile unsigned* vdst = reinterpret_cast<volatile unsigned*>(dstp + off);
+                vdst[0] = reg_val.x; vdst[1] = reg_val.y; vdst[2] = reg_val.z; vdst[3] = reg_val.w;
+              }
 #else
-          *reinterpret_cast<uint4*>(dstp + off) = reg_val;
+              *reinterpret_cast<uint4*>(dstp + off) = reg_val;
 #endif
-        }
-      }
-      if (scale_groups > 0u) {
-        const auto* src_scale = reinterpret_cast<const float*>(e.x_scale) +
-                                static_cast<uint64_t>(token) * scale_groups;
-        for (unsigned g = lane; g < scale_groups; g += 64u) {
-          const float reg_scale = src_scale[g];
-          #pragma unroll
-          for (unsigned i = 0u; i < n_dst; ++i) {
-            const unsigned dst = dst_list[i];
-            const unsigned slot = slot_list[i];
-            auto* dst_scale = reinterpret_cast<float*>(peer_scale[dst]) +
-                              static_cast<uint64_t>(slot) * scale_groups;
-            dst_scale[g] = reg_scale;
-          }
-        }
-      }
-    } else {
-      const auto* src_bf16 = reinterpret_cast<const uint4*>(
-          reinterpret_cast<const unsigned char*>(e.x) + static_cast<uint64_t>(token) * hidden * 2ull);
-      const unsigned total_uint4 = (hidden * 2u) / 16u;
-      const unsigned group_id_in_wave = lane >> 4u;
-      const unsigned lane_in_group = lane & 15u;
-
-      for (unsigned base_u4 = 0u; base_u4 < total_uint4; base_u4 += 64u) {
-        const unsigned u4_idx = base_u4 + lane;
-        uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
-        if (u4_idx < total_uint4) {
-          raw_bf16 = src_bf16[u4_idx];
-        }
-
-        uint2 packed_fp8;
-        float group_scale = 0.0f;
-        weave_comm_quant_1x128_registers(raw_bf16, packed_fp8, group_scale);
-
-        const unsigned global_group_idx = (base_u4 >> 4u) + group_id_in_wave;
-        const unsigned byte_offset = (base_u4 * 8u) + (group_id_in_wave * 128u) + (lane_in_group * 8u);
-
-        #pragma unroll
-        for (unsigned i = 0u; i < n_dst; ++i) {
-          const unsigned dst = dst_list[i];
-          const unsigned slot = slot_list[i];
-          if (byte_offset < hidden) {
-            auto* dstp = reinterpret_cast<unsigned char*>(peer_payload[dst]) +
-                         static_cast<uint64_t>(slot) * hidden + byte_offset;
-#if defined(WEAVE_SELECTIVE_DEDUP) && (WEAVE_SELECTIVE_DEDUP == 0)
-            // WEAVE_DEDUP_MODE=0 (per-hit): same per-expert-hit store traffic
-            // as the prequantized branch above (one store per hit expert).
-            const auto* lm = reinterpret_cast<const V809Meta*>(
-                reinterpret_cast<const uint64_t*>(e.local_meta_table)[dst] +
-                V809_META_HEADER + static_cast<uint64_t>(slot) * V809_META_STRIDE);
-            for (unsigned dup = 0u; dup < lm->nexp; ++dup) {
-              volatile unsigned* vdst = reinterpret_cast<volatile unsigned*>(dstp);
-              vdst[0] = packed_fp8.x; vdst[1] = packed_fp8.y;
             }
-#else
-            *reinterpret_cast<uint2*>(dstp) = packed_fp8;
-#endif
           }
-          if (lane_in_group == 0u && global_group_idx < scale_groups) {
-            auto* dst_scale = reinterpret_cast<float*>(peer_scale[dst]) +
-                              static_cast<uint64_t>(slot) * scale_groups;
-            dst_scale[global_group_idx] = group_scale;
+          if (scale_groups > 0u) {
+            const auto* src_scale = reinterpret_cast<const float*>(e.x_scale) +
+                                    static_cast<uint64_t>(token) * scale_groups;
+            for (unsigned g = lane; g < scale_groups; g += 64u) {
+              const float reg_scale = src_scale[g];
+              #pragma unroll
+              for (unsigned i = 0u; i < n_dst; ++i) {
+                const unsigned dst = dst_list[i];
+                const unsigned slot = slot_list[i];
+                auto* dst_scale = reinterpret_cast<float*>(peer_scale[dst]) +
+                                  static_cast<uint64_t>(slot) * scale_groups;
+                dst_scale[g] = reg_scale;
+              }
+            }
+          }
+        } else {
+          const auto* src_bf16 = reinterpret_cast<const uint4*>(
+              reinterpret_cast<const unsigned char*>(e.x) + static_cast<uint64_t>(token) * hidden * 2ull);
+          const unsigned total_uint4 = (hidden * 2u) / 16u;
+          const unsigned group_id_in_wave = lane >> 4u;
+          const unsigned lane_in_group = lane & 15u;
+
+          for (unsigned base_u4 = 0u; base_u4 < total_uint4; base_u4 += 64u) {
+            const unsigned u4_idx = base_u4 + lane;
+            uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
+            if (u4_idx < total_uint4) {
+              raw_bf16 = src_bf16[u4_idx];
+            }
+
+            uint2 packed_fp8;
+            float group_scale = 0.0f;
+            weave_comm_quant_1x128_registers(raw_bf16, packed_fp8, group_scale);
+
+            const unsigned global_group_idx = (base_u4 >> 4u) + group_id_in_wave;
+            const unsigned byte_offset = (base_u4 * 8u) + (group_id_in_wave * 128u) + (lane_in_group * 8u);
+
+            #pragma unroll
+            for (unsigned i = 0u; i < n_dst; ++i) {
+              const unsigned dst = dst_list[i];
+              const unsigned slot = slot_list[i];
+              if (byte_offset < hidden) {
+                auto* dstp = reinterpret_cast<unsigned char*>(peer_payload[dst]) +
+                             static_cast<uint64_t>(slot) * hidden + byte_offset;
+#if defined(WEAVE_SELECTIVE_DEDUP) && (WEAVE_SELECTIVE_DEDUP == 0)
+                // WEAVE_DEDUP_MODE=0 (per-hit): same per-expert-hit store traffic
+                // as the prequantized branch above (one store per hit expert).
+                const auto* lm = reinterpret_cast<const V809Meta*>(
+                    reinterpret_cast<const uint64_t*>(e.local_meta_table)[dst] +
+                    V809_META_HEADER + static_cast<uint64_t>(slot) * V809_META_STRIDE);
+                for (unsigned dup = 0u; dup < lm->nexp; ++dup) {
+                  volatile unsigned* vdst = reinterpret_cast<volatile unsigned*>(dstp);
+                  vdst[0] = packed_fp8.x; vdst[1] = packed_fp8.y;
+                }
+#else
+                *reinterpret_cast<uint2*>(dstp) = packed_fp8;
+#endif
+              }
+              if (lane_in_group == 0u && global_group_idx < scale_groups) {
+                auto* dst_scale = reinterpret_cast<float*>(peer_scale[dst]) +
+                                  static_cast<uint64_t>(slot) * scale_groups;
+                dst_scale[global_group_idx] = group_scale;
+              }
+            }
           }
         }
+
+        if (lane >= total_pairs && lane < total_pairs + n_dst) {
+          const unsigned j = lane - total_pairs;
+          my_rdy_dst = dst_list[j];
+          my_rdy_slot = slot_list[j];
+        }
+        total_pairs += n_dst;
+        if (lane == 0u) {
+          local_disp_cnt += static_cast<unsigned long long>(n_dst);
+          local_b0 += static_cast<unsigned long long>(remote_cnt) * static_cast<unsigned long long>(e.payload_bytes);
+          local_b1 += static_cast<unsigned long long>(remote_cnt) * static_cast<unsigned long long>(scale_groups) * 4ull;
+        }
       }
-    }
 
-    __syncwarp();
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+      if (total_pairs > 0u) {
+        __syncwarp();
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
 
-    // Parallelize peer_ready release across lanes 0..n_dst-1 (fence release already flushed L2)!
-    if (lane < n_dst) {
-      const unsigned dst = dst_list[lane];
-      const unsigned slot = slot_list[lane];
-      weave_comm_store_sys(reinterpret_cast<unsigned*>(peer_ready[dst]) + slot, 1u);
+        // Parallelize peer_ready release across lanes 0..total_pairs-1
+        // (relaxed system-scope store: release fence above already flushed L2).
+        if (lane < total_pairs) {
+          __hip_atomic_store(reinterpret_cast<unsigned*>(peer_ready[my_rdy_dst]) + my_rdy_slot, 1u,
+                             __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 #if WEAVE_CO_PROFILE
-      if (o.dispatch_time) {
-        reinterpret_cast<unsigned long long*>(o.dispatch_time)[dst * e.capacity + slot] = weave_comm_clock();
-      }
+          if (o.dispatch_time) {
+            reinterpret_cast<unsigned long long*>(o.dispatch_time)[my_rdy_dst * e.capacity + my_rdy_slot] = weave_comm_clock();
+          }
 #endif
+        }
+        __syncwarp();
+      }
     }
-    if (lane == 0u) {
-      local_disp_cnt += static_cast<unsigned long long>(n_dst);
-      local_b0 += static_cast<unsigned long long>(remote_cnt) * static_cast<unsigned long long>(e.payload_bytes);
-      local_b1 += static_cast<unsigned long long>(remote_cnt) * static_cast<unsigned long long>(scale_groups) * 4ull;
-    }
-    __syncwarp();
   }
 
   if (lane == 0u) {
@@ -786,6 +810,107 @@ __device__ __forceinline__ bool v1988_push_bucket_wave_turbo(
   return true;
 }
 
+// Copy/reduce one ready bucket's GEMM2 output into peer_return_payload without
+// issuing a per-bucket system-scope fence or arrival atomic; callers batch the
+// s_waitcnt, release fence, and parallel peer_home_arrival updates across all
+// ready items in a claimed post-queue batch.
+__device__ __forceinline__ void v1988_copy_bucket_only_turbo(
+    const V968DispatchExt& env,
+    const V983Ov1Ext& o,
+    unsigned key,
+    unsigned lane,
+    unsigned& out_src,
+    unsigned& out_home FI_CTX_PARAM) {
+  const V964DispatchExt& e = env.base;
+  const unsigned src = key / e.capacity;
+  const unsigned slot = key - src * e.capacity;
+  const unsigned region_bytes = V809_META_HEADER + e.capacity * V809_META_STRIDE;
+  const auto* region = reinterpret_cast<const unsigned char*>(e.recv_meta) +
+                       static_cast<uint64_t>(src) * region_bytes;
+  const auto* m = reinterpret_cast<const V809Meta*>(
+      region + V809_META_HEADER + static_cast<uint64_t>(slot) * V809_META_STRIDE);
+
+  uint32_t m_home = 0u;
+  uint32_t m_nexp = 0u;
+  if (lane == 0u) {
+    m_home = m->home;
+    m_nexp = m->nexp;
+  }
+  m_home = __shfl(m_home, 0u);
+  m_nexp = __shfl(m_nexp, 0u);
+  out_src = src;
+  out_home = m_home;
+
+  const unsigned scat_aux = ((m_nexp & 0xffu) << 16u) | ((src != e.rank) ? 1u : 0u);
+  FI_BG(V1988_FI_DETAIL, V1988_EV_SCATTER_COPY, scat_aux);
+
+  const auto* rows = reinterpret_cast<const unsigned*>(o.bucket_route_rows) +
+                     static_cast<uint64_t>(key) * e.topk;
+  const auto* out = reinterpret_cast<const uint16_t*>(o.gemm2_output);
+  auto* remote = reinterpret_cast<uint16_t*>(
+      reinterpret_cast<const uint64_t*>(o.peer_return_payload_table)[src]) +
+      static_cast<uint64_t>(slot) * o.hidden;
+
+  if (m_nexp == 1u) {
+    const unsigned row0 = rows[0];
+    if (row0 == 0xffffffffu) {
+      weave_comm_error(reinterpret_cast<unsigned*>(e.error), 141u);
+    } else {
+      const auto* src_row = out + static_cast<uint64_t>(row0) * o.hidden;
+      if ((o.hidden & 2047u) == 0u) {
+        for (unsigned col = lane * 8u; col < o.hidden; col += 2048u) {
+          const uint4 v0 = *reinterpret_cast<const uint4*>(src_row + col);
+          const uint4 v1 = *reinterpret_cast<const uint4*>(src_row + col + 512u);
+          const uint4 v2 = *reinterpret_cast<const uint4*>(src_row + col + 1024u);
+          const uint4 v3 = *reinterpret_cast<const uint4*>(src_row + col + 1536u);
+          *reinterpret_cast<uint4*>(remote + col) = v0;
+          *reinterpret_cast<uint4*>(remote + col + 512u) = v1;
+          *reinterpret_cast<uint4*>(remote + col + 1024u) = v2;
+          *reinterpret_cast<uint4*>(remote + col + 1536u) = v3;
+        }
+      } else if ((o.hidden & 1023u) == 0u) {
+        for (unsigned col = lane * 8u; col < o.hidden; col += 1024u) {
+          const uint4 v0 = *reinterpret_cast<const uint4*>(src_row + col);
+          const uint4 v1 = *reinterpret_cast<const uint4*>(src_row + col + 512u);
+          *reinterpret_cast<uint4*>(remote + col) = v0;
+          *reinterpret_cast<uint4*>(remote + col + 512u) = v1;
+        }
+      } else {
+        for (unsigned col = lane * 8u; col < o.hidden; col += 64u * 8u) {
+          *reinterpret_cast<uint4*>(remote + col) = *reinterpret_cast<const uint4*>(src_row + col);
+        }
+      }
+    }
+  } else {
+    for (unsigned col = lane * 8u; col < o.hidden; col += 64u * 8u) {
+      float sum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      for (unsigned k = 0u; k < m_nexp && k < V809_MAX_TOPK; ++k) {
+        const unsigned row = rows[k];
+        if (row == 0xffffffffu) {
+          weave_comm_error(reinterpret_cast<unsigned*>(e.error), 141u);
+          continue;
+        }
+        const uint4 value = *reinterpret_cast<const uint4*>(out + static_cast<uint64_t>(row) * o.hidden + col);
+        const unsigned words[4] = {value.x, value.y, value.z, value.w};
+        #pragma unroll
+        for (unsigned j = 0u; j < 4u; ++j) {
+          sum[j * 2u]      += weave_comm_bf16_val(static_cast<uint16_t>(words[j] & 0xffffu));
+          sum[j * 2u + 1u] += weave_comm_bf16_val(static_cast<uint16_t>(words[j] >> 16u));
+        }
+      }
+      uint4 packed;
+      unsigned* dstw = &packed.x;
+      #pragma unroll
+      for (unsigned j = 0u; j < 4u; ++j) {
+        dstw[j] = static_cast<unsigned>(weave_comm_bf16(sum[j * 2u])) |
+                  (static_cast<unsigned>(weave_comm_bf16(sum[j * 2u + 1u])) << 16u);
+      }
+      *reinterpret_cast<uint4*>(remote + col) = packed;
+    }
+  }
+  FI_EG(V1988_FI_DETAIL, V1988_EV_SCATTER_COPY, scat_aux);
+}
+
 // Reduce the half-open column range [col_begin, col_end) of one home token.
 // The post-queue drain passes the whole row; the static tail passes the
 // wave's own chunk so that all eight waves of every CTA take part.
@@ -863,8 +988,8 @@ __device__ __forceinline__ bool v1988_home_sum_wave_turbo(
   __syncwarp();
   FI_EG(V1988_FI_DETAIL, V1988_EV_HOME_COMPUTE, active_ranks);
 
-  if (lane == 0u) {
-    weave_comm_store_sys(reinterpret_cast<unsigned*>(o.home_done) + token, 1u);
+  if (lane == 0u && col_begin == 0u) {
+    reinterpret_cast<unsigned*>(o.home_done)[token] = 1u;
   }
 
   return true;
@@ -908,7 +1033,7 @@ __device__ __forceinline__ bool v1988_epilogue_finish_4wave(
   auto* control = reinterpret_cast<V1988PostControl*>(o.post_control);
   auto* queue = reinterpret_cast<unsigned*>(control + 1);
 
-  const unsigned batch_size = (total > 1280u) ? 2u : 1u;
+  const unsigned batch_size = (total > 2048u) ? 8u : ((total > 1280u) ? 2u : 1u);
   unsigned backoff = 1u;
   unsigned long long local_post_spins = 0ull;
 
@@ -938,9 +1063,8 @@ __device__ __forceinline__ bool v1988_epilogue_finish_4wave(
     if (base >= total) break;
 
     const unsigned claim_count = min(batch_size, total - base);
-    const unsigned valid_mask = (1u << claim_count) - 1u;
-    unsigned pending = valid_mask;
-    unsigned item0 = 0u, item1 = 0u;
+    unsigned pending = (1u << claim_count) - 1u;
+    unsigned my_item = 0u;
     unsigned long long wait_started = 0ull;
     bool wait_active = false;
     unsigned fast_spins = 0u;
@@ -948,20 +1072,15 @@ __device__ __forceinline__ bool v1988_epilogue_finish_4wave(
 
     while (pending != 0u) {
       unsigned ready = 0u;
-      if (lane == 0u) {
-        if (pending & 1u) {
-          item0 = weave_comm_load_relaxed_sys(queue + base + 0u);
-          if (item0 != 0u) ready |= 1u;
+      if (lane < claim_count && ((pending & (1u << lane)) != 0u)) {
+        const unsigned v = __hip_atomic_load(queue + base + lane, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (v != 0u) {
+          ready = 1u;
+          my_item = v;
         }
-        if (pending & 2u) {
-          item1 = weave_comm_load_relaxed_sys(queue + base + 1u);
-          if (item1 != 0u) ready |= 2u;
-        }
-        if (ready != 0u) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
       }
-      ready = __shfl(ready, 0u);
-      item0 = __shfl(item0, 0u);
-      item1 = __shfl(item1, 0u);
+      const uint64_t rdy_ballot = __ballot(ready != 0u);
+      ready = static_cast<unsigned>(rdy_ballot);
 
       if (ready == 0u) {
         int wait_ok = 1;
@@ -989,30 +1108,60 @@ __device__ __forceinline__ bool v1988_epilogue_finish_4wave(
         continue;
       }
 
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
       wait_active = false;
       fast_spins = 0u;
       backoff = 1u;
 
+      unsigned n_bkt = 0u;
+      unsigned my_arr_src = 0u;
+      unsigned my_arr_home = 0u;
+#if WEAVE_CO_PROFILE
+      unsigned my_arr_key = 0u;
+#endif
       for (unsigned j = 0u; j < claim_count; ++j) {
         const unsigned bit = 1u << j;
         if (!(ready & bit)) continue;
 
-        const unsigned item = (j == 0u ? item0 : item1);
+        const unsigned item = __shfl(my_item, j);
         const unsigned index = item & V1988_POST_INDEX_MASK;
-        bool item_ok = false;
 
         if (item & V1988_POST_TOKEN_TAG) {
-          item_ok = v1988_home_sum_wave_turbo(env, o, index, lane, 0u, o.hidden,
-                                              trace ? trace + 16u + cta * 16u + 14u : nullptr FI_CTX_ARG);
+          if (!v1988_home_sum_wave_turbo(env, o, index, lane, 0u, o.hidden,
+                                         trace ? trace + 16u + cta * 16u + 14u : nullptr FI_CTX_ARG)) {
+            return false;
+          }
         } else {
-          item_ok = v1988_push_bucket_wave_turbo(env, o, index, lane,
-                                                 trace ? trace + 16u + cta * 16u + 14u : nullptr FI_CTX_ARG);
-        }
-
-        if (!item_ok) {
-          return false;
+          unsigned b_src = 0u, b_home = 0u;
+          v1988_copy_bucket_only_turbo(env, o, index, lane, b_src, b_home FI_CTX_ARG);
+          if (lane == n_bkt) {
+            my_arr_src = b_src;
+            my_arr_home = b_home;
+#if WEAVE_CO_PROFILE
+            my_arr_key = index;
+#endif
+          }
+          ++n_bkt;
         }
         pending &= ~bit;
+      }
+
+      if (n_bkt > 0u) {
+        __builtin_amdgcn_s_waitcnt(0x0f70);
+        __syncwarp();
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        if (lane < n_bkt) {
+          auto* arrival = reinterpret_cast<unsigned*>(
+              reinterpret_cast<const uint64_t*>(o.peer_home_arrival_table)[my_arr_src]);
+          (void)__hip_atomic_fetch_add(arrival + my_arr_home, 1u,
+                                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#if WEAVE_CO_PROFILE
+          if (o.scatter_time) {
+            reinterpret_cast<unsigned long long*>(o.scatter_time)[my_arr_key] = weave_comm_clock();
+          }
+#endif
+        }
+        __syncwarp();
       }
     }
     __syncwarp();
@@ -1030,13 +1179,13 @@ __device__ __forceinline__ bool v1988_epilogue_finish_4wave(
   // All-wave tail Reduce.  Every local token is cut into `blocks` contiguous
   // column chunks and the (token, chunk) items are striped over all
   // gridDim.x * 8 waves, so every wave of every CU reduces in the tail.
-  // `blocks` starts at 8 (one chunk per wave of a CTA) and doubles while the
-  // item count would leave waves idle, which keeps full participation even
-  // when t_local < 80.  Chunk bounds stay multiples of the 8-element uint4
-  // vector width because blocks always divides hidden / 8.
+  // `blocks` starts at 1 (full-row 64-lane vector reduction when t_local
+  // already saturates all 640 waves, avoiding idle lanes on H=2048 and 8x
+  // redundant home_arrival system-scope acquire fences) and doubles while
+  // items < nworkers, preserving full wave participation at small S <= 512.
   const unsigned nworkers = gridDim.x * 8u;
   const unsigned vec_cols = o.hidden / 8u;
-  unsigned blocks = 8u;
+  unsigned blocks = 1u;
   while (e.t_local != 0u && blocks * e.t_local < nworkers && (vec_cols % (blocks * 2u)) == 0u) {
     blocks *= 2u;
   }
