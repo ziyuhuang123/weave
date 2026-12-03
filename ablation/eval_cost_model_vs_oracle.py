@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Evaluate the measured Weave cost model (deep_gemm/mega/costmodel.py) against an oracle JSON.
+"""Evaluate the measured Weave cost model (weave_moe/mega/costmodel.py) against an oracle JSON.
 
-Reads a measured L1 ``OpProfile`` JSON (produced by ``deep_gemm.mega.costmodel_calibrate``)
+Reads a measured L1 ``OpProfile`` JSON (produced by ``weave_moe.mega.costmodel_calibrate``)
 and a measured multi-arm validation JSON (produced by ``tests/bench_costmodel_e2e.py`` or
 supplying ``cells`` with ``measured_us`` / ``routing_hists``), then computes selection regret,
 exact oracle match rate, and prediction error without any hardcoded hardware constants.
@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-_MODEL_PATH = ROOT / "deep_gemm" / "mega" / "costmodel.py"
+_MODEL_PATH = ROOT / "weave_moe" / "mega" / "costmodel.py"
 _spec = importlib.util.spec_from_file_location("weave_measured_costmodel", _MODEL_PATH)
 if _spec is None or _spec.loader is None:
     raise RuntimeError(f"cannot load measured cost model from {_MODEL_PATH}")

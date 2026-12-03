@@ -342,50 +342,6 @@ def parse_m_def_statement(m_def_str):
     return result
 
 
-def extract_cpp_signature_from_content(cpp_func_name, content):
-    """
-    Search for the C++ function signature of cpp_func_name in the given file content.
-    """
-    if not cpp_func_name:
-        return None
-
-    # Build regex: match function starting with cpp_func_name (after word boundary)
-    # Note: function name may be preceded by return type (with templates, namespaces, etc.), followed by '('
-    pattern = re.compile(
-        r'^\s*'                                        # leading whitespace
-        r'([\w:\s*<&>,\[\]\(\)]+?)'                    # return type (non-greedy, allows templates, pointers, etc.)
-        r'\s+'                                         # at least one space
-        r'\b' + re.escape(cpp_func_name) + r'\b'       # function name (word boundary)
-                                           r'\s*\(',   # optional whitespace + start of param list
-        re.MULTILINE
-    )
-
-    for match in pattern.finditer(content):
-        # Find '(' position after function name
-        paren_start = match.end() - 1
-        if content[paren_start] != '(':
-            paren_start = content.find('(', match.end(0) - 1)
-            if paren_start == -1:
-                continue
-
-        # From '(', match to corresponding ')'
-        paren_count = 0
-        pos = paren_start
-        while pos < len(content):
-            ch = content[pos]
-            if ch == '(':
-                paren_count += 1
-            elif ch == ')':
-                paren_count -= 1
-                if paren_count == 0:
-                    start_sig = match.start(1)
-                    full_signature = content[start_sig:pos+1].strip()
-                    return full_signature
-            pos += 1
-
-    return None
-
-
 def parse_mdef_and_attach_cpp_signatures(item, func_index):
     """
     Enhance item by parsing m.def and extracting C++ function signature from global index

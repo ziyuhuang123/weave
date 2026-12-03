@@ -71,8 +71,8 @@ SM103_BACKENDS = ("b300", "sm103")
 REDUCE_WARP_CHOICES = (0, 1, 2, 4, 8)
 
 def _load_surface():
-    """Load the pure-Python knob schema (deep_gemm/mega/knobs.py)."""
-    path = ROOT / "deep_gemm" / "mega" / "knobs.py"
+    """Load the pure-Python knob schema (weave_moe/mega/knobs.py)."""
+    path = ROOT / "weave_moe" / "mega" / "knobs.py"
     spec = importlib.util.spec_from_file_location("weave_knob_schema_ablation", path)
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
@@ -355,7 +355,7 @@ def main() -> int:
         env.update({
             "WEAVE_ABLATION_PRESET": str(preset),
             "WEAVE_PROFILER_LEVEL": "0",
-            "DG_JIT_CACHE_DIR": str(args.output_dir / backend /
+            "WEAVE_JIT_CACHE_DIR": str(args.output_dir / backend /
                                     f"jit_p{preset}"),
         })
         plan.append({
@@ -370,7 +370,7 @@ def main() -> int:
         env.update({
             "WEAVE_ABLATION_PRESET": "0",
             "WEAVE_PROFILER_LEVEL": "0",
-            "DG_JIT_CACHE_DIR": str(args.output_dir / backend /
+            "WEAVE_JIT_CACHE_DIR": str(args.output_dir / backend /
                                     f"jit_rw{value}"),
         })
         plan.append({

@@ -2,8 +2,8 @@ import pytest
 import random
 import torch
 
-import deep_gemm
-from deep_gemm.testing import get_arch_major, test_filter
+import weave_moe
+from weave_moe.testing import get_arch_major, test_filter
 from sm120_exercise import exercise_sm120_dense_fp8_fp4, sm120_dense_quantized
 
 
@@ -36,7 +36,7 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     for fmt in ((False, True), (True, False)):
         for k in (128, 256, 384, 512, 640, 768, 896):

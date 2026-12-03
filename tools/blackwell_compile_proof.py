@@ -3,8 +3,8 @@
 for BOTH sm_100a (B200) and sm_103a (B300), on one GPU, without launching any kernel.
 
 How it works
-  * Every worker process sets DG_JIT_COMPILE_ONLY=1, DG_JIT_TARGET_ARCH, DG_JIT_TARGET_NUM_SMS,
-    DG_JIT_PTXAS_VERBOSE=1 and a private DG_JIT_CACHE_DIR before importing deep_gemm.
+  * Every worker process sets WEAVE_JIT_COMPILE_ONLY=1, WEAVE_JIT_TARGET_ARCH, WEAVE_JIT_TARGET_NUM_SMS,
+    WEAVE_JIT_PTXAS_VERBOSE=1 and a private WEAVE_JIT_CACHE_DIR before importing weave_moe.
     The JIT then builds the cubin for the requested target and returns before loading/launching.
   * A worker handles one (arch, num_sms, shape, precision) group: it allocates the symmetric
     buffer (EP4 sizes, one local allocation, buffer_ptrs=[ptr]*4, rank=0) and the weight / SF
@@ -22,8 +22,9 @@ Cell status
                      (before any nvcc run) -> not counted as a compile failure
 
 Usage
-  python tools/blackwell_compile_proof.py --out results/blackwell_sm100a_sm103a_compile_proof.json \
-      --workdir <dir> --jobs 48 [--coverage full|smoke]
+  python tools/blackwell_compile_proof.py --workdir <dir> --jobs 48 [--coverage full|smoke]
+  The report is written to <dir>/compile_proof.json unless --out is given.  It is a
+  generated compile receipt, not a committed results/ ledger.
 """
 import argparse
 import itertools
@@ -133,11 +134,11 @@ def worker_main(spec_path):
     spec = json.load(open(spec_path))
     g = spec["group"]
     os.environ.update({
-        "DG_JIT_COMPILE_ONLY": "1",
-        "DG_JIT_TARGET_ARCH": g["arch"],
-        "DG_JIT_TARGET_NUM_SMS": str(g["num_sms"]),
-        "DG_JIT_PTXAS_VERBOSE": "1",
-        "DG_JIT_CACHE_DIR": spec["cache_dir"],
+        "WEAVE_JIT_COMPILE_ONLY": "1",
+        "WEAVE_JIT_TARGET_ARCH": g["arch"],
+        "WEAVE_JIT_TARGET_NUM_SMS": str(g["num_sms"]),
+        "WEAVE_JIT_PTXAS_VERBOSE": "1",
+        "WEAVE_JIT_CACHE_DIR": spec["cache_dir"],
     })
     os.makedirs(spec["cache_dir"], exist_ok=True)
     for k in [k for k in os.environ if k.startswith("WEAVE_")]:
@@ -145,8 +146,8 @@ def worker_main(spec_path):
 
     import ctypes
     import torch
-    import deep_gemm
-    from deep_gemm import _C
+    import weave_moe
+    from weave_moe import _C
 
     libc = ctypes.CDLL(None)
     shp = SHAPES[g["shape"]]
@@ -324,15 +325,16 @@ def driver_main(args):
             num_sms_160=("reduced: arch x precision x both shapes x 10 GEMM tuples x default co-knobs"),
         ),
         summary=summarize(rows), cells=rows)
-    json.dump(result, open(args.out, "w"), indent=1)
+    out_path = args.out or os.path.join(workdir, "compile_proof.json")
+    json.dump(result, open(out_path, "w"), indent=1)
     print(json.dumps(result["summary"]["per_arch"], indent=1))
-    print("[proof] wrote", args.out)
+    print("[proof] wrote", out_path)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--worker")
-    ap.add_argument("--out", default="results/blackwell_sm100a_sm103a_compile_proof.json")
+    ap.add_argument("--out", default="", help="report path; defaults to <workdir>/compile_proof.json")
     ap.add_argument("--workdir", default="blackwell_compile_proof_work")
     ap.add_argument("--jobs", type=int, default=32)
     ap.add_argument("--chunk", type=int, default=16, help="cells per worker process")

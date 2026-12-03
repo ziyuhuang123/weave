@@ -1,9 +1,9 @@
 import torch
 from typing import Callable, Tuple
 
-import deep_gemm
-from deep_gemm.testing import assert_bitwise_equal
-from deep_gemm.utils import align, ceil_div, get_mk_alignment_for_contiguous_layout
+import weave_moe
+from weave_moe.testing import assert_bitwise_equal
+from weave_moe.utils import align, ceil_div, get_mk_alignment_for_contiguous_layout
 
 
 def assert_psum_zero_padding(a: torch.Tensor | tuple, d: torch.Tensor, grouped_layout: torch.Tensor, dtype_label: str) -> None:
@@ -74,6 +74,6 @@ def make_cublas_gemm(a: Tuple[torch.Tensor, torch.Tensor], b: Tuple[torch.Tensor
     if a[0].dtype == torch.int8 and b[0].dtype == torch.int8:
         a_nvfp4 = a[0], to_cublaslt_vec16_sf_layout(a[1])
         b_nvfp4 = b[0], to_cublaslt_vec16_sf_layout(b[1])
-        return lambda: deep_gemm.cublaslt_nvfp4_gemm_nt(a_nvfp4, b_nvfp4, d, c=c)
+        return lambda: weave_moe.cublaslt_nvfp4_gemm_nt(a_nvfp4, b_nvfp4, d, c=c)
     a_fp8, b_fp8 = convert_to_fp8(a), convert_to_fp8(b)
-    return lambda: deep_gemm.cublaslt_gemm_nt(a_fp8[0], b_fp8[0], d, c=c)
+    return lambda: weave_moe.cublaslt_gemm_nt(a_fp8[0], b_fp8[0], d, c=c)

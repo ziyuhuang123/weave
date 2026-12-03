@@ -18,6 +18,10 @@ def mega(monkeypatch):
         get_num_sms=Mock(return_value=120),
         get_token_alignment_for_mega_moe=lambda mma='fp8xfp4': 384 if mma == 'fp4xfp4' else 1920,
         get_symm_buffer_size_for_mega_moe=Mock(return_value=(64, lambda raw: (raw,) * 12)),
+        # mega/features.py binds these once at import and hard-errors if a loaded
+        # _C lacks them; the protocol tests never exercise the routing fast path.
+        extract_routing_vec=Mock(),
+        reduce_routing_vec=Mock(),
     )
     for name in ('fp4_fp4_mega_moe', 'fp8_fp4_mega_moe', 'bf16_mega_moe', 'fp8_mega_moe'):
         setattr(package._C, name, Mock(side_effect=AssertionError('unexpected C launch')))
@@ -26,16 +30,25 @@ def mega(monkeypatch):
     math.align = lambda n, alignment: (n + alignment - 1) // alignment * alignment
     for name, module in ((package.__name__, package), (utils.__name__, utils), (math.__name__, math)):
         monkeypatch.setitem(sys.modules, name, module)
-    path = Path(importlib.util.find_spec('deep_gemm').origin).parent / 'mega/__init__.py'
-    # __init__.py imports the pure-Python precision / cost_model / knobs
-    # submodules relatively; resolve the real files under the mock package.
-    for sub in ('precision', 'cost_model', 'knobs'):
+    path = Path(importlib.util.find_spec('weave_moe').origin).parent / 'mega/__init__.py'
+    # __init__.py imports the pure-Python submodules relatively; resolve the real
+    # files under the mock package in dependency order (selector pulls agreement /
+    # costmodel / config / features / fingerprint, amd_ep8 pulls amd_co).
+    for sub in ('precision', 'fingerprint', 'costmodel', 'knobs', 'agreement',
+                'features', 'config', 'periodic', 'v2', 'amd_co', 'selector', 'amd_ep8'):
         sub_spec = importlib.util.spec_from_file_location(
             f'{package.__name__}.{sub}', path.parent / f'{sub}.py')
         sub_module = importlib.util.module_from_spec(sub_spec)
         monkeypatch.setitem(sys.modules, sub_spec.name, sub_module)
         sub_spec.loader.exec_module(sub_module)
         setattr(package, sub, sub_module)
+    # selector.py: `from ..exceptions import WeaveCalibrationWarning`
+    exc_spec = importlib.util.spec_from_file_location(
+        f'{package.__name__}.exceptions', path.parent.parent / 'exceptions.py')
+    exc_module = importlib.util.module_from_spec(exc_spec)
+    monkeypatch.setitem(sys.modules, exc_spec.name, exc_module)
+    exc_spec.loader.exec_module(exc_module)
+    setattr(package, 'exceptions', exc_module)
     spec = importlib.util.spec_from_file_location('_mega_protocol_test.mega', path)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
@@ -168,13 +181,14 @@ def test_nv_mutated_metadata_rejected(mega):
         mega.fp4_fp4_mega_moe(**args)
 
 
-def test_main_base_shrink_and_situ_reuse(mega):
+def test_main_base_shrink_and_situ_rejected(mega):
     base = buffer(mega, 'fp8xfp4')
     base.num_max_tokens_per_rank = 3840
-    base.activation = 'situ'
     view = reuse(mega, base, num_max_tokens_per_rank=1920, activation='swiglu')
     assert view.buffer is base.buffer and view.handle is base.handle
     mega._C.get_num_sms.assert_not_called()
+    with pytest.raises(NotImplementedError):
+        reuse(mega, base, num_max_tokens_per_rank=1920, activation='situ')
 
 
 @pytest.mark.parametrize('mma', ['fp8xfp4', 'fp4xfp4'])
@@ -323,7 +337,7 @@ def test_other_forwarding_and_subclasses(mega, name, arity):
 
 @pytest.mark.parametrize('scheduler', ['mega_moe', 'nvfp4_mega_moe'])
 def test_task_info_release_orders_metadata_reads(scheduler):
-    include = Path(__file__).resolve().parents[1] / 'deep_gemm/include/deep_gemm'
+    include = Path(__file__).resolve().parents[1] / 'weave_moe/include/deep_gemm'
     source = (include / f'scheduler/{scheduler}.cuh').read_text(encoding='utf-8')
     release = source.split('void release_task_info() const {', 1)[1].split('}', 1)[0]
     assert release.index('ptx::fence_acq_rel_cta();') < release.index(
@@ -343,7 +357,7 @@ def test_nv_moe_launch_preserves_stream_dependency(kernel):
                                   'sm100_bf16_mega_moe', 'sm100_fp8_fp4_mega_moe'])
 def test_moe_combine_waits_for_readers_before_refill(kernel):
     source = (Path(__file__).resolve().parents[1] /
-              f'deep_gemm/include/deep_gemm/impls/{kernel}.cuh').read_text(encoding='utf-8')
+              f'weave_moe/include/deep_gemm/impls/{kernel}.cuh').read_text(encoding='utf-8')
     refill = source.split('const auto move_mask_and_load =', 1)[1].split('return true;', 1)[0]
     assert refill.index('__syncwarp();') < refill.index('cute::elect_one_sync()')
     assert refill.index('cute::elect_one_sync()') < refill.index('ptx::tma_load_1d(')
@@ -351,7 +365,7 @@ def test_moe_combine_waits_for_readers_before_refill(kernel):
 
 def test_nvfp4_amax_preserves_nv_dev_functor():
     source = (Path(__file__).resolve().parents[1] /
-              'deep_gemm/include/deep_gemm/impls/sm100_fp4_fp4_mega_moe.cuh').read_text(encoding='utf-8')
+              'weave_moe/include/deep_gemm/impls/sm100_fp4_fp4_mega_moe.cuh').read_text(encoding='utf-8')
     assert 'CUTLASS_DEVICE T operator()(T a, T b) const { return a > b ? a : b; }' in source
     assert 'math::ReduceMax<float>()' not in source
     for component in ('x', 'y'):
@@ -361,7 +375,7 @@ def test_nvfp4_amax_preserves_nv_dev_functor():
 @pytest.mark.skipif(os.getenv('DEEPGEMM_TEST_NVFP4_REUSE') != '1',
                     reason='opt-in SM100 GPU protocol lifecycle test')
 def test_nvfp4_exact_base_reuse_gpu(tmp_path):
-    import deep_gemm
+    import weave_moe
     import torch.distributed as dist
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
@@ -373,11 +387,11 @@ def test_nvfp4_exact_base_reuse_gpu(tmp_path):
     base = view = None
     try:
         group = dist.group.WORLD
-        base = deep_gemm.SymmBuffer(group, 2, 384, 1, 512, 512, mma_type='fp4xfp4')
+        base = weave_moe.SymmBuffer(group, 2, 384, 1, 512, 512, mma_type='fp4xfp4')
         l1, l2 = weights(device='cuda')
         for _, sf in (l1, l2):
             sf.fill_(0x38383838)
-        l1, l2 = deep_gemm.transform_weights_for_mega_moe(l1, l2)
+        l1, l2 = weave_moe.transform_weights_for_mega_moe(l1, l2)
 
         def launch(obj):
             obj.x[:2].zero_()
@@ -385,12 +399,12 @@ def test_nvfp4_exact_base_reuse_gpu(tmp_path):
             obj.topk_idx[:2].zero_()
             obj.topk_weights[:2].fill_(1)
             y = torch.full((2, 512), float('nan'), dtype=torch.bfloat16, device='cuda')
-            deep_gemm.fp4_fp4_mega_moe(y, l1, l2, obj)
+            weave_moe.fp4_fp4_mega_moe(y, l1, l2, obj)
             torch.cuda.synchronize()
             assert torch.equal(y, torch.zeros_like(y))
 
         launch(base)
-        view = deep_gemm.SymmBuffer(group, 2, 384, 1, 512, 512, mma_type='fp4xfp4', base=base)
+        view = weave_moe.SymmBuffer(group, 2, 384, 1, 512, 512, mma_type='fp4xfp4', base=base)
         assert view.buffer is base.buffer and view.handle is base.handle
         launch(view)
         launch(base)

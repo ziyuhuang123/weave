@@ -1,7 +1,7 @@
 import random
 import torch
 
-from deep_gemm.utils import pack_ue8m0_to_int
+from weave_moe.utils import pack_ue8m0_to_int
 
 
 def generate_ue8m0(m: int, n: int) -> torch.Tensor:

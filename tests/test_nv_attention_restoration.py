@@ -5,9 +5,9 @@ from pathlib import Path
 import pytest
 import torch
 
-import deep_gemm
-from deep_gemm.testing import assert_bitwise_equal, calc_diff, get_arch_major
-from deep_gemm.utils import per_custom_dims_cast_to_fp8
+import weave_moe
+from weave_moe.testing import assert_bitwise_equal, calc_diff, get_arch_major
+from weave_moe.utils import per_custom_dims_cast_to_fp8
 from test_attention import ref_diff_tol, ref_fp8_mqa_logits, to_mqa_weights
 
 
@@ -51,7 +51,7 @@ def test_sm100_fp16_dense_tail_graph(seq_len, num_heads, head_dim, logits_dtype,
                   cu_seq_len_k_start=ks, cu_seq_len_k_end=ke,
                   clean_logits=not compressed, max_seqlen_k=window if compressed else 0,
                   logits_dtype=logits_dtype)
-    call = lambda: deep_gemm.fp8_fp4_mqa_logits(**kwargs)
+    call = lambda: weave_moe.fp8_fp4_mqa_logits(**kwargs)
     eager = call()
     graph, captured = graph_replay(call)
 
@@ -113,14 +113,14 @@ def test_sm100_fp16_dense_large(seq_len, seq_len_kv, num_heads, head_dim, logits
                   cu_seq_len_k_start=ks, cu_seq_len_k_end=ke,
                   clean_logits=not compressed, max_seqlen_k=window if compressed else 0,
                   logits_dtype=logits_dtype)
-    actual = deep_gemm.fp8_fp4_mqa_logits(**kwargs)
+    actual = weave_moe.fp8_fp4_mqa_logits(**kwargs)
     assert actual.shape == (seq_len, window if compressed else seq_len_kv)
     assert actual.dtype == logits_dtype
     assert check_mqa_logits_chunked(actual, q, kv, weights, ks, ke, compressed) < 1e-3
     simulated_kv = (kv_fp8.float() * kv_sf[:, None]).bfloat16()
     assert check_mqa_logits_chunked(
         actual, q_fp8.bfloat16(), simulated_kv, weights, ks, ke, compressed) < ref_diff_tol(True)
-    repeated = deep_gemm.fp8_fp4_mqa_logits(**kwargs)
+    repeated = weave_moe.fp8_fp4_mqa_logits(**kwargs)
     for m0 in range(0, seq_len, 256):
         m1 = min(m0 + 256, seq_len)
         if compressed:
@@ -141,7 +141,7 @@ def test_sm100_fp16_dense_rejections(seq_len, num_heads, with_metadata):
     ke = torch.full_like(ks, 256)
     meta = torch.empty(1, device='cuda', dtype=torch.int32) if with_metadata else None
     with pytest.raises((RuntimeError, AssertionError)):
-        deep_gemm.fp8_fp4_mqa_logits((q, None), (kv, sf), weights, ks, ke, schedule_meta=meta)
+        weave_moe.fp8_fp4_mqa_logits((q, None), (kv, sf), weights, ks, ke, schedule_meta=meta)
 
 
 @pytest.mark.parametrize('weights_dtype,logits_dtype', [
@@ -156,9 +156,9 @@ def test_sm100_unified_dense_scheduled_preserved(weights_dtype, logits_dtype):
     weights = to_mqa_weights(torch.randn(seq_len, num_heads, device='cuda'), weights_dtype)
     ks = torch.zeros(seq_len, device='cuda', dtype=torch.int32)
     ke = torch.full_like(ks, seq_len_kv)
-    meta = deep_gemm.get_mqa_logits_metadata(ks, ke, seq_len_kv, num_heads)
-    eager = deep_gemm.fp8_fp4_mqa_logits((q, None), (kv, sf), weights, ks, ke, logits_dtype=logits_dtype)
-    scheduled = deep_gemm.fp8_fp4_mqa_logits(
+    meta = weave_moe.get_mqa_logits_metadata(ks, ke, seq_len_kv, num_heads)
+    eager = weave_moe.fp8_fp4_mqa_logits((q, None), (kv, sf), weights, ks, ke, logits_dtype=logits_dtype)
+    scheduled = weave_moe.fp8_fp4_mqa_logits(
         (q, None), (kv, sf), weights, ks, ke, logits_dtype=logits_dtype, schedule_meta=meta)
     reference, _ = ref_fp8_mqa_logits(q.float(), kv.float(), weights.float(), ks, ke)
     assert calc_diff(scheduled, reference) < ref_diff_tol(logits_dtype == torch.bfloat16)
@@ -183,8 +183,8 @@ def test_sm90_paged_page32_next4_hardware_sms_graph():
 
 def run_sm90_paged_graph_case(page_kv, next_n, head_dim, num_heads, logits_dtype, all_zero, num_sms):
     torch.manual_seed(456)
-    old_num_sms = deep_gemm.get_num_sms()
-    deep_gemm.set_num_sms(num_sms)
+    old_num_sms = weave_moe.get_num_sms()
+    weave_moe.set_num_sms(num_sms)
     try:
         batch_size, max_context_len = 7, 513
         lengths = [0, 33, 0, 257, 1, 0, 513]
@@ -208,24 +208,24 @@ def run_sm90_paged_graph_case(page_kv, next_n, head_dim, num_heads, logits_dtype
         fused[:, :page_kv * head_dim] = kv.view(torch.uint8).reshape(num_pages, -1)
         fused[:, page_kv * head_dim:] = scales.view(torch.uint8).reshape(num_pages, -1)
         fused = fused.view(num_pages, page_kv, 1, head_dim + 4)
-        slots = deep_gemm.get_num_sms() // (2 if next_n == 4 else 1)
+        slots = weave_moe.get_num_sms() // (2 if next_n == 4 else 1)
 
         def call():
-            meta = deep_gemm.get_paged_mqa_logits_metadata(context_lens, page_kv, slots)
-            logits = deep_gemm.fp8_fp4_paged_mqa_logits(
+            meta = weave_moe.get_paged_mqa_logits_metadata(context_lens, page_kv, slots)
+            logits = weave_moe.fp8_fp4_paged_mqa_logits(
                 (q, None), fused, weights, context_lens, block_table, meta, max_context_len,
                 logits_dtype=logits_dtype)
             return logits, meta
 
-        meta = deep_gemm.get_paged_mqa_logits_metadata(context_lens, page_kv, slots)
+        meta = weave_moe.get_paged_mqa_logits_metadata(context_lens, page_kv, slots)
         assert meta.shape == (slots + 1, 2)
         assert torch.equal(meta[-1], torch.tensor([batch_size, 0], device='cuda', dtype=torch.int32))
         if all_zero:
             assert torch.equal(meta, meta[-1:].expand_as(meta))
         if next_n == 4:
-            wrong_meta = deep_gemm.get_paged_mqa_logits_metadata(context_lens, page_kv, deep_gemm.get_num_sms())
+            wrong_meta = weave_moe.get_paged_mqa_logits_metadata(context_lens, page_kv, weave_moe.get_num_sms())
             with pytest.raises((RuntimeError, AssertionError)):
-                deep_gemm.fp8_fp4_paged_mqa_logits(
+                weave_moe.fp8_fp4_paged_mqa_logits(
                     (q, None), fused, weights, context_lens, block_table, wrong_meta, max_context_len)
         eager, eager_meta = call()
         graph, (captured, captured_meta) = graph_replay(call)
@@ -264,7 +264,7 @@ def run_sm90_paged_graph_case(page_kv, next_n, head_dim, num_heads, logits_dtype
         assert_bitwise_equal(restored, eager_masked, 'SM90 paged restored-live graph replay')
         assert calc_diff(restored, expected) < ref_diff_tol(logits_dtype == torch.bfloat16)
     finally:
-        deep_gemm.set_num_sms(old_num_sms)
+        weave_moe.set_num_sms(old_num_sms)
 
 
 @pytest.mark.parametrize('case', [
@@ -283,7 +283,7 @@ def test_sm90_paged_scheduler_bounds(case, next_n, page_kv):
 
 
 def run_sm90_paged_scheduler_bounds(case, next_n, page_kv):
-    deep_gemm.set_num_sms(4 if next_n == 4 else 2)
+    weave_moe.set_num_sms(4 if next_n == 4 else 2)
     batch_size, head_dim, num_heads, max_context_len = 3, 32, 32, 513
     max_pages = (max_context_len + page_kv - 1) // page_kv
     context_lens = torch.zeros(batch_size, next_n, device='cuda', dtype=torch.int32)
@@ -299,7 +299,7 @@ def run_sm90_paged_scheduler_bounds(case, next_n, page_kv):
     if case in ('stale_zero', 'stale_shrink', 'exact_end'):
         context_lens[0].fill_(max_context_len)
         block_table[0] = torch.arange(max_pages, device='cuda', dtype=torch.int32)
-        metadata = deep_gemm.get_paged_mqa_logits_metadata(context_lens, page_kv, 2)
+        metadata = weave_moe.get_paged_mqa_logits_metadata(context_lens, page_kv, 2)
         torch.cuda.synchronize()
         if case == 'stale_zero':
             context_lens.zero_()
@@ -317,7 +317,7 @@ def run_sm90_paged_scheduler_bounds(case, next_n, page_kv):
         }
         begin, end = bounds[case]
         metadata = torch.tensor([begin, end, end], device='cuda', dtype=torch.int32)
-    logits = deep_gemm.fp8_fp4_paged_mqa_logits(
+    logits = weave_moe.fp8_fp4_paged_mqa_logits(
         (q, None), fused, weights, context_lens, block_table, metadata, max_context_len)
     torch.cuda.synchronize()
     if case in ('stale_shrink', 'exact_end'):

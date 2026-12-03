@@ -7,6 +7,7 @@
 #include <deep_gemm/layout/mega_moe.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
 
+#include "../../jit/compile_only.hpp"
 #include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../heuristics/mega_moe.hpp"
@@ -28,7 +29,8 @@ static void sm100_bf16_mega_moe(
     const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const float& activation_clamp,
-    const bool& fast_math
+    const bool& fast_math,
+    const WeaveLaunchConfig& launch_config = WeaveLaunchConfig::startup_env()
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -39,7 +41,7 @@ static void sm100_bf16_mega_moe(
     const auto config = get_mega_moe_config(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
-        num_ring_tokens, 0, MmaKind::BF16);
+        num_ring_tokens, 0, MmaKind::BF16, num_shared_experts, launch_config);
 
     // Make tensormap
     const auto tensor_map_l1_acts = make_tma_2d_desc(l1_acts,
@@ -116,6 +118,7 @@ static void sm100_bf16_mega_moe(
     // honored by the single STORE_BLOCK_M template and are rejected.
     DG_HOST_ASSERT(config.store_block_m_l2 == config.store_block_m_l1);
     std::ostringstream knob_macros;
+    knob_macros << "// WeaveLaunchConfig: " << launch_config.cache_key() << "\n";
     // Single locality domain: this backend has no SM-domain routing.
     knob_macros << "#define WEAVE_LOCALITY_DOMAINS 1\n";
     knob_macros << "#define WEAVE_PRECISION_MODE " << knobs.precision_mode << "u\n";
@@ -124,8 +127,8 @@ static void sm100_bf16_mega_moe(
     knob_macros << "#define WEAVE_DISPATCH_WARPS " << (config.num_dispatch_threads / 32) << "\n";
     knob_macros << "#define WEAVE_REDUCE_WARPS " << knobs.reduce_warps << "\n";
     knob_macros << "#define WEAVE_SM0_STREAM_SCHED " << knobs.sm0_stream_sched << "\n";
-    knob_macros << "#define WEAVE_RUNTIME_POLICY " << (weave_knobs::runtime_policy_enabled(knobs) ? 1 : 0) << "\n";
-    weave_knobs::emit_cta0_profile_macros(knob_macros);
+    knob_macros << "#define WEAVE_RUNTIME_POLICY " << (weave_knobs::runtime_policy_enabled(knobs, launch_config) ? 1 : 0) << "\n";
+    weave_knobs::emit_cta0_profile_macros(knob_macros, launch_config);
     knob_macros << "#define WEAVE_L2_KBLOCK_DEP " << knobs.l2_kblock_dep << "\n";
     knob_macros << "#define WEAVE_RING_BLOCKS " << knobs.ring_blocks << "\n";
     knob_macros << "#define WEAVE_EARLY_STREAM_REDUCE " << knobs.early_stream_reduce << "\n";
@@ -146,7 +149,7 @@ static void sm100_bf16_mega_moe(
     knob_macros << "#define WEAVE_REG_BALANCE " << knobs.reg_balance << "\n";
 
     // Compile
-    const auto kernel = jit->compile("sm100_bf16_mega_moe", std::format(R"(
+    const auto kernel_source = std::format(R"(
 {}
 #include <deep_gemm/impls/sm100_bf16_mega_moe.cuh>
 
@@ -182,7 +185,15 @@ static void __instantiate_kernel() {{
         config.num_dispatch_threads, config.num_non_epilogue_threads, config.num_epilogue_threads,
         num_sms, num_ranks,
         to_string(activation_clamp),
-        fast_math ? "true" : "false"));
+        fast_math ? "true" : "false");
+
+    // Compile-only mode (`WEAVE_JIT_COMPILE_ONLY=1`): build the cubin without
+    // loading or launching it (startup variant precompile; mirrors NVFP4).
+    if (compile_only_enabled()) {
+        jit->compile_without_load("sm100_bf16_mega_moe", kernel_source);
+        return;
+    }
+    const auto kernel = jit->compile("sm100_bf16_mega_moe", kernel_source);
 
     // Launch
     jit->launch(

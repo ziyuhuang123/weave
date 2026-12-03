@@ -3,8 +3,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-import deep_gemm
-from deep_gemm.testing import (
+import weave_moe
+from weave_moe.testing import (
     assert_bitwise_equal,
     bench_kineto,
     calc_diff,
@@ -91,7 +91,7 @@ def run_mega_gate(inputs: dict[str, Any], outputs: dict[str, torch.Tensor | None
     kwargs = {**inputs, **overrides}
     x, weight = kwargs.pop('x'), kwargs.pop('weight')
     unmapped_topk_idx = kwargs.pop('unmapped_topk_idx', outputs['unmapped_topk_idx'])
-    return deep_gemm.bf16_mega_gate(
+    return weave_moe.bf16_mega_gate(
         x, weight, num_topk, use_shared_as_routed, num_shared_experts, ROUTED_SCALING_FACTOR, 0,
         scoring_func=scoring_func, unmapped_topk_idx=unmapped_topk_idx,
         out=(outputs['topk_idx'], outputs['topk_weights']), **kwargs)
@@ -100,7 +100,7 @@ def run_mega_gate(inputs: dict[str, Any], outputs: dict[str, torch.Tensor | None
 def run_reference_gemm(inputs: dict[str, Any]) -> torch.Tensor:
     logits = torch.empty(
         (inputs['x'].shape[0], inputs['weight'].shape[0]), dtype=torch.float32, device='cuda')
-    deep_gemm.cublaslt_gemm_nt(inputs['x'], inputs['weight'], logits)
+    weave_moe.cublaslt_gemm_nt(inputs['x'], inputs['weight'], logits)
     return logits
 
 
@@ -213,7 +213,7 @@ def bench_baseline_gate(inputs: dict[str, Any]) -> float:
                    ('mask', 'bias', 'image_bias', 'image_token_mask', 'to_physical_map', 'logical_count')}
 
     def run_baseline():
-        deep_gemm.cublaslt_gemm_nt(inputs['x'], inputs['weight'], logits)
+        weave_moe.cublaslt_gemm_nt(inputs['x'], inputs['weight'], logits)
         return moe_topk_gate(
             logits, NUM_TOPK, False, NUM_SHARED_EXPERTS, ROUTED_SCALING_FACTOR, 0,
             scoring_func='sqrtsoftplus', out=(outputs['topk_idx'], outputs['topk_weights']),
@@ -335,9 +335,9 @@ def test_mega_gate_api_contract() -> None:
 
     inputs = make_inputs(16, 4096, 256)
     outputs = make_outputs(inputs, with_unmapped_topk_idx=True)
-    deep_gemm.use_deterministic_algorithms(True)
+    weave_moe.use_deterministic_algorithms(True)
     try:
-        assert deep_gemm.get_bf16_mega_gate_config(16, 4096, 256, NUM_TOPK)['num_split_k'] == 1
+        assert weave_moe.get_bf16_mega_gate_config(16, 4096, 256, NUM_TOPK)['num_split_k'] == 1
         run_mega_gate(inputs, outputs, 'sqrtsoftplus')
         expected = {name: tensor.clone() for name, tensor in outputs.items()}
         for _ in range(100):
@@ -345,7 +345,7 @@ def test_mega_gate_api_contract() -> None:
             for name, tensor in outputs.items():
                 assert_bitwise_equal(tensor, expected[name], f'Deterministic invocation: {name}')
     finally:
-        deep_gemm.use_deterministic_algorithms(False)
+        weave_moe.use_deterministic_algorithms(False)
 
 
 if __name__ == '__main__':

@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include "kernel_runtime.hpp"
@@ -9,6 +10,7 @@
 namespace deep_gemm {
 
 class KernelRuntimeCache {
+    std::mutex mutex_;
     std::unordered_map<std::string, std::shared_ptr<KernelRuntime>> cache;
 
 public:
@@ -16,6 +18,7 @@ public:
     KernelRuntimeCache() = default;
 
     std::shared_ptr<KernelRuntime> get(const std::filesystem::path& dir_path) {
+        std::lock_guard<std::mutex> lock(mutex_);
         // Hit the runtime cache
         if (const auto iterator = cache.find(dir_path); iterator != cache.end())
             return iterator->second;

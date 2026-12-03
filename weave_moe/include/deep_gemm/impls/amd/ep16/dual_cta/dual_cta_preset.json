@@ -1,0 +1,308 @@
+{
+  "schema": "weave-ep16-dual-cta-preset/v1",
+  "arm": "dual_cta",
+  "label": "DUAL_CTA Path-B (160x256, 32 KiB dynamic LDS) + 3-Group G1<->G2 Interleaved Zero-Bubble Overlap + Private Cached Scratch Shadow (DUAL_CTA_XSHADOW) + 0-8/4-4/8-0",
+  "launch": {
+    "grid": 160,
+    "block": 256,
+    "dynamic_lds_bytes": 32768
+  },
+  "exact_dual_cta_base_flags": "-DV44_COMBINE=1 -DV44_FASTTOK=1 -DV44_QUIET=1 -DV44_SAFE_ST=2 -DV45_TAIL=1 -DV45_SCAT_CLAIM=16u -DV45_META=1 -DV45_STAGE=1 -DV45_PULL=2 -DV46_SP=1 -DV55_COALESCE_SCHED=1 -DV55_N1G=2 -DV55_N2G=8 -DV55_SWIZZLE=1 -DV55_NOSPEC_G2=1 -DV61_COMM=1 -DV61_G1_1X4=1 -DV61_G2_1X4=2 -DV54_S1_BYPASS_MALL=1 -DV60_L3_SMALL_RAW_SC1=0 -DGEMM1X4_G2_BN256=3 -DGEMM1X4_BN256_BM32=1 -DGEMM1X4_G1_BM32=3 -DGEMM1X4_G2_SWZ=1 -DGEMM1X4_G1_STEAL=1 -DGEMM1X4_BAR_MODE=1 -DGEMM1X4_G2_BN512=4 -DGEMM1X4_BN512_BM16=1 -DGEMM1X4_BN512_BM32=1 -DGEMM1X4_BN512_BM48=1 -DDUAL_CTA_HR1_8W=1 -DDUAL_CTA_R2X=1 -DDUAL_CTA_R2X_MERGE=1 -DDUAL_CTA_R2X_EARLY_EXIT=1 -DDUAL_CTA_R2X_NOPRE=1 -DDUAL_CTA_R2X_COMPACT=1 -DDUAL_CTA_PATHB=1 -DDUAL_CTA_R2X_44=1 -DV46_N08=0 -DV46_N44=16 -DDUAL_CTA_SCHED_DRAIN_G1=1 -DDUAL_CTA_R6_TAIL_ALL=1 -DDUAL_CTA_PATHB_DENSE_TAIL=0 -DDUAL_CTA_R6_SCAT_STEAL=1 -DDUAL_CTA_R6_SCAT_NOACQ=1 -DDUAL_CTA_R6_SCAT_RLX=1 -DDUAL_CTA_R6_NOACQ_G2DONE=1 -DDUAL_CTA_R6_SCHED=1 -DDUAL_CTA_R6_SCAT_MLP=1 -DDUAL_CTA_R6_HEAD_ACQ=1 -DDUAL_CTA_R6_HEAD_MLP=1 -DDUAL_CTA_R6_HEAD_PUB=1",
+  "exact_dual_cta_e3_flags": "-DDUAL_CTA_R8_SCHED=1 -DDUAL_CTA_R8_2WAVE=1 -DDUAL_CTA_R8_HYB=1 -DDUAL_CTA_R8_HYB_LO=4u -DDUAL_CTA_R8_FT=200u -DDUAL_CTA_E3_SC1_NOBW=1 -DDUAL_CTA_S1_ACQ=1 -DDUAL_CTA_E3_PRIO=1 -DDUAL_CTA_E3_HOIST=1 -DDUAL_CTA_E3_QUIET_HT=1 -DWEAVE_LOCAL_SCATTER_DEDUP=1",
+  "champion_knob_defaults": {
+    "WEAVE_CU_WAVE_SPLIT": "2",
+    "WEAVE_DISPATCH_ACTIVE_SMS": "0",
+    "WEAVE_SCATTER_ACTIVE_SMS": "0",
+    "WEAVE_SM0_STREAM_SCHED": "1",
+    "WEAVE_DISPATCH_WARPS": "8",
+    "WEAVE_SCATTER_WARPS": "4",
+    "WEAVE_REDUCE_WARPS": "0",
+    "WEAVE_V_HEAD": "25",
+    "WEAVE_READY_GROUP_SIZE": "16",
+    "WEAVE_SCATTER_OWNER": "1",
+    "WEAVE_COMBINE_SYNC_CHUNK": "4096",
+    "WEAVE_ADAPT_BM": "1",
+    "R2X_MBSET": "6",
+    "WEAVE_BLOCK_M_L1": "64",
+    "WEAVE_BLOCK_M_L2": "64",
+    "WEAVE_REG_PULL_BYTES": "8192",
+    "WEAVE_DEDUP_MODE": "1",
+    "WEAVE_SCATTER_STAGING": "0"
+  },
+  "expected_co": {
+    "fi0": {
+      "fi_level": 0,
+      "sha256": "9cb80c11e09a1783273c6aca6597bec9b3f622d177a0d7e513641e8675fe9ec6",
+      "bytes": 224408,
+      "strict_isa_gate": {
+        "vgpr_count": 256,
+        "sgpr_count": 106,
+        "vgpr_spill_count": 0,
+        "private_segment_fixed_size": 0,
+        "scratch_ops": 0,
+        "group_segment_fixed_size": 0,
+        "hi_lds_offsets_ge_32768": 0
+      }
+    },
+    "fi2": {
+      "fi_level": 2,
+      "sha256": "8ba834b19952f3048018d9ce66c3f97f38761a771546deff51e1af4c32337f10",
+      "bytes": 244888,
+      "strict_isa_gate": {
+        "vgpr_count": 256,
+        "sgpr_count": 106,
+        "vgpr_spill_count": 0,
+        "private_segment_fixed_size": 0,
+        "scratch_ops": 0,
+        "group_segment_fixed_size": 0,
+        "hi_lds_offsets_ge_32768": 0
+      }
+    }
+  },
+  "source_manifest": {
+    "../../scheduler/weave_knobs.cuh": {
+      "origin": "repo_shared",
+      "bytes_lf": 29424,
+      "sha256_lf": "d614559a72ba00054d42f11d7a671b10579c62f708b80a866d2ff06760532ee1"
+    },
+    "ep16/dual_cta/tree/include/dual_cta_8wave_dispatch.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 61137,
+      "sha256_lf": "43830f2e4d6ede372817cb55f81fe7e1904da14d815a4cc48ac00afbe4590e40"
+    },
+    "ep16/dual_cta/tree/include/dual_cta_gemm_bm64_8wave.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 20991,
+      "sha256_lf": "98940edf5eac1451f599bc7ff4267bf88bd5b3d7ada3c300376e6964969e5f41"
+    },
+    "ep16/dual_cta/tree/include/dual_cta_r2_8wave.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 23079,
+      "sha256_lf": "1b4a01b20073a0aedbd04a97976b0f74ce307d5fa2c9e8d7489d04d0c99e16a8"
+    },
+    "ep16/dual_cta/tree/include/dual_cta_r8.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 20869,
+      "sha256_lf": "649fe0892ff87b1337611ae76b452cd3daf9e5ee37025fac415033a152c5913f"
+    },
+    "ep16/dual_cta/tree/include/dual_cta_scatter_staging_3path.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 16658,
+      "sha256_lf": "5b7d33f91d0f998ee352c0da9757b37d2dc810feb8ec202f4e14c4bee5847121"
+    },
+    "ep16/dual_cta/tree/include/ep16_combine.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 22530,
+      "sha256_lf": "9067d1f86be331e43bbac77f5278f7d233190a8587b80ca15482a2c70da00a34"
+    },
+    "ep16/dual_cta/tree/include/ep16_fic2_lean.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 13836,
+      "sha256_lf": "da4f99b0854a75fcb190733ade1ee3e1c87240c3d6c600346dc30f28818cb57d"
+    },
+    "ep16/dual_cta/tree/include/ep16_transport.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 22171,
+      "sha256_lf": "20c834aece736ee1b2b744d25a11d755c49447871eaddb7565613a9f38bc4bf5"
+    },
+    "ep16/dual_cta/tree/include/fi_lite_hip.h": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 15840,
+      "sha256_lf": "0d0d8669860bfca0088886e3d6a02e1b8e6969be67a8dfdb0cdd58f71c00089a"
+    },
+    "ep16/dual_cta/tree/include/gemm_bk64_winner.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 173297,
+      "sha256_lf": "b20e2874e1b37a06fd4fb24ad16ee297d0c44548b4a72e4ae8629750ed5085fe"
+    },
+    "ep16/dual_cta/tree/include/gemm_s1_1x4.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 13217,
+      "sha256_lf": "b8f81893be5a52876bf6c756bf1d6848517b2ef0d98d44130a212c62116f46fb"
+    },
+    "ep16/dual_cta/tree/include/gemm_s2_bn256.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 19043,
+      "sha256_lf": "12f9267435c997cf5c25340c1b9b6652fc3ba2d20ee5cea5217e0a632d792e8d"
+    },
+    "ep16/dual_cta/tree/include/gemm_s2_bn384.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 11634,
+      "sha256_lf": "873fce901ab291d65ffb8d4b80a25a95d2c4ee600e361d467ad31fb3f6483951"
+    },
+    "ep16/dual_cta/tree/include/gemm_s2_bn512.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 12600,
+      "sha256_lf": "35a255f9762a3309b8af0c07de7a3224bdf13af6f320f667aece3df25fe15ebf"
+    },
+    "ep16/dual_cta/tree/include/hr1_args.h": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 618,
+      "sha256_lf": "42fd335a63a5742caf87cc766b8d2c08dba8bde1f25438fec34e14d25f90aaea"
+    },
+    "ep16/dual_cta/tree/include/hr1_gemm_8wave.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 37386,
+      "sha256_lf": "b20a26ce6935c7a5af46ed2bef12ca1f762b42090388326b5d25e94da28f0dc7"
+    },
+    "ep16/dual_cta/tree/include/rb43/v43_pf.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 1307,
+      "sha256_lf": "47d57ccc6f82e075c8c8c40f52f77190d4033eb4d005a50c31d018fd0d1b0282"
+    },
+    "ep16/dual_cta/tree/include/rb43/v43_util.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 2153,
+      "sha256_lf": "8bfdcd58e007226aee63004da9da0b4ff90105f8fbcf3cb2274ea53abdb073ab"
+    },
+    "ep16/dual_cta/tree/include/v41_dedup_overlap.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 66121,
+      "sha256_lf": "44defeb3a6f3ac33d045f127d99c71485e96dc11347f95041e0f8591d6f239db"
+    },
+    "ep16/dual_cta/tree/include/v44_cka.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 2377,
+      "sha256_lf": "588148ac029fa105d580e9ac37dd79e174c7142d2818dd3525845fd31c44231f"
+    },
+    "ep16/dual_cta/tree/include/v44_combine.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 35490,
+      "sha256_lf": "9ebb967e323dcbff98cd4580eef9b8e4fda36d59cfeb552dcbb360cd10c99043"
+    },
+    "ep16/dual_cta/tree/include/v44_safe_st.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 2334,
+      "sha256_lf": "e231961e9ea24ed16eeb0e7cc45ee38b583a2db87d85c77f548367fec44c3468"
+    },
+    "ep16/dual_cta/tree/include/v45_front.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 19471,
+      "sha256_lf": "7b1eddc4e7bad1597f966465808aaa2d34900921b610a78628d5fcb55d45c4ff"
+    },
+    "ep16/dual_cta/tree/include/v45_tail.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 26703,
+      "sha256_lf": "3e196e7d8a66376b83582bc5c26ff2fa36c123dbabbe005c331bd30c49bf7d03"
+    },
+    "ep16/dual_cta/tree/include/v46_run.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 160871,
+      "sha256_lf": "ccd9ea081fe28284ed52ade876d410b70f2e0a67bbf26a46d49358b7925f93b2"
+    },
+    "ep16/dual_cta/tree/include/v46_sp.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 46276,
+      "sha256_lf": "a10ee96e9069a5aa9639cee593f1da8c23386c4e30a13fc1bfeb3c905fbf7bf8"
+    },
+    "ep16/dual_cta/tree/include/v54_xcd.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 12138,
+      "sha256_lf": "99b0ee30f6a9a1c724092301b518dee198e841c87c1f477ff3a5146328f6912e"
+    },
+    "ep16/dual_cta/tree/include/v61_s2_pf2.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 11927,
+      "sha256_lf": "c0408e92f9d2f3474d5ffa4d04c95e24d913ccaac90f95d738b54bf307b6f259"
+    },
+    "ep16/dual_cta/tree/include/weave_comm_4wave_turbo.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 36046,
+      "sha256_lf": "eb19f85d03e2de4486f279e89c4a2313d6c3e21ffdd4711572a437b14403c410"
+    },
+    "ep16/dual_cta/tree/include/weave_ep16_knobs.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 10907,
+      "sha256_lf": "64ef0cd676f97f3e52fa52eb09ff0588178af496f6779fe1ed183930229801d1"
+    },
+    "ep16/dual_cta/tree/include/weave_gemm_400t_v6.hpp": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 53138,
+      "sha256_lf": "babb4b0c2ae1d989b7ccc802fe79d04dc6a096395cdec6ffaec73d80a49c7915"
+    },
+    "ep16/dual_cta/tree/megamoe_amd.hip": {
+      "origin": "dual_cta_tree",
+      "bytes_lf": 66581,
+      "sha256_lf": "7237bcfb105d660235b8791823be77a0793214b53b27ff9831b381cb6c8401ea"
+    },
+    "include/direct_gather_and_greedy_tiles.hpp": {
+      "origin": "amd_include_shared",
+      "bytes_lf": 27210,
+      "sha256_lf": "12923cb51fbe4a1162f0ea4cb5efddc0d98dceda91ed200dc4559de3a43e79b6"
+    },
+    "include/gda_mesh.hpp": {
+      "origin": "amd_include_shared",
+      "bytes_lf": 42295,
+      "sha256_lf": "c05e1bee0a0f5f4062cc939839d37b2d5dc273b404da21b9c8d4a74c1fe5b5d8"
+    },
+    "include/sub6_6models_generalize.hpp": {
+      "origin": "amd_include_shared",
+      "bytes_lf": 9867,
+      "sha256_lf": "ea34a1e89622b9b86a2d5e8823684a4b5281cb1d9acd3ca5608262faa0e5a0a2"
+    },
+    "include/v1262_subwave_barrier.hpp": {
+      "origin": "amd_include_shared",
+      "bytes_lf": 10208,
+      "sha256_lf": "d077c45b4abf8b1bfb8d6c67626a5ff59e2693265dd09b28ebcb9c56fe7ac5ed"
+    },
+    "include/weave_ck_512_configs.hpp": {
+      "origin": "amd_include_shared",
+      "bytes_lf": 5896,
+      "sha256_lf": "a09189ade65168f40e7f9f09afcb5052cc11eb51ccfdf1d3a17057739a92eb43"
+    },
+    "third_party_overlay/gemm2_configs_v1010_hip.hpp": {
+      "origin": "third_party_overlay",
+      "bytes_lf": 3766,
+      "sha256_lf": "e92aaf8e741ebb672a9a13695d61265a3d54bef9b464c9751297ff52c4ed6e62"
+    },
+    "third_party_overlay/m16_packet_support.hpp": {
+      "origin": "third_party_overlay",
+      "bytes_lf": 18459,
+      "sha256_lf": "ac20ceadc59ae8bc723f7d721ee768fa0c7195c78e6fb44383f23bee99b27e66"
+    },
+    "third_party_overlay/official_m16_m32_configs_v1262.hpp": {
+      "origin": "third_party_overlay",
+      "bytes_lf": 4047,
+      "sha256_lf": "0727e329e4b38f195df7cfe2ca2bf5164e920644409d24c1e98af21f430106c9"
+    },
+    "third_party_overlay/v1198_site_trace.hpp": {
+      "origin": "third_party_overlay",
+      "bytes_lf": 8864,
+      "sha256_lf": "495787a2b1aa36cf66ff955c5371e0c778880589ad477cf58da89211e03723d0"
+    },
+    "third_party_overlay/v956_stage1_body.hpp": {
+      "origin": "third_party_overlay",
+      "bytes_lf": 18794,
+      "sha256_lf": "7a4f5d4a214bcbe6f3dc33d4c59597ddcde98ca79a94bd7d9a38fa32afdbbb0f"
+    }
+  },
+  "external_includes": [
+    "algorithm",
+    "array",
+    "cerrno",
+    "ck/ck.hpp",
+    "ck/tensor_operation/gpu/device/impl/device_moe_gemm_blockscale.hpp",
+    "ck/tensor_operation/gpu/device/tensor_layout.hpp",
+    "ck/tensor_operation/gpu/element/element_wise_operation.hpp",
+    "ck/tensor_operation/gpu/element/unary_element_wise_operation.hpp",
+    "ck/utility/type_convert.hpp",
+    "cmath",
+    "cstdint",
+    "cstdio",
+    "cstdlib",
+    "cstring",
+    "gemm_moe_ck2stages_common_blockscale.cuh",
+    "hip/hip_fp16.h",
+    "hip/hip_runtime.h",
+    "infiniband/fic2dv.h",
+    "infiniband/verbs.h",
+    "iterator",
+    "map",
+    "mutex",
+    "stddef.h",
+    "stdint.h",
+    "string",
+    "type_traits",
+    "vector"
+  ]
+}

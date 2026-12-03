@@ -2,8 +2,8 @@ import pytest
 import random
 import torch
 
-import deep_gemm
-from deep_gemm.testing import get_arch_major, test_filter
+import weave_moe
+from weave_moe.testing import get_arch_major, test_filter
 from sm120_exercise import (
     exercise_sm120_bf16_native,
     exercise_sm120_grouped_bf16,
@@ -56,16 +56,16 @@ def test_sm120_bf16_native_graph_pdl():
 @test_filter(lambda: get_arch_major() == 12)
 def test_sm120_grouped_bf16_alignment():
     assert get_arch_major() == 12
-    old = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    old = weave_moe.get_mk_alignment_for_contiguous_layout()
     try:
         for expected, alignment in ((None, 128), (0, 32), (1, 32), (32, 32), (33, 64), (64, 64), (65, 128)):
-            actual = (deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout() if expected is None else
-                      deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout(expected))
+            actual = (weave_moe.get_theoretical_mk_alignment_for_contiguous_layout() if expected is None else
+                      weave_moe.get_theoretical_mk_alignment_for_contiguous_layout(expected))
             assert actual == alignment
-            deep_gemm.set_mk_alignment_for_contiguous_layout(actual)
-            assert deep_gemm.get_mk_alignment_for_contiguous_layout() == alignment
+            weave_moe.set_mk_alignment_for_contiguous_layout(actual)
+            assert weave_moe.get_mk_alignment_for_contiguous_layout() == alignment
     finally:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old)
 
 
 @test_filter(lambda: get_arch_major() == 12)
@@ -106,7 +106,7 @@ def test_sm120_grouped_bf16_empty():
     d = torch.empty((0, 17), device='cuda', dtype=torch.bfloat16)
     for psum in (False, True):
         metadata = torch.zeros(3 if psum else 0, device='cuda', dtype=torch.int32)
-        deep_gemm.m_grouped_bf16_gemm_nt_contiguous(a, b, d, metadata, use_psum_layout=psum,
+        weave_moe.m_grouped_bf16_gemm_nt_contiguous(a, b, d, metadata, use_psum_layout=psum,
                                                   ensure_zero_padding=True)
         assert d.numel() == 0
 
@@ -156,15 +156,15 @@ def test_sm120_k_grouped_bf16_descriptor_reuse(logical_ks, alias):
     expected = torch.stack(expected)
     a, b, initial = av.cuda(), bv.cuda(), cv.cuda()
     metadata = torch.tensor(host_ks, dtype=torch.int32, device='cuda')
-    old_sms = deep_gemm.get_num_sms()
-    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    old_sms = weave_moe.get_num_sms()
+    old_alignment = weave_moe.get_mk_alignment_for_contiguous_layout()
     try:
-        deep_gemm.set_num_sms(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(128)
+        weave_moe.set_num_sms(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
+        weave_moe.set_mk_alignment_for_contiguous_layout(128)
         first = None
         for _ in range(8):
             d = initial.clone()
-            deep_gemm.k_grouped_bf16_gemm_tn_contiguous(a, b, d, host_ks, metadata, d if alias else initial)
+            weave_moe.k_grouped_bf16_gemm_tn_contiguous(a, b, d, host_ks, metadata, d if alias else initial)
             actual = d.cpu()
             torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-4)
             if first is not None:
@@ -172,8 +172,8 @@ def test_sm120_k_grouped_bf16_descriptor_reuse(logical_ks, alias):
             first = actual
         torch.testing.assert_close(initial.cpu(), cv, rtol=0, atol=0)
     finally:
-        deep_gemm.set_num_sms(old_sms)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_num_sms(old_sms)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
 
 
 if __name__ == '__main__':
@@ -181,7 +181,7 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     test_sm120_bf16_native_layouts_alpha()
     test_sm120_bf16_native_strided_tails()

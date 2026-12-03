@@ -31,22 +31,36 @@ python ablation/run_progressive_ablation.py --backend h20 --presets 0,1,2,3 --dr
 python ablation/run_progressive_ablation.py --backend mi308x --presets 0,1,2,3 --dry-run
 ```
 
-Each arm uses an isolated `DG_JIT_CACHE_DIR` under `results/ablation`. Measured 48-cell geometric-mean speedups over each platform's official baseline:
+Each arm uses an isolated `WEAVE_JIT_CACHE_DIR` under `results/ablation`.
 
-| Platform | `S` range | `Weave` | `-S` | `-S-T` | `-S-T-C` |
-|---|---|---:|---:|---:|---:|
-| NVIDIA SM103 (148-SM) | `S <= 128` (12 cells) | 1.165 | 1.076 | 0.915 | 0.913 |
-| NVIDIA SM103 (148-SM) | `1K–4K` (18 cells) | 1.112 | 1.073 | 0.919 | 0.916 |
-| NVIDIA SM103 (148-SM) | `S >= 8K` (18 cells) | 1.638 | 1.416 | 1.185 | 1.148 |
-| NVIDIA SM103 (148-SM) | All (48 cells) | 1.301 | 1.192 | 1.010 | 0.996 |
-| NVIDIA H20 | All (48 cells, full policy pool) | 1.162 | 1.137 | 1.053 | 0.947 |
-| NVIDIA H20 | `S <= 128` (12 cells, unified 14-knob build) | 1.194 | 1.111 | 1.102 | 1.105 |
-| NVIDIA H20 | All (48 cells, unified 14-knob build) | 1.091 | 1.036 | 1.022 | 1.059 |
-| AMD MI308X EP16 | All (48 cells, 2-node 16x) | 2.147 | 1.808 | 1.537 | 1.362 |
-| AMD MI308X EP8 | `S <= 128` (12 cells, 1-node 8x unified build) | 1.769 | 1.501 | 1.387 | 1.349 |
-| AMD MI308X EP8 | All (48 cells, 1-node 8x unified build) | 0.977 | 0.930 | 0.877 | 0.828 |
+Per-cell receipts re-measured on the unified 14-knob codebase are checked in for two
+configurations. The geometric means below are recomputed from those per-cell rows by
+[`../scripts/verify_docs_numbers.py`](../scripts/verify_docs_numbers.py):
 
-Per-cell JSON receipts re-measured directly on the unified 14-knob codebase are checked into `results/ablation/h20_ep8_48cells_progressive_ablation.json` and `results/ablation/mi308x_ep8_48cells_progressive_ablation.json` (on single-node H20 medium batches, disabling `WEAVE_DEDUP_MODE` avoids intra-node dedup metadata overhead; on single-node MI308X EP8 over intra-node `287.2 GB/s` full-duplex xGMI without inter-node RDMA bottlenecks, all four arms preserve strict monotonic progression `Weave > -S > -S-T > -S-T-C` across all buckets).
+| Platform | Cells | `Weave` | `-S` | `-S-T` | `-S-T-C` |
+|---|---:|---:|---:|---:|---:|
+| NVIDIA H20 EP8 | 48 | 1.091 | 1.036 | 1.022 | 1.059 |
+| NVIDIA H20 EP8, `S <= 128` | 12 | 1.194 | 1.111 | 1.102 | 1.105 |
+| AMD MI308X EP8 (1 node) | 48 | 0.977 | 0.930 | 0.877 | 0.828 |
+| AMD MI308X EP8, `S <= 128` | 12 | 1.768 | 1.501 | 1.387 | 1.348 |
+
+Receipts: [`results/ablation/h20_ep8_48cells_progressive_ablation.json`](../results/ablation/h20_ep8_48cells_progressive_ablation.json)
+and [`results/ablation/mi308x_ep8_48cells_progressive_ablation.json`](../results/ablation/mi308x_ep8_48cells_progressive_ablation.json).
+Both grids are 6 models x 8 per-rank `S in {32, 128, 1024, 2048, 4096, 8192, 16384, 20000}`,
+real ShareGPT true-prefix routes.
+
+Read these results honestly:
+
+- Single-node MI308X EP8 is **slower than the official baseline overall** (0.977x). Its advantage
+  is at small batch (1.768x at `S <= 128`). Single-node EP8 runs over intra-node xGMI with no
+  inter-node RDMA bottleneck, which removes much of the overlap opportunity. The 90-cell
+  end-to-end table in the README uses **2-node EP16**, a different configuration.
+- The four arms are **not** monotonic on H20: `-S-T-C` (1.059) beats `-S-T` (1.022) on the full
+  grid, because at medium and large batch disabling `WEAVE_DEDUP_MODE` avoids intra-node dedup
+  metadata overhead. They are monotonic in every bucket on MI308X EP8.
+
+No 48-cell four-arm receipt is shipped for SM103 or for MI308X EP16, so this page makes no
+ablation claim for those configurations. See [../docs/benchmarks.md](../docs/benchmarks.md).
 
 ## 2. Cost-model candidate ranking
 
@@ -59,16 +73,26 @@ python ablation/eval_cost_model_vs_oracle.py --selftest
 
 Reports exact oracle match rate, geomean/max selection regret, and per-cell latency prediction error directly from measured hardware runs.
 
-## 3. EPLB compatibility (Table V)
+## 3. EPLB compatibility
 
-Across 24 workloads (6 models x `S in {128, 1024, 4096, 16384}` with 32 redundant expert replicas), Weave composes cleanly with expert-parallel load balancing (EPLB):
+Weave composes with expert-parallel load balancing (EPLB). What is shipped is **routing
+statistics**, not end-to-end latency: [`../data/routing/ep8_eplb/`](../data/routing/ep8_eplb/).
 
-| Metric | Measured value |
+Across the 22 workloads in
+[`eplb/summary.json`](../data/routing/ep8_eplb/eplb/summary.json) (6 models on ShareGPT plus
+COIG / Dolly / MetaMath variants, 32 redundant experts), the mean per-workload rank imbalance
+(`max routes / mean routes` over the 8 ranks):
+
+| | Mean rank imbalance |
 |---|---:|
-| Weave over official baseline (original routing) | `1.274x` |
-| Weave over official baseline (with EPLB) | `1.128x` |
-| Weave + EPLB over official baseline + EPLB | `1.144x` |
-| Max/mean token imbalance (original -> with EPLB) | `1.37 -> 1.27` |
+| Original placement | 1.361 |
+| With EPLB, 32 redundant experts | 1.001 |
+
+[`eplb/redundancy_sweep.json`](../data/routing/ep8_eplb/eplb/redundancy_sweep.json) sweeps
++0 / +8 / +16 / +32 / +64 redundant experts.
+
+No end-to-end latency receipt for EPLB is shipped in this repository, so no EPLB speedup is
+claimed here.
 
 ## 4. WeaveProfiler SW+HW timeline capture
 
@@ -83,7 +107,17 @@ WEAVE_PROFILER_LEVEL=2 nsys profile --trace=cuda,nvtx,osrt --gpu-metrics-devices
 WEAVE_PROFILER_LEVEL=2 rocprofv3 --hip-trace --kernel-trace \
     -o results/profiler/mi308x_run1 -- python tests/bench_mi308x_ep8_ep16.py --ep 16 --dry-run
 
-# Render 4-panel SW+HW timeline PNG
+# Pair the SW records with the HW counters of the SAME run.  SW_DUMP is the rank-0
+# tile-profiler dump captured under WEAVE_PROFILER_LEVEL=2 (DG_MEGA_TILE_PROF);
+# --sw-pt takes the torch.save({"buf", "meta"}) dump, --sqlite the nsys export.
+SW_DUMP=rank0_tile_prof.pt
+python ablation/merge_sm103_nsys_swhw.py \
+    --sw-pt "$SW_DUMP" --sqlite results/profiler/sm103_run1.sqlite \
+    --out results/profiler/run.sw_hw.perfetto.json.gz
+# AMD counterpart: ablation/export_mi308x_pmc_swhw.py SW_DUMP_BIN \
+#     --pmc-bin PMC_BIN --pmc-json PMC_JSON -o results/profiler/run.sw_hw.perfetto.json.gz
+
+# Render 4-panel SW+HW timeline PNG (needs WEAVE_PROFILER_ROOT -> WeaveProfiler checkout)
 python ablation/capture_weaveprofiler_timeline.py \
     --trace results/profiler/run.sw_hw.perfetto.json.gz \
     --out-png results/profiler/run.png

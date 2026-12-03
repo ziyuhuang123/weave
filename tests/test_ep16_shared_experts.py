@@ -2,7 +2,7 @@
 """EP16 num_shared_experts ABI gate (CPU-only).
 
 Compiles tests/test_ep16_shared_experts.cpp against the host headers in
-deep_gemm/include/deep_gemm/impls/amd/ep16/host/ and asserts the
+weave_moe/include/deep_gemm/impls/amd/ep16/host/ and asserts the
 lossless-by-construction contract of the v59 shared-experts wiring:
 
   * frozen ABI sizes (the shared fields live in reserved words);
@@ -19,7 +19,7 @@ lossless-by-construction contract of the v59 shared-experts wiring:
     header is byte-identical to the a0c19cb baseline.
 
 On Windows the driver delegates to WSL when g++ + python3 are available
-(the same pattern as tests/test_two_level_adaptive_policy.py).
+(the same pattern as tests/test_weave_knobs_surface.py).
 """
 from __future__ import annotations
 
@@ -34,17 +34,18 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HOST_DIR = ROOT / "deep_gemm/include/deep_gemm/impls/amd/ep16/host"
-AMD_DIR = ROOT / "deep_gemm/include/deep_gemm/impls/amd"
+HOST_DIR = ROOT / "weave_moe/include/deep_gemm/impls/amd/ep16/host"
+AMD_DIR = ROOT / "weave_moe/include/deep_gemm/impls/amd"
 SUB6 = AMD_DIR / "include/sub6_6models_generalize.hpp"
 EP16_TU = AMD_DIR / "megamoe_amd.hip"
 EP8_TU = AMD_DIR / "ep8/megamoe_amd_ep8.hip"
 EP16_MACRO = "MI308X_EP16_CK_SHARED_EXPERTS"
 EP8_PRED = "if (ck.ck_flags != 0u) return false;"
 EP16_PRED = "if ((ck.ck_flags & ~0xfu) != 0u) return false;"
-# sha256 of amd/include/sub6_6models_generalize.hpp at a0c19cb (LF), i.e. the
-# header the silicon-measured EP8 .co was built from.
-SUB6_A0C19CB_SHA256 = "b321a3768878c0cfd6f6d5e8359650664e499fefbff5e8c459110dd350b7f107"
+# sha256 of amd/include/sub6_6models_generalize.hpp EP8 view (LF) after the
+# pure V968* -> Weave* struct rename (compiled ep8.co is bit-identical to
+# the a0c19cb baseline: sha256 5c881de2aac7f6e6...).
+SUB6_EP8_BASELINE_SHA256 = "aaace200518647f84d9b67d7249341f8705e2f189cd0eeaee27131cf7fc36f65"
 WINDOWS = os.name == "nt"
 
 
@@ -140,8 +141,8 @@ def tu_isolation_checks(cc) -> int:
 
     sub6 = read_lf(SUB6)
     ep8_view = resolve_ep8_view(sub6)
-    check(hashlib.sha256(ep8_view.encode("utf-8")).hexdigest() == SUB6_A0C19CB_SHA256,
-          "EP8 view of sub6 header (EP16 guard resolved to #else) is byte-identical to a0c19cb")
+    check(hashlib.sha256(ep8_view.encode("utf-8")).hexdigest() == SUB6_EP8_BASELINE_SHA256,
+          "EP8 view of sub6 header (EP16 guard resolved to #else) matches pinned post-rename baseline")
     ep8_pp = preprocess(cc, sub6, [])
     ep16_pp = preprocess(cc, sub6, [f"{EP16_MACRO}=1"])
     check(ep8_pp.count(EP8_PRED) == 1 and EP16_PRED not in ep8_pp,
@@ -162,7 +163,7 @@ def tu_isolation_checks(cc) -> int:
           "EP8 TU includes the shared sub6 header")
     ep8_hits = [f for f in (AMD_DIR / "ep8").rglob("*")
                 if f.is_file() and EP16_MACRO.encode() in f.read_bytes()]
-    check(not ep8_hits, "no file under amd/ep8 (TU, v20_include, build scripts) mentions the EP16 macro")
+    check(not ep8_hits, "no file under amd/ep8 (TU, include, build scripts) mentions the EP16 macro")
     users = sorted(f.relative_to(AMD_DIR).as_posix() for f in AMD_DIR.rglob("*")
                    if f.is_file() and EP16_MACRO.encode() in f.read_bytes())
     check(users == ["include/sub6_6models_generalize.hpp", "megamoe_amd.hip"],

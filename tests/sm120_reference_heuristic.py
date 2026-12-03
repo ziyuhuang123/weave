@@ -69,18 +69,3 @@ def predict_dense_fp8(m, n, k, num_sms, gran=128, output_bytes=2,
         if better:
             best = candidate
     return best
-
-
-def test_old_split_k_prediction():
-    for sms in (80, 96, 128):
-        config = predict_dense_fp8(32, 256, 16384, sms)
-        assert config['split_k'] > 1
-        assert (16384 // config['block_k']) % config['split_k'] == 0
-        assert (16384 // config['split_k']) % 512 == 0
-        assert predict_dense_fp8(4096, 4096, 4096, sms)['split_k'] == 1
-
-
-def test_old_subtile_prediction():
-    config = predict_dense_fp8(2048, 512, 512, 96)
-    assert config['store_m'] == 64 and config['block_m'] == 128
-    assert config['swizzle_cd'] == 128

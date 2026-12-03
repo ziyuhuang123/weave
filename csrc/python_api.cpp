@@ -11,11 +11,13 @@
 #include "apis/gemm.hpp"
 #include "apis/layout.hpp"
 #include "apis/locality_domain.hpp"
+#include "apis/weave_knobs.hpp"
+#include "apis/routing_features.hpp"
 #include "apis/mega_moe.hpp"
 #include "apis/sm90_mega.hpp"
 #include "apis/mega_mhc.hpp"
 #include "apis/mega_gate.hpp"
-#include "apis/weave_knobs.hpp"
+#include "v2/register.hpp"
 
 #ifndef TORCH_EXTENSION_NAME
 #define TORCH_EXTENSION_NAME _C
@@ -23,7 +25,7 @@
 
 // ReSharper disable once CppParameterMayBeConstPtrOrRef
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.doc() = "DeepGEMM C++ library";
+    m.doc() = "Weave MoE C++ library";
 
     // Register JIT objects
     deep_jit::register_python_api(m, deep_gemm::jit);
@@ -39,9 +41,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_gemm::gemm::register_apis(m);
     deep_gemm::layout::register_apis(m);
     deep_gemm::locality_domain::register_apis(m);
+    deep_gemm::weave_api::register_apis(m);
+    deep_gemm::routing_features::register_apis(m);
     deep_gemm::mega::register_apis(m);
     deep_gemm::mega::register_sm90_apis(m);
     deep_gemm::mega_mhc::register_apis(m);
     deep_gemm::mega_gate::register_apis(m);
-    deep_gemm::weave_api::register_apis(m);
+
+    // Upstream MegaMoE base (`WEAVE_KERNEL_BASE=v2`), compiled in its own TU.
+    deep_gemm::v2::register_apis(m);
 }

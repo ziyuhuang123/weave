@@ -108,6 +108,9 @@ struct MegaMoEConfig {
 static MmaKind parse_mma_kind(const std::string& mma_type_str) {
     if (mma_type_str == "bf16xbf16")
         return MmaKind::BF16;
+    // The legacy SM10x "fp8xfp8" spelling (FP8-E4M3 weights) reaches here from
+    // fp8_fp4_mega_moe, but that weight path hangs on device, so keep rejecting
+    // it loudly instead of launching it.
     DG_HOST_ASSERT(mma_type_str == "fp8xfp4");
     return MmaKind::MXFP8FP4;
 }
@@ -120,17 +123,18 @@ static bool is_mma_with_sf(const MmaKind& mma_kind) {
     return mma_kind == MmaKind::MXFP8FP4;
 }
 
-static bool is_d3_opt_enabled(const MmaKind& mma_kind) {
+static bool is_d3_opt_enabled(const MmaKind& mma_kind,
+                              const WeaveLaunchConfig& cfg = WeaveLaunchConfig::startup_env()) {
     if (mma_kind != MmaKind::MXFP8FP4)
         return false;
-    return get_weave_env<int>("WEAVE_ENABLE_BLOCK_TUNING", "DG_ISOLATED_D3_OPT", nullptr, 0) != 0 or
-           get_weave_env<int>("WEAVE_BLOCK_M", "DG_TUNE_D3_BM", "DG_D3_BM", 0) > 0 or
-           get_weave_env<int>("WEAVE_BLOCK_N", "DG_TUNE_D3_BN", "DG_D3_BN", 0) > 0 or
-           get_weave_env<int>("WEAVE_BLOCK_K", "DG_TUNE_D3_BK", "DG_D3_BK", 0) > 0 or
-           get_weave_env<int>("WEAVE_STORE_BLOCK_M", "DG_TUNE_D3_STORE_M", "DG_D3_STORE_M", 0) > 0 or
-           get_weave_env<int>("WEAVE_DYN_EPILOGUE", "DG_TUNE_D3_DYN_EPI", "DG_D3_DYN_EPI", 0) > 0 or
-           get_weave_env<int>("WEAVE_DYN_TMA_A", "DG_TUNE_D3_DYN_TMA_A", "DG_D3_DYN_TMA_A", 0) > 0 or
-           get_weave_env<int>("WEAVE_OVERLAP_EXPERT_SMEM", "DG_TUNE_D3_OVERLAP_SMEM", "DG_D3_OVERLAP_EXPERT_SMEM", 0) > 0;
+    return cfg.get<int>("WEAVE_ENABLE_BLOCK_TUNING", "DG_ISOLATED_D3_OPT", nullptr, 0) != 0 or
+           cfg.get<int>("WEAVE_BLOCK_M", "DG_TUNE_D3_BM", "DG_D3_BM", 0) > 0 or
+           cfg.get<int>("WEAVE_BLOCK_N", "DG_TUNE_D3_BN", "DG_D3_BN", 0) > 0 or
+           cfg.get<int>("WEAVE_BLOCK_K", "DG_TUNE_D3_BK", "DG_D3_BK", 0) > 0 or
+           cfg.get<int>("WEAVE_STORE_BLOCK_M", "DG_TUNE_D3_STORE_M", "DG_D3_STORE_M", 0) > 0 or
+           cfg.get<int>("WEAVE_DYN_EPILOGUE", "DG_TUNE_D3_DYN_EPI", "DG_D3_DYN_EPI", 0) > 0 or
+           cfg.get<int>("WEAVE_DYN_TMA_A", "DG_TUNE_D3_DYN_TMA_A", "DG_D3_DYN_TMA_A", 0) > 0 or
+           cfg.get<int>("WEAVE_OVERLAP_EXPERT_SMEM", "DG_TUNE_D3_OVERLAP_SMEM", "DG_D3_OVERLAP_EXPERT_SMEM", 0) > 0;
 }
 
 static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
@@ -139,8 +143,9 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     const int& num_tokens,
     const MmaKind& mma_kind,
     const int& hidden = 0,
-    const int& intermediate_hidden = 0) {
-    const bool d3_opt = is_d3_opt_enabled(mma_kind);
+    const int& intermediate_hidden = 0,
+    const WeaveLaunchConfig& cfg = WeaveLaunchConfig::startup_env()) {
+    const bool d3_opt = is_d3_opt_enabled(mma_kind, cfg);
 
     auto [cluster_size, block_m, store_block_m_l1, block_k, num_epilogue_warpgroups] = [&]() -> std::tuple<int, int, int, int, int> {
         const float num_expected_tokens_per_expert = static_cast<float>(num_tokens) * num_ranks * num_topk / num_experts;
@@ -169,11 +174,11 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
                     return {2, 80, 8, 128, 2};
                 return {2, 96, 16, 128, 2};
             } else if (num_expected_tokens_per_expert <= 96.5) {
-                // Verified SM103 auto tier (results/sm103_ep4_prior_verified.json):
-                // BM=80 with 8/8 epilogue stores (arm B8, 710.53 us = 1.2405x vs
-                // BM=240 and 1.054x vs BM=128) beats BM=96/16/8 (B6, 716.67 us)
-                // on the EP4 fine-grained-D6 sweep, so the pure 21-knob default
-                // picks it directly; 96 stays the BF16 fallback.
+                // Verified SM103 auto tier: BM=80 with 8/8 epilogue stores
+                // (710.53 us = 1.2405x vs BM=240 and 1.054x vs BM=128) beats
+                // BM=96/16/8 (716.67 us) on the 4x SM103 EP4 fine-grained-D6
+                // sweep, so the public WEAVE_* default picks it directly; 96
+                // stays the BF16 fallback.
                 // An 80-row tile only covers <= 80 rows in one block; between 80
                 // and 96 covered rows most experts need two blocks, i.e. two
                 // full weight reloads (cost ~ blocks * (128 + BM) rows: 2 * 208
@@ -218,10 +223,10 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     }();
     block_k /= get_num_mma_elem_bytes(mma_kind);
 
-    block_m = get_weave_env<int>("WEAVE_BLOCK_M", "DG_MEGA_BLOCK_M", nullptr, block_m);
-    store_block_m_l1 = get_weave_env<int>("WEAVE_STORE_BLOCK_M", "DG_MEGA_STORE_BLOCK_M", nullptr, store_block_m_l1);
-    block_k = get_weave_env<int>("WEAVE_BLOCK_K", "DG_MEGA_BLOCK_K", nullptr, block_k);
-    num_epilogue_warpgroups = get_weave_env<int>("WEAVE_EPILOGUE_WARPGROUPS", "DG_MEGA_EPILOGUE_WARPGROUPS", nullptr, num_epilogue_warpgroups);
+    block_m = cfg.get<int>("WEAVE_BLOCK_M", "DG_MEGA_BLOCK_M", nullptr, block_m);
+    store_block_m_l1 = cfg.get<int>("WEAVE_STORE_BLOCK_M", "DG_MEGA_STORE_BLOCK_M", nullptr, store_block_m_l1);
+    block_k = cfg.get<int>("WEAVE_BLOCK_K", "DG_MEGA_BLOCK_K", nullptr, block_k);
+    num_epilogue_warpgroups = cfg.get<int>("WEAVE_EPILOGUE_WARPGROUPS", "DG_MEGA_EPILOGUE_WARPGROUPS", nullptr, num_epilogue_warpgroups);
 
     // Asymmetric L1/L2 store split for FP8xFP4:
     //   - BM=80 (8/8) & BM=96 (16/8) unlock 8 TMA stages on SM103;
@@ -229,11 +234,11 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     int store_block_m_l2 = ((block_m == 80 or block_m == 96 or block_m == 240) and
                             mma_kind == MmaKind::MXFP8FP4) ? 8 : store_block_m_l1;
 
-    const int d3_bm = get_weave_env<int>("WEAVE_BLOCK_M", "DG_TUNE_D3_BM", "DG_D3_BM", 0);
-    const int d3_store_m = get_weave_env<int>("WEAVE_STORE_BLOCK_M", "DG_TUNE_D3_STORE_M", "DG_D3_STORE_M", 0);
-    const int d3_store_m_l2 = get_weave_env<int>("WEAVE_STORE_BLOCK_M_L2", "DG_TUNE_D3_STORE_M_L2", "DG_D3_STORE_M_L2", 0);
-    const int d3_bk = get_weave_env<int>("WEAVE_BLOCK_K", "DG_TUNE_D3_BK", "DG_D3_BK", 0);
-    const int d3_epi_wg = get_weave_env<int>("WEAVE_EPILOGUE_WARPGROUPS", "DG_TUNE_D3_EPI_WG", "DG_D3_EPI_WG", 0);
+    const int d3_bm = cfg.get<int>("WEAVE_BLOCK_M", "DG_TUNE_D3_BM", "DG_D3_BM", 0);
+    const int d3_store_m = cfg.get<int>("WEAVE_STORE_BLOCK_M", "DG_TUNE_D3_STORE_M", "DG_D3_STORE_M", 0);
+    const int d3_store_m_l2 = cfg.get<int>("WEAVE_STORE_BLOCK_M_L2", "DG_TUNE_D3_STORE_M_L2", "DG_D3_STORE_M_L2", 0);
+    const int d3_bk = cfg.get<int>("WEAVE_BLOCK_K", "DG_TUNE_D3_BK", "DG_D3_BK", 0);
+    const int d3_epi_wg = cfg.get<int>("WEAVE_EPILOGUE_WARPGROUPS", "DG_TUNE_D3_EPI_WG", "DG_D3_EPI_WG", 0);
     if (d3_bm > 0) block_m = d3_bm;
     if (d3_epi_wg > 0) num_epilogue_warpgroups = d3_epi_wg;
     if (d3_store_m > 0) {
@@ -258,7 +263,7 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     if (d3_bk > 0) block_k = d3_bk;
 
     // Axis 2 (D2): Modes 1..8 use 2 epilogue warpgroups (8E = 256 threads); Modes 11..15 keep default
-    const int d2_mode = get_weave_env<int>("WEAVE_WARP_SPLIT_MODE", "DG_TUNE_D2_MODE", "DG_ISOLATED_D2_MODE", 0);
+    const int d2_mode = cfg.get<int>("WEAVE_WARP_SPLIT_MODE", "DG_TUNE_D2_MODE", "DG_ISOLATED_D2_MODE", 0);
     if (1 <= d2_mode and d2_mode <= 8) {
         num_epilogue_warpgroups = 2;
         if (store_block_m_l1 * num_epilogue_warpgroups > block_m)
@@ -284,24 +289,20 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int& num_dispatch_warps, const int& num_epilogue_warps,
     const MmaKind& mma_kind,
     const weave::WeaveKnobs& knobs,
-    const MegaMoECodegen& codegen = MegaMoECodegen{}) {
+    const MegaMoECodegen& codegen = MegaMoECodegen{},
+    const WeaveLaunchConfig& cfg = WeaveLaunchConfig::startup_env()) {
     constexpr int kSmemAlignment = 1024;
     const int num_mma_elem_bytes = get_num_mma_elem_bytes(mma_kind);
 
-    // Mirrors the JIT codegen default (WEAVE_ACCUM_STAGES -> 2): the kernel sizes
-    // tmem_full/empty_barriers from that emitted value (clamped by TMEM capacity,
-    // which still keeps 2 stages for the overlapped BM=256 layout), so planning 1
-    // stage at BM=256 (e.g. the WEAVE_ADAPT_BM pow2 envelope at S_rank=2048)
-    // under-allocated the SharedStorage by 2 barriers = 16 B.
     const int default_accum_stages = 2;
-    const int num_epilogue_stages = get_weave_env<int>("WEAVE_ACCUM_STAGES", "DG_D3_ACCUM_STAGES", "DG_MEGA_ACCUM_STAGES", default_accum_stages);
+    const int num_epilogue_stages = cfg.get<int>("WEAVE_ACCUM_STAGES", "DG_D3_ACCUM_STAGES", "DG_MEGA_ACCUM_STAGES", default_accum_stages);
     DG_HOST_ASSERT(1 <= num_epilogue_stages and num_epilogue_stages <= 4);
-    const int num_tma_store_stages = get_weave_env<int>("WEAVE_TMA_STORE_STAGES", "DG_D3_TMA_STORE_STAGES", "DG_MEGA_TMA_STORE_STAGES", 2);
+    const int num_tma_store_stages = cfg.get<int>("WEAVE_TMA_STORE_STAGES", "DG_D3_TMA_STORE_STAGES", "DG_MEGA_TMA_STORE_STAGES", 2);
     DG_HOST_ASSERT(1 <= num_tma_store_stages and num_tma_store_stages <= 8);
-    const int kNumScheduleStages = get_weave_env<int>("WEAVE_SCHED_STAGES", "DG_TUNE_D3_SCHED_STAGES", "DG_D3_SCHED_STAGES", 2);
+    const int kNumScheduleStages = cfg.get<int>("WEAVE_SCHED_STAGES", "DG_TUNE_D3_SCHED_STAGES", "DG_D3_SCHED_STAGES", 2);
 
-    const int d2_mode = get_weave_env<int>("WEAVE_WARP_SPLIT_MODE", "DG_TUNE_D2_MODE", "DG_ISOLATED_D2_MODE", 0);
-    const int d2_reg_pull_bytes = get_weave_env<int>("WEAVE_REG_PULL_BYTES", "DG_TUNE_D2_REG_PULL_BYTES", "DG_ISOLATED_D2_REG_PULL_BYTES", 0);
+    const int d2_mode = cfg.get<int>("WEAVE_WARP_SPLIT_MODE", "DG_TUNE_D2_MODE", "DG_ISOLATED_D2_MODE", 0);
+    const int d2_reg_pull_bytes = cfg.get<int>("WEAVE_REG_PULL_BYTES", "DG_TUNE_D2_REG_PULL_BYTES", "DG_ISOLATED_D2_REG_PULL_BYTES", 0);
     const bool d2_all_reg_pull = is_mma_with_sf(mma_kind) and (d2_reg_pull_bytes > 0);
     const bool d2_split_hybrid = is_mma_with_sf(mma_kind) and (not d2_all_reg_pull) and
         ((5 <= d2_mode and d2_mode <= 8) or d2_mode == 14);
@@ -310,7 +311,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int num_dispatch_barrier_slots =
         d2_all_reg_pull ? 1 : num_tma_dispatch_warps;
 
-    const int d3_overlap_smem = get_weave_env<int>("WEAVE_OVERLAP_EXPERT_SMEM", "DG_TUNE_D3_OVERLAP_SMEM", "DG_D3_OVERLAP_EXPERT_SMEM", 0);
+    const int d3_overlap_smem = cfg.get<int>("WEAVE_OVERLAP_EXPERT_SMEM", "DG_TUNE_D3_OVERLAP_SMEM", "DG_D3_OVERLAP_EXPERT_SMEM", 0);
     // D7 terms follow the resolved executor (owner/staging/local-dedup knobs or an
     // explicit WEAVE_SCATTER_MODE), exactly as the kernel's SharedStorage does.
     const int d7_smem_alias = codegen.d7_smem_alias;
@@ -361,7 +362,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     // The kernel compiles its CTA-0 PolicyDecision block iff WEAVE_RUNTIME_POLICY
     // (explicit sm0_stream_sched, reduce_warps, or WEAVE_CTA0_ENABLE=1); plan
     // SMEM from weave_knobs::runtime_policy_enabled(knobs) so host and device match.
-    const int smem_weave_policy = weave_knobs::runtime_policy_enabled(knobs)
+    const int smem_weave_policy = weave_knobs::runtime_policy_enabled(knobs, cfg)
         ? align(static_cast<int>(sizeof(weave::PolicyDecision)) + 5 * static_cast<int>(sizeof(uint32_t)), 16)
         : 0;
     const int smem_tmem_ptr = 4 + smem_d2_meta + smem_d7_meta;
@@ -380,16 +381,16 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
 
     const int max_num_stages = (smem_capacity - smem_fixed) / smem_size_per_stage;
     DG_HOST_ASSERT(max_num_stages >= 2);
-    const int d3_stages = get_weave_env<int>("WEAVE_GEMM_STAGES", "DG_TUNE_D3_STAGES", "DG_D3_STAGES", 0);
+    const int d3_stages = cfg.get<int>("WEAVE_GEMM_STAGES", "DG_TUNE_D3_STAGES", "DG_D3_STAGES", 0);
     // WEAVE_GEMM1_CONFIG / WEAVE_GEMM2_CONFIG STAGES field (launch-wide, both
     // tuples must agree); clamped to the largest legal count like WEAVE_GEMM_STAGES.
-    const int tuple_stages1 = weave_knobs::gemm1_config_env().stages;
-    const int tuple_stages2 = weave_knobs::gemm2_config_env().stages;
+    const int tuple_stages1 = weave_knobs::gemm1_config_cfg(cfg).stages;
+    const int tuple_stages2 = weave_knobs::gemm2_config_cfg(cfg).stages;
     DG_HOST_ASSERT(tuple_stages1 == 0 or tuple_stages2 == 0 or tuple_stages1 == tuple_stages2);
     const int tuple_stages = tuple_stages1 != 0 ? tuple_stages1 : tuple_stages2;
     const int num_stages = (d3_stages > 0) ? std::min(d3_stages, max_num_stages) :
         (tuple_stages > 0) ? std::min(tuple_stages, max_num_stages) :
-        get_weave_env<int>("WEAVE_GEMM_STAGES", "DG_MEGA_STAGES", nullptr, max_num_stages);
+        cfg.get<int>("WEAVE_GEMM_STAGES", "DG_MEGA_STAGES", nullptr, max_num_stages);
     DG_HOST_ASSERT(num_stages >= 2);
     DG_HOST_ASSERT(smem_fixed + num_stages * smem_size_per_stage <= smem_capacity);
 
@@ -403,13 +404,14 @@ static MegaMoEConfig get_mega_moe_config(
     const int& num_ring_tokens,
     const int& num_sf_ring_tokens,
     const MmaKind& mma_kind,
-    const int& num_shared_experts = 0) {
+    const int& num_shared_experts = 0,
+    const WeaveLaunchConfig& cfg = WeaveLaunchConfig::startup_env()) {
 
     auto [cluster_size, block_m_auto, store_block_m_l1_auto, store_block_m_l2_auto,
           block_k, num_epilogue_threads] =
         get_block_config_for_mega_moe(
             num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-            num_tokens, mma_kind, hidden, intermediate_hidden);
+            num_tokens, mma_kind, hidden, intermediate_hidden, cfg);
     int block_m = block_m_auto;
     int store_block_m_l1 = store_block_m_l1_auto;
     int store_block_m_l2 = store_block_m_l2_auto;
@@ -417,7 +419,7 @@ static MegaMoEConfig get_mega_moe_config(
     const auto arch = weave::HardwareArch::B300_SM100;
     const auto precision = mma_kind == MmaKind::BF16
         ? weave::PrecisionMode::BF16 : weave::PrecisionMode::FP8xFP4;
-    auto knobs = weave_knobs::from_env(arch, precision);
+    auto knobs = weave_knobs::from_config(arch, precision, cfg);
 
     // ---- WEAVE_ADAPT_GEMM_CONFIG / WEAVE_GEMM1_CONFIG / WEAVE_GEMM2_CONFIG ----
     // The whole GEMM config tuple (BM, BN, BK, store_BM_L1, store_BM_L2, smem
@@ -443,9 +445,9 @@ static MegaMoEConfig get_mega_moe_config(
     //     different store heights (e.g. 96:16 / 96:8) are a clean asymmetric
     //     single-envelope build; different BMs keep the legacy decoupled
     //     max(L1, L2) envelope.
-    const int adapt_gemm_config = weave_knobs::adapt_gemm_config_env();
-    const auto gemm1_cfg = weave_knobs::gemm1_config_env();
-    const auto gemm2_cfg = weave_knobs::gemm2_config_env();
+    const int adapt_gemm_config = weave_knobs::adapt_gemm_config_cfg(cfg);
+    const auto gemm1_cfg = weave_knobs::gemm1_config_cfg(cfg);
+    const auto gemm2_cfg = weave_knobs::gemm2_config_cfg(cfg);
     const bool fixed_gemm_tuple = adapt_gemm_config == 0 and not gemm1_cfg.set and not gemm2_cfg.set;
     const auto tuple_field = [](const int a, const int b, const char* what) {
         if (a != 0 and b != 0 and a != b) {
@@ -456,8 +458,8 @@ static MegaMoEConfig get_mega_moe_config(
     };
     const int tuple_bk = tuple_field(gemm1_cfg.bk, gemm2_cfg.bk, "BK");
     const int tuple_epi = tuple_field(gemm1_cfg.epi_reg_stages, gemm2_cfg.epi_reg_stages, "EPI_REG_STAGES");
-    const bool epi_reg_env_set = std::getenv("WEAVE_EPI_REG_STAGES") != nullptr;
-    const bool reg_balance_env_set = std::getenv("WEAVE_REG_BALANCE") != nullptr;
+    const bool epi_reg_env_set = cfg.is_set("WEAVE_EPI_REG_STAGES");
+    const bool reg_balance_env_set = cfg.is_set("WEAVE_REG_BALANCE");
     if (fixed_gemm_tuple) {
         block_m = 128;
         store_block_m_l1 = store_block_m_l2 = 32;
@@ -538,36 +540,24 @@ static MegaMoEConfig get_mega_moe_config(
         // explicitly owns the scatter, otherwise comm-owned with the HBM queue (mode 3).
         const int derived_scatter_mode =
             knobs.scatter_owner == 0u ? 0 : (knobs.scatter_staging == 2u ? 3 : 1);
-        codegen.d7_scatter_mode = get_weave_env<int>(
+        codegen.d7_scatter_mode = cfg.get<int>(
             "WEAVE_SCATTER_MODE", "DG_ISOLATED_D7_SCATTER", "DG_TUNE_D7_SCATTER_MODE", derived_scatter_mode);
         if (knobs.local_scatter_dedup != 0u)
             codegen.d7_scatter_mode = knobs.scatter_owner == 0u ? 2 : 3;
         DG_HOST_ASSERT(codegen.d7_scatter_mode >= 0 and codegen.d7_scatter_mode <= 3);
-        // comm_only + smem defaults to the strict handoff (wait = 3): the
-        // epilogue blocks on a free slot and never issues a remote store, the
-        // dispatch warps drain the ring between pulls, so the ring needs its
-        // own SMEM (alias = 0).  wait = 1 / 2 are the opportunistic hybrids
-        // (epilogue scatters while the pull runs), kept as diagnostics only.
-        codegen.d7_handoff_wait = get_weave_env<int>("WEAVE_SCATTER_HANDOFF_WAIT", "DG_TUNE_D7_HANDOFF_WAIT", nullptr,
-                                                     codegen.d7_scatter_mode == 1 ? 3 : 1);
-        codegen.d7_smem_alias = get_weave_env<int>("WEAVE_SCATTER_SMEM_ALIAS", "DG_TUNE_D7_SMEM_ALIAS", nullptr,
-                                                   (codegen.d7_scatter_mode == 1 and codegen.d7_handoff_wait == 3) ? 0 : 1);
+        codegen.d7_handoff_wait = cfg.get<int>("WEAVE_SCATTER_HANDOFF_WAIT", "DG_TUNE_D7_HANDOFF_WAIT", nullptr,
+                                               codegen.d7_scatter_mode == 1 ? 3 : 1);
+        codegen.d7_smem_alias = cfg.get<int>("WEAVE_SCATTER_SMEM_ALIAS", "DG_TUNE_D7_SMEM_ALIAS", nullptr,
+                                             (codegen.d7_scatter_mode == 1 and codegen.d7_handoff_wait == 3) ? 0 : 1);
         if (codegen.d7_scatter_mode == 1) {
             DG_HOST_ASSERT(codegen.d7_handoff_wait >= 1 and codegen.d7_handoff_wait <= 3);
             DG_HOST_ASSERT(codegen.d7_handoff_wait != 3 or codegen.d7_smem_alias == 0);
         }
-        // The D5 dedup pull (WEAVE_DEDUP_MODE=1, i.e. d5_dedup == 2) rendezvouses all
-        // dispatch warps grid-wide mid-pull, which the strict handoff's between-pull
-        // drain cannot cover, so it falls back to wait = 2.  Resolve the fallback HERE
-        // (not only in the JIT generator) so the SMEM planner below sizes the same ring
-        // (16-row slots for wait 2) as the emitted kernel; otherwise the planner sized the
-        // 8-row strict ring and the kernel static_assert "Host SMEM planner under-allocates"
-        // failed for comm_only + dedup=1 + register pull 0.
         if (codegen.d7_scatter_mode == 1 and codegen.d7_handoff_wait == 3) {
-            const int public_dedup = get_env<int>("WEAVE_DEDUP_MODE", -1);
+            const int public_dedup = cfg.get_single<int>("WEAVE_DEDUP_MODE", -1);
             const int d5_dedup = (public_dedup >= 0)
                 ? (public_dedup == 1 ? 2 : 0)
-                : get_weave_env<int>("DG_TUNE_D5_DEDUP", "DG_ISOLATED_D5_DEDUP", nullptr, 0);
+                : cfg.get<int>("DG_TUNE_D5_DEDUP", "DG_ISOLATED_D5_DEDUP", nullptr, 0);
             if (d5_dedup == 2) {
                 printf("WEAVE_SCATTER_OWNER=comm_only: WEAVE_DEDUP_MODE=1 falls back to handoff wait 2\n");
                 codegen.d7_handoff_wait = 2;
@@ -575,22 +565,18 @@ static MegaMoEConfig get_mega_moe_config(
         }
 
         // D3 dynamic epilogue: decoupled L1/L2 tiles need 8-row granular stores.
-        codegen.dyn_epi = get_weave_env<int>(
+        codegen.dyn_epi = cfg.get<int>(
             "WEAVE_DYN_EPILOGUE", "DG_TUNE_D3_DYN_EPI", "DG_D3_DYN_EPI", decoupled_l1_l2_bm ? 2 : 0);
         DG_HOST_ASSERT(codegen.dyn_epi >= 0 and codegen.dyn_epi <= 2);
-        codegen.dyn_tma_a = get_weave_env<int>(
+        codegen.dyn_tma_a = cfg.get<int>(
             "WEAVE_DYN_TMA_A", "DG_TUNE_D3_DYN_TMA_A", "DG_D3_DYN_TMA_A",
             (decoupled_l1_l2_bm and codegen.dyn_epi == 2) ? 2 : 0);
         DG_HOST_ASSERT(codegen.dyn_tma_a >= 0 and codegen.dyn_tma_a <= 2);
         codegen.has_extra_tmas = (codegen.dyn_epi == 2) or (codegen.dyn_tma_a > 0);
-        codegen.expert_step_mode = get_weave_env<int>(
+        codegen.expert_step_mode = cfg.get<int>(
             "WEAVE_EXPERT_STEP_MODE", "DG_TUNE_D3_EXPERT_STEP_MODE", "DG_D3_EXPERT_STEP_MODE", 0);
 
         // D6 fine-grained combine (COMBINE_SYNC_CHUNK -> N-tile group size).
-        // 896 * 16 B = 14336 B = one whole 7168-column combine row: a single
-        // readiness flag (and a single sys fence) per pool M-block.  The device
-        // clamps the group to L2_SHAPE_N / BLOCK_N, so 896 means "full row" at
-        // any hidden size.
         const int chunk_to_d6_g = (knobs.combine_sync_chunk >= 896u) ? 56 :
                                   ((knobs.combine_sync_chunk >= 128u) ? 8 :
                                   ((knobs.combine_sync_chunk >= 64u) ? 4 :
@@ -598,14 +584,9 @@ static MegaMoEConfig get_mega_moe_config(
                                   ((knobs.combine_sync_chunk >= 16u) ? 1 : 0))));
         const int auto_d6_g = (chunk_to_d6_g > 0) ? chunk_to_d6_g :
                               ((knobs.early_stream_reduce != 0u or knobs.reduce_warps > 0u) ? 2 : 0);
-        codegen.d6_g = get_weave_env<int>("WEAVE_COMBINE_GROUP_TILES", "DG_TUNE_D6_G", "DG_ISOLATED_D6_G", auto_d6_g);
-        // Without dedicated Middle reduce warps (WEAVE_REDUCE_WARPS=0) the tail
-        // Combine/Reduce is always the all-warp (W00..W15) combine: with
-        // COMBINE_SYNC_CHUNK > 0 it waits on the D6 group flags, with 0 on the
-        // per-peer grid-index readiness tags.  WEAVE_COMBINE_REDUCE_WARPS=0 is
-        // the internal ablation switch back to the 8-warp epilogue-only combine.
+        codegen.d6_g = cfg.get<int>("WEAVE_COMBINE_GROUP_TILES", "DG_TUNE_D6_G", "DG_ISOLATED_D6_G", auto_d6_g);
         const int default_d6_rw = (knobs.reduce_warps == 0u) ? 16 : 0;
-        codegen.d6_rw = get_weave_env<int>(
+        codegen.d6_rw = cfg.get<int>(
             "WEAVE_COMBINE_REDUCE_WARPS", "DG_TUNE_D6_REDUCE_WARPS", "DG_ISOLATED_D6_REDUCE_WARPS", default_d6_rw);
     }
 
@@ -623,13 +604,23 @@ static MegaMoEConfig get_mega_moe_config(
         codegen.d7_scatter_mode == 0 and codegen.expert_step_mode == 0;
 
     // Per-phase / per-expert sub-tiling envelope (see sched::TaskInfo::get_m_row_offset).
+    // On SM100/SM103 block-scaled MMA, each sub-tile reads token scale factors at
+    // TMEM column `base + row_offset / 32`, and an odd SF TMEM column (`row_offset % 64 != 0`,
+    // e.g. 32x* or 96x192/192x96) faults with `misaligned address`.  Require the smaller
+    // tile to be a multiple of 64 and divide the larger tile.
     if (decoupled_l1_l2_bm) {
         const int lo = std::min(req_bm_l1, req_bm_l2), hi = std::max(req_bm_l1, req_bm_l2);
-        if (mma_kind != MmaKind::MXFP8FP4 or hi % lo != 0 or lo % 32 != 0) {
-            printf("WEAVE_BLOCK_M_L1=%d / WEAVE_BLOCK_M_L2=%d: decoupled tiles need FP8xFP4, a 32-row "
-                   "multiple and the smaller tile dividing the larger one\n", req_bm_l1, req_bm_l2);
+        if (mma_kind != MmaKind::MXFP8FP4 or hi % lo != 0 or lo % 64 != 0) {
+            printf("WEAVE_BLOCK_M_L1=%d / WEAVE_BLOCK_M_L2=%d: decoupled tiles need FP8xFP4, a 64-row "
+                   "multiple for the smaller tile (even SF TMEM column), and the smaller tile dividing "
+                   "the larger one\n", req_bm_l1, req_bm_l2);
             DG_HOST_ASSERT(false and "unsupported decoupled WEAVE_BLOCK_M_L1/L2 pair");
         }
+    }
+    if (knobs.epi_reg_stages >= 2u and codegen.dyn_epi != 0) {
+        printf("WEAVE_EPI_REG_STAGES=%u requires a static epilogue and cannot be combined with "
+               "decoupled GEMM1/GEMM2 BLOCK_M or dynamic epilogue\n", knobs.epi_reg_stages);
+        DG_HOST_ASSERT(false and "WEAVE_EPI_REG_STAGES>=2 incompatible with dynamic epilogue");
     }
     const bool sub_tile_l2 = codegen.expert_step_mode > 0 or (decoupled_l1_l2_bm and req_bm_l2 < block_m);
     if (codegen.expert_step_mode > 0 or decoupled_l1_l2_bm) {
@@ -638,12 +629,12 @@ static MegaMoEConfig get_mega_moe_config(
             DG_HOST_ASSERT(false and "unsupported sub-tiled BLOCK_M envelope");
         }
         // Sub-tiling is implemented on the default scheduler path only.
-        DG_HOST_ASSERT(get_weave_env<int>("WEAVE_READY_GROUP_SIZE", "DG_TUNE_D1_G", "DG_ISOLATED_D1_G", 0) == 0);
-        DG_HOST_ASSERT(get_env<int>("WEAVE_DEDUP_MODE", 0) == 0);
-        DG_HOST_ASSERT(weave_knobs::named_env("WEAVE_READY_QUEUE", {"formula", "sm0_fifo"},
-                       get_weave_env<int>("DG_TUNE_D4_READYQ", "DG_ISOLATED_D4_READYQ", nullptr, 0)) == 0);
-        DG_HOST_ASSERT(get_weave_env<int>("WEAVE_EXPERTS_PER_WAVE", "DG_TUNE_D4_EPW", "DG_ISOLATED_D4_EPW", 0) == 0);
-        DG_HOST_ASSERT(get_weave_env<int>("WEAVE_STATIC_EXPERT_ORDER", "DG_TUNE_D4_STATIC", "DG_ISOLATED_D4_STATIC", 0) == 0);
+        DG_HOST_ASSERT(cfg.get<int>("WEAVE_READY_GROUP_SIZE", "DG_TUNE_D1_G", "DG_ISOLATED_D1_G", 0) == 0);
+        DG_HOST_ASSERT(cfg.get_single<int>("WEAVE_DEDUP_MODE", 0) == 0);
+        DG_HOST_ASSERT(weave_knobs::named_cfg(cfg, "WEAVE_READY_QUEUE", {"formula", "sm0_fifo"},
+                       cfg.get<int>("DG_TUNE_D4_READYQ", "DG_ISOLATED_D4_READYQ", nullptr, 0)) == 0);
+        DG_HOST_ASSERT(cfg.get<int>("WEAVE_EXPERTS_PER_WAVE", "DG_TUNE_D4_EPW", "DG_ISOLATED_D4_EPW", 0) == 0);
+        DG_HOST_ASSERT(cfg.get<int>("WEAVE_STATIC_EXPERT_ORDER", "DG_TUNE_D4_STATIC", "DG_ISOLATED_D4_STATIC", 0) == 0);
     }
     if (sub_tile_l2 and codegen.d6_g > 1) {
         printf("WEAVE_COMBINE_SYNC_CHUNK > 16 counts N tiles per pool block and cannot be combined with "
@@ -665,7 +656,7 @@ static MegaMoEConfig get_mega_moe_config(
     }
 
     int block_n = 128;
-    const int d3_bn = get_weave_env<int>("WEAVE_BLOCK_N", "DG_TUNE_D3_BN", "DG_D3_BN", 0);
+    const int d3_bn = cfg.get<int>("WEAVE_BLOCK_N", "DG_TUNE_D3_BN", "DG_D3_BN", 0);
     if (d3_bn > 0) {
         block_n = d3_bn;
         DG_HOST_ASSERT(block_n == 64 or block_n == 128 or block_n == 256);
@@ -680,13 +671,13 @@ static MegaMoEConfig get_mega_moe_config(
     const int gran_k = 32;
 
     // Thread layout (Axis 2 D2 & Axis 7 D7)
-    const int d2_mode = get_weave_env<int>("WEAVE_WARP_SPLIT_MODE", "DG_TUNE_D2_MODE", "DG_ISOLATED_D2_MODE", 0);
-    const int d7_warps = get_weave_env<int>("WEAVE_SCATTER_WARPS", "DG_TUNE_D7_WARPS", "DG_TUNE_D7_SCATTER_WARPS", get_env<int>("DG_SCATTER_WARPS", 0));
+    const int d2_mode = cfg.get<int>("WEAVE_WARP_SPLIT_MODE", "DG_TUNE_D2_MODE", "DG_ISOLATED_D2_MODE", 0);
+    const int d7_warps = cfg.get<int>("WEAVE_SCATTER_WARPS", "DG_TUNE_D7_WARPS", "DG_TUNE_D7_SCATTER_WARPS", cfg.get_single<int>("DG_SCATTER_WARPS", 0));
     const uint32_t dispatch_warps = weave::resolve_dispatch_warps(knobs, 4u);
     DG_HOST_ASSERT(dispatch_warps == 4u or dispatch_warps == 8u);
     int num_dispatch_threads = static_cast<int>(dispatch_warps) * 32;
     if (knobs.dispatch_warps == 0u)
-        num_dispatch_threads = get_weave_env<int>("WEAVE_DISPATCH_THREADS", "DG_MEGA_DISPATCH_THREADS", nullptr, num_dispatch_threads);
+        num_dispatch_threads = cfg.get<int>("WEAVE_DISPATCH_THREADS", "DG_MEGA_DISPATCH_THREADS", nullptr, num_dispatch_threads);
     // WEAVE_SCATTER_WARPS is an alias of the dispatch (comm) warp count; reject a
     // contradicting WEAVE_DISPATCH_WARPS instead of silently overriding it.
     if (d7_warps > 0 and knobs.dispatch_warps != 0u and static_cast<uint32_t>(d7_warps) != knobs.dispatch_warps) {
@@ -700,7 +691,7 @@ static MegaMoEConfig get_mega_moe_config(
         num_dispatch_threads = 256;
     DG_HOST_ASSERT(num_dispatch_threads != 192 and
                    (num_dispatch_threads == 128 or num_dispatch_threads == 256));
-    const int num_non_epilogue_threads = get_weave_env<int>("WEAVE_NON_EPILOGUE_THREADS", "DG_MEGA_NON_EPILOGUE_THREADS", nullptr, 128);
+    const int num_non_epilogue_threads = cfg.get<int>("WEAVE_NON_EPILOGUE_THREADS", "DG_MEGA_NON_EPILOGUE_THREADS", nullptr, 128);
 
     // The fused-shared INT7 path needs the final dispatch thread count, so it is decided only after
     // the D2/D7 thread layout above (it was read before its declaration).
@@ -715,9 +706,6 @@ static MegaMoEConfig get_mega_moe_config(
     }
 
     // Pull bytes (Axis 2 D2 & Axis 3 D3)
-    // Reference producer pulls a whole 8 KiB-class token row per pull at FP8xFP4
-    // (H=7168 -> 7168 B), which needs the 8192 threshold; the 4096 threshold used
-    // to halve it to 3584 B and doubled the number of dispatch pulls.
     const int kPullThreshold = is_mma_with_sf(mma_kind) ? 8192 : 4096;
     int num_bytes_per_pull = hidden * get_num_mma_elem_bytes(mma_kind);
     while (num_bytes_per_pull > kPullThreshold) {
@@ -727,13 +715,26 @@ static MegaMoEConfig get_mega_moe_config(
     if ((2 <= d2_mode and d2_mode <= 4) or (11 <= d2_mode and d2_mode <= 13)) {
         num_bytes_per_pull = 2048;
     }
-    const int d2_reg_pull_bytes = get_weave_env<int>("WEAVE_REG_PULL_BYTES", "DG_TUNE_D2_REG_PULL_BYTES", "DG_ISOLATED_D2_REG_PULL_BYTES", 0);
+    const int d2_reg_pull_bytes = cfg.get<int>("WEAVE_REG_PULL_BYTES", "DG_TUNE_D2_REG_PULL_BYTES", "DG_ISOLATED_D2_REG_PULL_BYTES", 0);
     if (d2_reg_pull_bytes > 0) {
         num_bytes_per_pull = d2_reg_pull_bytes;
     }
-    num_bytes_per_pull = get_weave_env<int>("WEAVE_NUM_BYTES_PER_PULL", "DG_MEGA_NUM_BYTES_PER_PULL", nullptr, num_bytes_per_pull);
+    num_bytes_per_pull = cfg.get<int>("WEAVE_NUM_BYTES_PER_PULL", "DG_MEGA_NUM_BYTES_PER_PULL", nullptr, num_bytes_per_pull);
     DG_HOST_ASSERT(num_bytes_per_pull > 0);
     DG_HOST_ASSERT(hidden * get_num_mma_elem_bytes(mma_kind) % num_bytes_per_pull == 0);
+
+    // Verify the allocated symmetric ring accommodates the resolved BLOCK_M(s).
+    DG_HOST_ASSERT(num_ring_tokens > 0 and num_ring_tokens % block_m == 0);
+    if (is_mma_with_sf(mma_kind)) {
+        DG_HOST_ASSERT(layout::get_num_sf_ring_tokens(num_ring_tokens, block_m) <= num_sf_ring_tokens);
+    }
+    if (decoupled_l1_l2_bm) {
+        DG_HOST_ASSERT(num_ring_tokens % req_bm_l1 == 0 and num_ring_tokens % req_bm_l2 == 0);
+        if (is_mma_with_sf(mma_kind)) {
+            DG_HOST_ASSERT(layout::get_num_sf_ring_tokens(num_ring_tokens, req_bm_l1) <= num_sf_ring_tokens);
+            DG_HOST_ASSERT(layout::get_num_sf_ring_tokens(num_ring_tokens, req_bm_l2) <= num_sf_ring_tokens);
+        }
+    }
 
     // Pipeline
     auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe(
@@ -742,7 +743,7 @@ static MegaMoEConfig get_mega_moe_config(
         block_m, block_n, block_k, num_bytes_per_pull, store_block_m_l1, store_block_m_l2,
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
-        mma_kind, knobs, codegen);
+        mma_kind, knobs, codegen, cfg);
 
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
@@ -758,7 +759,7 @@ static MegaMoEConfig get_mega_moe_config(
         codegen
     };
 
-    if (get_env<int>("DG_JIT_DEBUG") or get_env<int>("DG_PRINT_CONFIGS")) {
+    if (get_env<int>("WEAVE_JIT_DEBUG") or get_env<int>("WEAVE_PRINT_CONFIGS")) {
         const auto key = fmt::format(
             "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, num_topk={})",
             num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens, num_topk);

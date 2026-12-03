@@ -1,46 +1,57 @@
 # Weave Measured L0/L1/L2 Scheduling Architecture
 
-Weave schedules fused MoE megakernels through a single converged pipeline built over the unified **14-knob surface** (Spatial 5, Temporal 3, Implementation 6; see [TUNABLE_PARAMETERS.md](TUNABLE_PARAMETERS.md)). Every `WEAVE_*` tuning knob defaults to `0` (`auto`), while any explicit `WEAVE_*` override deterministically bypasses automatic selection.
+Weave schedules fused MoE megakernels through a single converged pipeline built over the unified **14-knob surface** (Spatial 5, Temporal 3, Implementation 6; see [TUNABLE_PARAMETERS.md](TUNABLE_PARAMETERS.md)). Most `WEAVE_*` tuning knobs treat `0` as `auto`; `WEAVE_DEDUP_MODE` instead distinguishes *unset* (auto, resolved by a live gate) from an explicit `0` or `1`. Any explicit `WEAVE_*` tuning override bypasses automatic selection for that launch.
+
+This page is the short overview. The formula, the coefficient definitions and a complete worked
+example are in [cost-model.md](cost-model.md).
 
 ```text
 L0  (Hardware Profile)                        once per (GPU architecture, EP size)
-    deep_gemm/mega/hwprobe.py -> mb.cu
+    weave_moe/mega/hwprobe.py -> mb.cu (or mb.hip on CDNA3)
     Measures streaming HBM BW, peer copy BW, p2p_read b_w(q),
     all-to-all B_in(D, w) / B_out(K, w), peer latency, flag latency
         |
 L1  (Per-Variant Operator Profile)            once per (Hardware, EP, Model shape, Precision)
-    deep_gemm/mega/costmodel_calibrate.py
-    Measures compiled + accuracy-verified variants on synthetic grid/comm routings;
-    fits non-negative Lp roofline model (T0, tau, tau_x1, tau_x2, gamma, pi, psi, dup, p)
+    weave_moe/mega/costmodel_calibrate.py
+    Measures compiled + accuracy-verified variants on synthetic grid/comm/hotrank routings;
+    fits the single non-negative Lp roofline per variant:
+      T0, tau, tau_extra, tau_extra2, gamma, psi, dup, imbal, overlap_inv_p, hot, flat
         |
 L2  (Per-Step Routing Adaptation)             every weave_mega_moe launch
-    deep_gemm/mega/costmodel.py + autotune.py RuntimeSelector
-    Extracts per-rank routing features (experts, k1, k2, rows, r_in, u_in)
-    and selects argmin_v T_v -> injects WEAVE_GEMM1_CONFIG / WEAVE_GEMM2_CONFIG & comm knobs
+    weave_moe/mega/costmodel.py + selector.py RuntimeSelector + features.py
+    Extracts fixed-lag all-reduced per-rank routing features (step n - WEAVE_COSTMODEL_LAG)
+    and selects argmin_v T_v -> returns immutable WeaveConfig passed directly to C++
+    Covers all four precisions (fp8xfp4, fp4xfp4, fp8xfp8, bf16) with bundled profiles
 ```
 
 ## 1. Converged `BLOCK_M` and Tuning Precedence
 
-All legacy heuristic threshold tables and analytical unmeasured guesses have been retired in favor of one host-side selection chain:
+All legacy heuristic threshold tables, bucket searches, and unmeasured analytical guesses have been removed in favor of one host-side selection chain (`weave_moe/mega/selector.py`):
 
-1. **`WEAVE_AUTOTUNE=0`**: disables automatic selection (`Selection.source = "disabled"`), leaving compiled defaults or user environment variables untouched.
-2. **Explicit `WEAVE_*` tuning overrides** (such as `WEAVE_GEMM1_CONFIG` / `WEAVE_GEMM2_CONFIG`): immediately take precedence (`Selection.source = "manual"`), parsed by the platform host heuristics into JIT/AOT compile macros.
-3. **Measured L0/L1/L2 Cost Model (`WEAVE_COSTMODEL=1`, default)**: loads the calibrated `OpProfile` for `(hw_id, E, K, H, I, shared, mma_type)`, scores all verified variants on the current routing features, and injects the winning configuration into the backend launch.
-4. **Profile / Cold-start fallback**: if no `OpProfile` exists for the shape, falls back to any calibrated `weave_autotune/v1` profile or architecture-family defaults (`csrc/jit_kernels/heuristics/`).
+1. **Explicit `config=WeaveConfig(...)`** (`Selection.source = "explicit"`): bypasses selection and passes the immutable configuration directly to C++.
+2. **Startup `WEAVE_*` tuning overrides** (such as `WEAVE_GEMM1_CONFIG` / `WEAVE_GEMM2_CONFIG`): captured once at import and take precedence (`Selection.source = "manual"`).
+3. **`WEAVE_COSTMODEL=0`** (`Selection.source = "disabled"`): disables automatic selection and uses compiled host shape defaults.
+4. **Measured L0/L1/L2 Cost Model (`WEAVE_COSTMODEL=1`, default)**: loads the `OpProfile` for `(hw_id, E, K, H, I, shared, mma_type, ep)` (user cache `~/.cache/weave_moe/costmodel/` first, then bundled `weave_moe/mega/profiles/`), scores all verified variants via `costmodel.select_matrix`, and returns the winning `WeaveConfig` (`Selection.source = "costmodel"`).
+5. **Compiled defaults** (`Selection.source = "compiled_default"`): used when no `OpProfile` exists or during the first `WEAVE_COSTMODEL_LAG` steps.
+6. **CUDA graph capture** (`Selection.source = "graph_pinned"`): reuses the pre-capture pinned config for `(sym_buffer, site)` with zero collectives.
 
 ## 2. Independent GEMM1 & GEMM2 Envelope Selection
 
-GEMM1 (`N1 = 2I, K1 = H`) and GEMM2 (`N2 = H, K2 = I`) accept independent tile tuples (`WEAVE_GEMM1_CONFIG`, `WEAVE_GEMM2_CONFIG`) across each backend's legal tile set:
+GEMM1 (`N1 = 2I, K1 = H`) and GEMM2 (`N2 = H, K2 = I`) accept independent tile tuples (`WEAVE_GEMM1_CONFIG`, `WEAVE_GEMM2_CONFIG`). The tile height a caller may pin is a discrete legal set per backend:
 
-| Backend | `BLOCK_N` | `BLOCK_K` | `BLOCK_M` |
-|---|---|---|---|
-| NVIDIA SM103 | `64 / 128 / 256` | `128 / 256` | `16, 32, 64, 80, 96, 128, 192, 240, 256` |
-| NVIDIA H20 | `64 / 128 / 256 / 512` | `128 / 256` | `16, 32, 64, 128, 192, 256` |
-| AMD MI308X | `64 / 128 / 256` | `64 / 128 / 256` | `16, 32, 64, 128` |
+| Backend | Legal `BLOCK_M` |
+|---|---|
+| NVIDIA SM103 | `16, 32, 64, 80, 96, 128, 192, 240, 256` |
+| NVIDIA H20 | `16, 32, 64, 80, 96, 128, 192, 240, 256` |
+| AMD MI308X | `16, 32, 64, 128` |
+
+Enforced by `is_candidate_block_m` (`csrc/jit_kernels/heuristics/weave_knob_config.hpp`) on SM10x and by the `l1_bm` / `l2_bm` `one_of` spec in `csrc/jit_kernels/heuristics/sm90_mega_moe.hpp` on H20.
+
+`BLOCK_N` and `BLOCK_K` are **not** caller-pinned sets: the host heuristics derive them from the shape, the MMA kind and the cluster size (`csrc/jit_kernels/heuristics/mega_moe.hpp`, `nvfp4_mega_moe.hpp`). Within a full GEMM tuple the `BK` field accepts `128` or `256`, and `STORE_BM` must be a multiple of 8 no larger than `BM`.
 
 Calibrate an operator profile with:
 
 ```bash
-python -m deep_gemm.mega.hwprobe --ep 4
-python -m deep_gemm.mega.costmodel_calibrate --model qwen3.8-2.4t --num-processes 4 --design roofline
+weave-moe hwprobe --ep 4
+weave-moe calibrate --model qwen3.8-2.4t --ep 4
 ```

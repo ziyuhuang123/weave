@@ -2,8 +2,8 @@ import pytest
 import random
 import torch
 
-import deep_gemm
-from deep_gemm.testing import get_arch_major, test_filter
+import weave_moe
+from weave_moe.testing import get_arch_major, test_filter
 from test_sm120_bf16_einsum import EXPRESSIONS, exercise_sm120_bf16_einsum
 
 
@@ -12,17 +12,17 @@ from test_sm120_bf16_einsum import EXPRESSIONS, exercise_sm120_bf16_einsum
 @pytest.mark.parametrize('m', (1024, 769))
 @pytest.mark.parametrize('d_layout', ('canonical', 'aligned'))
 def test_native_tma_einsum(expr, m, d_layout):
-    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
-    old_pdl = deep_gemm.get_pdl()
-    old_sms = deep_gemm.get_num_sms()
+    old_alignment = weave_moe.get_mk_alignment_for_contiguous_layout()
+    old_pdl = weave_moe.get_pdl()
+    old_sms = weave_moe.get_num_sms()
     try:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(128)
+        weave_moe.set_mk_alignment_for_contiguous_layout(128)
         exercise_sm120_bf16_einsum(expr, (m, 2, 512, 128),
                                  ('canonical', 'canonical', d_layout))
-        assert deep_gemm.get_num_sms() == old_sms
+        assert weave_moe.get_num_sms() == old_sms
     finally:
-        deep_gemm.set_pdl(old_pdl)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_pdl(old_pdl)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
 
 
 if __name__ == '__main__':
@@ -30,7 +30,7 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     for expr in EXPRESSIONS:
         for m in (1024, 769):

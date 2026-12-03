@@ -2,117 +2,387 @@
 
 # Weave: Routing-Adaptive Runtime Scheduling for MoE Megakernels
 
-Weave is a routing-adaptive fused MoE megakernel system implemented in unified C++/CUDA/HIP ([Weave: Routing-Adaptive Runtime Warp Scheduling for MoE Megakernels](https://arxiv.org/pdf/2611.27765)), supporting **NVIDIA SM100 / SM103**, **NVIDIA H20 (SM90)**, and **AMD MI308X (CDNA3 gfx942)**. To handle cross-GPU, cross-SM/CU, and cross-stage load imbalance under dynamic token routing, Weave jointly adapts multi-granularity spatial resource ratios, dynamic temporal role transitions, and independent per-operator configurations so cross-GPU communication overlaps tightly with Tensor / Matrix Core compute.
+Weave is a fused MoE megakernel system in C++/CUDA/HIP, built on
+[DeepGEMM](https://github.com/DeepSeek-AI/DeepGEMM). It runs Dispatch, GEMM1, GEMM2, Scatter and
+the tail Combine inside one kernel launch, and chooses the kernel configuration per decoding
+step from the routing of that step.
 
-## Architecture and multi-granularity scheduling
+Paper: [Weave: Routing-Adaptive Runtime Warp Scheduling for MoE Megakernels](https://arxiv.org/abs/2611.27765)
+(arXiv:2611.27765).
 
-| Hardware platform | Language | Supported precision (`WEAVE_PRECISION_MODE`) | Entry point |
+## What problem it solves
+
+Fusing the MoE operators lets cross-GPU communication overlap with matrix compute. Token routing
+decides how well that works, and it changes every step.
+
+At a fixed global token count `S`, the routing distribution still changes:
+
+- how many local experts are active, and so how many times expert weights stream from HBM;
+- how many M tiles each expert produces at a given tile height;
+- how many rows arrive from remote ranks, and how many are duplicate `(source rank, token)` pairs;
+- which rank is the bottleneck — a step finishes when its slowest rank finishes.
+
+Two steps with the same `S` can prefer different tile shapes and different communication
+configurations. A table keyed on `S` cannot express that. Weave measures each candidate
+configuration once, then evaluates a small cost model on the live routing and takes the cheapest
+verified variant.
+
+![Weave system design overview](docs/figures/weave_design_overview.png)
+
+## Supported hardware and precision
+
+| Platform | Architecture | Language | Precision (`WEAVE_PRECISION_MODE`) |
 |---|---|---|---|
-| NVIDIA SM100 / SM103 (148-SM) | CUDA C++ | `0=fp8xfp4` (default), `1=fp4xfp4` (NVFP4), `3=bf16` | `sm100_fp8_fp4_mega_moe.cuh` / `sm100_fp4_fp4_mega_moe.cuh` |
-| NVIDIA H20 (SM90, 78-SM) | CUDA C++ | `2=fp8` (`fp8xfp8`) | `sm90_fp8_mega_moe.cuh` |
-| AMD MI308X (gfx942, 80-CU) | HIP C++ | `2=fp8` (`fp8xfp8`, single-node EP8 & 2-node EP16) | `amd/ep8/megamoe_amd_ep8.hip` and `amd/ep16/` |
+| NVIDIA SM100 / SM103 | 148 SM | CUDA C++ | `0` = `fp8xfp4` (default), `1` = `fp4xfp4` (NVFP4), `3` = `bf16` |
+| NVIDIA H20 | SM90, 78 SM | CUDA C++ | `2` = `fp8xfp8` |
+| AMD MI308X | CDNA3 gfx942, 80 CU | HIP C++ | FP8, single-node EP8 and two-node EP16 |
 
-![Weave System Design Overview](docs/figures/weave_design_overview.png)
+Modes accept the numeric code or a spelling: `nvfp4` → `fp4xfp4`, `fp8` → `fp8xfp8`,
+`bf16xbf16` → `bf16`. Spellings are case-insensitive. SM10x accepts modes 0, 1 and 3 and rejects
+2; SM90 accepts only 2. A mismatch raises `ValueError` before any buffer is allocated.
 
-![Weave Multi-Granularity Spatial Partitioning and Dynamic Temporal Roles](docs/figures/weave_design_rolegraph.png)
+`fp8xfp4` means FP8 activations against MXFP4 weights. `fp4xfp4` means NVFP4 on both sides.
+These are different numeric formats, and the performance table below labels them per system.
 
-Guided by one-time offline hardware profiling and a lightweight online cost model, Weave coordinates **14 unified parameters across 3 orthogonal axes (Spatial 5 / Temporal 3 / Implementation 6)**:
+## Installation
 
-- **Multi-granularity spatial scheduling (Spatial, 5 knobs)**: spans three hardware levels simultaneously—
-  1. **Across GPUs**: each GPU independently selects its spatial and temporal schedule $(r_g, s_g)$ from its own live per-step routing histogram (expert tokens $m_e$, unique remote pulls $D_{\text{in}}$, outgoing sends $M_{\text{out}}$), communicating via peer-to-peer readiness queues;
-  2. **Across SMs/CUs on the same GPU**: different SMs/CUs on one GPU can run heterogeneous communication-to-compute ratios (mixing `SM 0..k-1` comm-rich SMs/CUs with `SM k..N-1` compute-rich SMs/CUs) and independent active SM/CU subsets for Dispatch ($D$) and Scatter ($K$, $D \neq K$), smoothly tuning GPU-wide communication bandwidth while keeping Tensor / Matrix Cores active on every SM/CU;
-  3. **Within each SM/CU**: partitions resident warps/wavefronts across communication, async data movement, and matrix/epilogue execution on NVIDIA SM103 (16 warps/SM), NVIDIA H20 (20 warps/SM), and AMD MI308X (8 Wave64/CU, mixing `(0,8)` compute CUs with `(4,4)` hybrid comm+compute CUs).
-- **Dynamic temporal role transitions (Temporal, 3 knobs)**: execution units switch roles across phases within a single kernel—in the **Head phase**, idle compute/epilogue warps assist opening remote pulls up to quota $V_{\text{head}}$ while `WEAVE_READY_GROUP_SIZE` starts GEMM1 every $N$ arrived tiles; in the **Middle phase**, freed communication warps transition into asynchronous FC2 scatter (`comm_only`) or leave direct writes to the epilogue (`epilogue_only`) while tile-ready bitmaps/rings pipeline `GEMM1 -> GEMM2`; in the **Tail phase**, per-token ($k/k$) readiness wakes all warps/waves for cooperative weighted Combine reduction.
-- **Independent 4-operator implementation (Implementation, 6 knobs)**: **GEMM1, GEMM2, Dispatch, and Scatter** select configurations independently—`WEAVE_GEMM1_CONFIG` and `WEAVE_GEMM2_CONFIG` independently choose tile shapes, mainloop stages, and multi-stage epilogue register pipelines (`EPI=1..4`); Dispatch configures register-direct pull width (`WEAVE_REG_PULL_BYTES`) and remote-pull deduplication (`WEAVE_DEDUP_MODE`); Scatter selects multi-stage register-direct (`reg`), shared-memory (`smem`), or on-device HBM (`hbm`) staging (`WEAVE_SCATTER_STAGING`).
+The pip package is **`weave-moe`** (import name `weave_moe`, CLI `weave-moe`). It installs
+side by side with upstream `deep_gemm` / `sgl-deep-gemm`: separate extension module
+(`weave_moe._C`, linked with `-Wl,-Bsymbolic` and a version script on Linux), separate JIT
+cache root (`~/.cache/weave_moe/jit`), and separate environment-variable prefix (`WEAVE_*`,
+never `DG_*`).
 
-## Quick start and autotuning
+### Requirements
+
+| Component | Supported |
+|---|---|
+| Python | >= 3.10 |
+| PyTorch | >= 2.6, CUDA build (NVIDIA) or ROCm build (AMD) |
+| CUDA toolkit (`nvcc`) | 12.8+ / 13.x, matching the PyTorch CUDA major |
+| GPU | NVIDIA SM90 (H20) / SM100 (`B200`) / SM103 (`B300`); AMD `gfx942` (MI308X) |
+| ROCm (AMD only) | 6.4+ / 7.x with `hipcc`/`clang` and an `aiter_meta` CK tree |
+| Build deps | `setuptools>=64`, `wheel`; `torch` importable in the build environment |
+
+`nvcc` must be on `PATH` (or `CUDA_HOME` set): kernels are JIT-compiled at runtime, and the
+wheel bundles the CUTLASS/CuTe and Weave headers they need. A C++20 compiler is required to
+build the `weave_moe._C` extension.
+
+### From a wheel or sdist
 
 ```bash
-git clone https://github.com/ziyuhuang123/weave.git
+python -m venv .venv && . .venv/bin/activate
+pip install torch                      # CUDA/ROCm build, must already be present
+pip install --no-build-isolation weave_moe-0.1.0-*.whl
+# or, from a source distribution (compiles weave_moe._C, needs nvcc + torch):
+pip install --no-build-isolation weave_moe-0.1.0.tar.gz
+```
+
+`--no-build-isolation` is required for the sdist so the build links against the installed
+PyTorch. Building a CUDA wheel without a CUDA PyTorch fails loudly instead of silently shipping
+a package without kernels; set `WEAVE_SKIP_CUDA_BUILD=1` (or `WEAVE_TARGET=rocm`) to build a
+pure-Python CPU/ROCm package on purpose.
+
+### From a git checkout
+
+```bash
+git clone --recurse-submodules https://github.com/ziyuhuang123/weave.git
 cd weave
-python -m pip install -e .
+# if you cloned without --recursive:
+git submodule update --init --recursive
+
+pip install --no-build-isolation .
 ```
 
-On a new hardware deployment, run a one-time calibration pass for your model geometry; `weave_mega_moe` then loads the calibrated profile automatically during inference (see [docs/AUTOTUNE_AND_TUNING_GUIDE.md](docs/AUTOTUNE_AND_TUNING_GUIDE.md)):
+The `third-party/cutlass` and `third-party/deep_jit` submodules must be populated for a source
+build; the sdist already contains the headers they provide.
+
+Use a **non-editable** install to run kernels. The build copies the CUTLASS/CuTe headers into
+the package's `weave_moe/include/` directory, and the runtime JIT compiles against that
+directory. `pip install -e .` leaves the headers out of the source tree, so an editable install
+imports fine but every kernel launch fails with
+`fatal error: cutlass/arch/barrier.h: No such file or directory`. Editable installs are only
+suitable for pure-Python work (selector, cost model, CLI); see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+The AMD EP16 kernels use a separate builder,
+`weave_moe/include/deep_gemm/impls/amd/ep16/build_port.py`, and need a ROCm toolchain.
+
+### Verify the installation
+
+Run these outside the source tree:
 
 ```bash
-# 1. One-time offline calibration for the current GPU and model geometry
-python -m deep_gemm.mega.autotune --model qwen3.8-2.4t --num-processes 4
-
-# 2. Online inference with automatic schedule selection (or explicit WEAVE_* overrides)
-python -c "from deep_gemm.mega import SymmBuffer, weave_mega_moe"
+python -c "import weave_moe; print(weave_moe.__version__, weave_moe._HAS_CUDA_EXT)"
+weave-moe info                                   # version, GPU fingerprint, toolchains, profiles
 ```
 
-## End-to-end performance and bound-resource utilization
+See [CONTRIBUTING.md](CONTRIBUTING.md) for build variables and CPU-only tests.
 
-![3-Hardware End-to-End Speedup across 6 Models x 5 Batch Sizes](docs/figures/weave_eval_3hw_speedup.png)
+## Minimal example
 
-![Bound Hardware Resource Utilization % across 6 Models x 5 Batch Sizes x 3 Hardware Platforms](docs/figures/weave_bound_utilization_3hw.png)
+One process per GPU; the expert-parallel size is the process-group world size.
 
-Across **90 evaluation cells** (3 hardware platforms x 6 MoE models x 5 global token counts `S in {16, 128, 1K, 8K, 16K}` under real ShareGPT routing; ledger in [results/bound_utilization_90cells_3hw.json](results/bound_utilization_90cells_3hw.json)), bound-resource utilization is `100 * T_bound / measured_latency`, where `T_bound` is the critical-rank lower bound across HBM bandwidth, interconnect bandwidth, and peak compute. Every platform uses the same bound function ([scripts/weave_bound.py](scripts/weave_bound.py)) with **theoretical peaks only** (SM103: 900 GB/s NVLink per direction, 8 TB/s HBM, 148 SM x 2032 MHz NVFP4; H20: 450 GB/s, 4.0 TB/s, 296 TFLOPS FP8; MI308X: 64 GB/s per intra-node xGMI GPU pair and 4x 400GbE per node for inter-node traffic, 5.3 TB/s, 80 CU x 1850 MHz FP8), weights-only HBM traffic, and interconnect bytes that actually leave the GPU (one dispatch and one combine row per token and destination rank, per-direction max; on MI308X intra-node and inter-node bytes are bounded separately on their own links). Weave achieves the lowest latency across all 90 cells:
+```python
+import torch
+import torch.distributed as dist
+from weave_moe.mega import SymmBuffer, weave_mega_moe
 
-| Platform | Baselines compared | 30-cell speedup (geomean / peak) | Bound-resource util. (geomean / peak) |
+dist.init_process_group("nccl")
+rank, world = dist.get_rank(), dist.get_world_size()
+torch.cuda.set_device(rank)
+
+E, K, H, I = 512, 10, 8192, 2048   # experts, top-k, hidden, intermediate
+tokens = 128                       # token capacity on this rank
+
+# The buffer must be built for the precision you will run.
+buf = SymmBuffer(dist.group.WORLD, E, tokens, K, H, I, mma_type="fp8xfp4")
+
+# y is the output tensor; l1_weights / l2_weights are the backend's weight tuples.
+weave_mega_moe(y, l1_weights, l2_weights, buf, mma_type="fp8xfp4", site=0)
+```
+
+For inference-framework integrations (such as SGLang; see
+[docs/SGLANG_INTEGRATION.md](docs/SGLANG_INTEGRATION.md)), the stable top-level API in
+`weave_moe` exports `supports_moe_config`, `allocate_symm_buffer`, `transform_moe_weights`,
+`weave_mega_moe`, and `WeaveConfig`.
+
+Signature:
+
+```python
+weave_mega_moe(y, l1_weights, l2_weights, sym_buffer, mma_type=None, *,
+               precision_mode=None, routing_stats=None, num_global_tokens=None,
+               site=None, config=None, **kwargs)
+```
+
+Keyword arguments are forwarded to the selected backend unchanged. `site` isolates fixed-lag
+selector state per layer when layers share one symmetric buffer; `config` passes an explicit
+immutable `WeaveConfig` directly to C++ without touching `os.environ`. `num_global_tokens`
+overrides `tokens × EP` when ranks hold different token counts (all ranks must pass the same
+value).
+
+The snippet above is a sketch: `y`, `l1_weights` and `l2_weights` come from your framework.
+For complete, runnable programs — weight construction, a PyTorch reference and a correctness
+check — start with [`examples/`](examples/README.md):
+
+```bash
+# Minimal single-node multi-GPU MoE, checked against a PyTorch reference (SM100/SM103, bf16)
+torchrun --nproc_per_node=4 examples/minimal_multigpu.py
+
+# Calibrate the cost model on this machine, then preview a selection
+examples/calibrate_costmodel.sh --ep 8 --model qwen3.8-2.4t
+examples/calibrate_costmodel.sh --offline-demo      # L2 preview only, no GPU needed
+
+# Framework-style integration: capability gate, weight load, prefill + CUDA-graph decode
+torchrun --nproc_per_node=4 examples/framework_integration.py
+```
+
+The platform test harnesses cover the quantized modes and larger shapes:
+
+```bash
+# SM100 / SM103, FP8 x MXFP4, 8 ranks
+python tests/test_mega_moe.py --num-processes 8 --num-max-tokens-per-rank 1024 \
+    --num-tokens 1024 --hidden 8192 --intermediate-hidden 2048 \
+    --num-experts 512 --num-topk 10 --num-shared-experts 0 --mma-type fp8xfp4
+
+# SM100 / SM103, NVFP4
+python tests/test_nvfp4_mega_moe.py --num-processes 8 --num-max-tokens-per-rank 1024 \
+    --num-tokens 1024 --hidden 8192 --intermediate-hidden 2048 \
+    --num-experts 512 --num-topk 10 --num-shared-experts 0
+
+# H20 SM90 shape-coverage suite
+python tests/bench_h20_ep8.py --num-processes 8
+```
+
+## Performance
+
+3 hardware platforms × 6 MoE models × 5 global token counts `S ∈ {16, 128, 1024, 8192, 16384}`,
+real ShareGPT routing, 90 cells. Receipt:
+[`results/bound_utilization_90cells_3hw.json`](results/bound_utilization_90cells_3hw.json).
+
+**Precisions differ between systems.** The table below is not a same-precision comparison on
+SM103. Read the precision column with the speedup column.
+
+| Platform | Weave precision | Baselines compared | Baseline precision |
 |---|---|---|---|
-| **8x NVIDIA SM103 (148-SM)**, EP8 | DeepGEMM-MegaMoE, FlashInfer, SGLang, mKernel, FlashMoE, NanoFlow | **`1.219x`** / **`1.97x`** | `32.5%` / **`64.4%`** |
-| **8x NVIDIA H20 (SM90)**, EP8 | DeepGEMM-MegaMoE, FlashInfer | **`1.212x`** / **`1.61x`** | `53.6%` / **`85.5%`** |
-| **16x AMD MI308X (CDNA3)**, 2-node EP16 | AITER-1stage, vLLM (RCCL + 2-stage CK) | **`1.875x`** / **`2.87x`** | `16.1%` / **`81.5%`** |
+| 8× NVIDIA SM103 (148 SM), EP8 | **NVFP4 × NVFP4** | DeepGEMM-MegaMoE | **FP8 × MXFP4** |
+| | | FlashInfer, SGLang, mKernel, FlashMoE, NanoFlow | not recorded in the shipped receipt |
+| 8× NVIDIA H20 (SM90), EP8 | FP8 × FP8 | DeepGEMM-MegaMoE, FlashInfer | FP8 × FP8 |
+| 16× AMD MI308X (CDNA3), 2-node EP16 | FP8 × FP8 | AITER-1stage, vLLM (RCCL + 2-stage CK) | FP8 × FP8 |
 
-## WeaveProfiler software + hardware timelines
+Speedup is against the fastest baseline in the same cell. Bound-resource utilization is
+`100 · T_bound / measured_latency`, where `T_bound` is the slowest rank's lower bound across HBM
+bandwidth, interconnect bandwidth and peak compute, using theoretical peaks only.
 
-![NVIDIA SM103 (148-SM) WeaveProfiler SW+HW Timeline](docs/figures/weaveprofiler_sm103_timeline.png)
+| Platform | Cells | Speedup geomean | Speedup peak | Util. geomean | Util. peak | Weave fastest |
+|---|---:|---:|---:|---:|---:|---:|
+| SM103 (148 SM), EP8 | 30 | **1.219×** | **1.97×** | 32.5% | 64.4% | 30 / 30 |
+| H20 (SM90), EP8 | 30 | **1.212×** | **1.61×** | 53.6% | 85.5% | 30 / 30 |
+| MI308X (CDNA3), 2-node EP16 | 30 | **1.875×** | **2.87×** | 16.1% | 81.5% | 30 / 30 |
 
-![NVIDIA H20 WeaveProfiler SW+HW Timeline](docs/figures/weaveprofiler_h20_timeline.png)
+![End-to-end speedup across 6 models × 5 batch sizes on 3 platforms](docs/figures/weave_eval_3hw_speedup.png)
 
-![AMD MI308X 16x EP16 WeaveProfiler SW+HW Timeline](docs/figures/weaveprofiler_mi308x_timeline.png)
+![Bound-resource utilization across the same 90 cells](docs/figures/weave_bound_utilization_3hw.png)
 
-Each 4-panel timeline is captured from a single execution aligning cycle-accurate on-device software traces with hardware PMU curves (Panel A: aligned hardware utilization curves; Panel B: all physical SMs/CUs; Panel C: full warp/wavefront tracks of a representative SM/CU; Panel D: deterministic micro-zoom). On AMD MI308X, Panel A computes exact dynamic-clock Matrix Core pipe duty (`100 * dSQ_VALU_MFMA_BUSY_CYCLES / (80 * dGRBM_GUI_ACTIVE)`), eliminating static `398.7T` SKU denominator distortion:
+For a **matched-precision** comparison, see the GC-MoE EP4 table in
+[docs/benchmarks.md](docs/benchmarks.md): FP8 × FP8 on H20 and FP8 × MXFP4 on SM103, paired
+palindromic windows, `num_shared_experts = 0`.
 
-- **NVIDIA SM103 (148-SM), 4x EP4, `Qwen3.8-2.4T S=1024` (`FP8 x NVFP4`)**: 200 kHz `nsys` capture across all 148 SMs and all 16 warps of SM 42. Helper pull (`V_HEAD`) populates initial tiles rapidly, sustaining **`92.0%`** peak HBM bandwidth (`72.8%` mean) and **`98.6%`** mean active SMs, while Panels C/D resolve per-warp `MEM d=0..19` and `MMA d=0..1` asynchronous pipeline depth strips and issue pins.
-- **NVIDIA H20 (78-SM), 4x EP4, `Qwen3.5-35B S=16384` (`FP8`)**: 200 kHz `nsys` capture across all 78 SMs and all 20 warps of SM 54. Freed communication warps (`W00..W07`) transition directly from remote pull into `smem` async scatter, keeping Tensor Core activity at **`75%–96%`** while Panels C/D (`700–730 us`) show concurrent `MEM d=0..2`, `MMA d=0..1`, and `NVLink Scatter`.
-- **AMD MI308X (80-CU), 2-node 16x EP16, `Qwen3.8-2.4T S=16384` (`FP8`)**: `rocprofiler-sdk` DCS hardware capture across all 80 physical CUs (`0–6,633.0 us`, `overflow 0`, `0 spill`) showing co-resident `(0,8)` compute-rich CUs and `(4,4)` hybrid CUs; on hybrid `CU 62` (`3520–3820 us` micro-zoom), `W00..W03` sustain Stage-1/Stage-2 MFMA compute while `W04..W07` concurrently overlap inter-node RDMA and intra-node `xGMI` transfers. Calibrated GPU-wide FP8 Matrix Core pipe duty reaches **`62.2%`** peak (`41.4%` mean; `73.7%` effective across the `540/640` compute wave pool), with **`33.1%`** peak HBM3 bandwidth (`20.5%` mean), **`60.5%`** peak intra-node `xGMI TX`, **`15.0%`** peak `xGMI RX`, and **`100.0%`** active CUs (inter-node RDMA NIC counters are omitted rather than zero-filled when bypassed by GPU-initiated rings).
+Recompute every number above without a GPU:
 
-## Unified core WEAVE_* parameters
+```bash
+python scripts/verify_docs_numbers.py
+```
 
-Weave exposes **14 unified parameters across 3 axes** (Spatial 5 / Temporal 3 / Implementation 6) covering cross-SM/CU and intra-SM/CU partitioning, dynamic temporal role transitions, and independent per-operator configurations. Unset parameters (`0` / `auto`) are selected automatically from the calibrated hardware profile and live routing statistics; see [docs/TUNABLE_PARAMETERS.md](docs/TUNABLE_PARAMETERS.md) and [docs/AUTOTUNE_AND_TUNING_GUIDE.md](docs/AUTOTUNE_AND_TUNING_GUIDE.md).
+## Using the cost model
+
+Selection is automatic across all four precisions (`fp8xfp4`, `fp4xfp4`, `fp8xfp8`, `bf16`).
+With no startup `WEAVE_*` tuning variable set and no explicit `config=`, `weave_mega_moe`
+evaluates the measured cost model on fixed-lag all-reduced routing features
+(`WEAVE_COSTMODEL_LAG`, default `1`) and passes an immutable `WeaveConfig` directly to C++
+(never mutating `os.environ`).
+
+The package ships bundled profiles in `weave_moe/mega/profiles/` covering the 6 reference MoE
+models on SM103 EP4 (`fp8xfp4`, `fp4xfp4`, plus 2 `bf16` models), H20 EP8 (`fp8xfp8`), and
+MI308X EP8 (`fp8xfp8`). On a new GPU model, EP size, or MoE shape, calibrate once:
+
+```bash
+# L0: measure hardware constants. Use the EP size you deploy on; the peer tests
+# need at least 2 visible GPUs.
+weave-moe hwprobe --ep 8
+
+# L1: calibrate every compiled variant for one model shape, on top of the L0 profile.
+weave-moe calibrate --model qwen3.8-2.4t --ep 8 \
+    --hw-profile ~/.cache/weave_moe/costmodel/hw__<hw_id>.json
+```
+
+`--model` accepts `qwen3.8-2.4t`, `qwen3.5-35b`, `qwen3.5-122b`, `qwen3.5-397b`, `minimax-m3`,
+`dskv4-flash` and their aliases; `--hf-config` reads a HuggingFace `config.json`, or you can
+pass `--num-experts / --top-k / --hidden-size / --intermediate-size` explicitly.
+
+User profiles are written to `~/.cache/weave_moe/costmodel/` (searched before bundled
+`weave_moe/mega/profiles/`). Archived calibration and validation receipts are in
+[`results/costmodel/`](results/costmodel/).
+
+Selection order, from `RuntimeSelector.select` (`weave_moe/mega/selector.py`):
+
+1. Explicit `config=WeaveConfig(...)` → used verbatim (`source="explicit"`).
+2. Any startup `WEAVE_*` tuning variable set → manual mode (`source="manual"`).
+3. `WEAVE_COSTMODEL=0` → compiled defaults (`source="disabled"`).
+4. Matching `OpProfile` found (user cache or bundled) → cost-model selection on step
+   `n - WEAVE_COSTMODEL_LAG` (`source="costmodel"`).
+5. Otherwise compiled host defaults (`source="compiled_default"`).
+6. During CUDA graph capture → pinned config for `(sym_buffer, site)` (`source="graph_pinned"`),
+   zero collectives.
+
+On the H20 EP8 reference grid (6 models × 24 cells), the geomean ratio of selected to best
+measured arm is 1.0036–1.0088 and the worst single-cell regret is 4.61%. On SM103 EP4 holdout
+grids, `fp8xfp4` achieves 1.01159 geomean / 4.94% max regret across 54 cells
+([`results/costmodel/knobs_b300/`](results/costmodel/knobs_b300/)) and `fp4xfp4`/`bf16` pass
+all 8/8 holdout sets ([`results/costmodel/b300_ep4_fp4/`](results/costmodel/b300_ep4_fp4/)).
+See [docs/cost-model.md](docs/cost-model.md) for the formula and a complete worked example.
+
+## Scheduling axes
+
+Weave exposes 14 public `WEAVE_*` parameters across three orthogonal axes:
+
+- **Spatial (5)** — active SM/CU subsets for Dispatch and Scatter independently, warps per SM
+  assigned to communication, and the per-CU wave split on MI308X.
+- **Temporal (3)** — the opening helper-pull quota, tile-granularity readiness publishing, and
+  whether freed communication warps or the epilogue own the FC2 scatter.
+- **Implementation (6)** — numeric format, independent GEMM1 and GEMM2 tile/stage/epilogue
+  configurations, register pull width, remote-pull deduplication, and scatter staging.
+
+![Multi-granularity spatial partitioning and dynamic temporal roles](docs/figures/weave_design_rolegraph.png)
+
+## The 14 WEAVE_* parameters
+
+Weave exposes **14 unified parameters across 3 axes** (Spatial 5 / Temporal 3 / Implementation 6) covering cross-SM/CU and intra-SM/CU partitioning, dynamic temporal role transitions, and independent per-operator configurations. With no startup `WEAVE_*` tuning override and no explicit `config=WeaveConfig(...)`, `RuntimeSelector` resolves unset parameters (`0` / `auto`) from the bundled or calibrated profile and fixed-lag routing features across `fp8xfp4`, `fp4xfp4`, `fp8xfp8`, and `bf16`. See [docs/TUNABLE_PARAMETERS.md](docs/TUNABLE_PARAMETERS.md) and [docs/cost-model.md](docs/cost-model.md).
 
 ### Spatial
 
 | Parameter | Category | Values (`0` = auto) | Mechanism | Code (`host` / `kernel`) |
 |---|---|---|---|---|
-| `WEAVE_DISPATCH_ACTIVE_SMS` | Spatial | `0=auto`, `D=1..N` (`D != K`) | Cross-SM/CU active Dispatch subset; remaining SMs/CUs prefetch and start GEMM1 immediately | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:193` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:4065` |
-| `WEAVE_SCATTER_ACTIVE_SMS` | Spatial | `0=auto`, `K=1..N` (`K != D`) | Cross-SM/CU active Scatter subset; tail Combine still uses all SMs/CUs | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:204` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:554` |
-| `WEAVE_DISPATCH_WARPS` | Spatial | `0=auto`, `4`, `8` | Intra-SM communication warps per CTA assigned to remote token/scale pulling | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:166` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1134` |
-| `WEAVE_SCATTER_WARPS` | Spatial | `0=auto`, `4`, `8` | Intra-SM/CU communication warps/waves dedicated to async FC2 scatter | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:195` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:529` |
-| `WEAVE_CU_WAVE_SPLIT` | Spatial | MI308X: `auto, 0-8, 4-4, 8-0`; H20: `auto` or `E` | MI308X per-CU 8-Wave64 comm/compute split; H20 GEMM1/GEMM2 expert-stream interleaving | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:187` / `deep_gemm/include/deep_gemm/impls/amd/ep8/megamoe_amd_ep8.hip:80` |
+| `WEAVE_DISPATCH_ACTIVE_SMS` | Spatial | `0=auto`, `D=1..N` (`D != K`) | Cross-SM/CU active Dispatch subset; remaining SMs/CUs prefetch and start GEMM1 immediately | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:235` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:4119` |
+| `WEAVE_SCATTER_ACTIVE_SMS` | Spatial | `0=auto`, `K=1..N` (`K != D`) | Cross-SM/CU active Scatter subset; tail Combine still uses all SMs/CUs | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:208` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:554` |
+| `WEAVE_DISPATCH_WARPS` | Spatial | `0=auto`, `4`, `8` | Intra-SM communication warps per CTA assigned to remote token/scale pulling | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:208` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1142` |
+| `WEAVE_SCATTER_WARPS` | Spatial | `0=auto`, `4`, `8` | Intra-SM/CU communication warps/waves dedicated to async FC2 scatter | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:202` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:529` |
+| `WEAVE_CU_WAVE_SPLIT` | Spatial | MI308X: `auto, 0-8, 4-4, 8-0`; H20: `auto` or `E` | MI308X per-CU 8-Wave64 comm/compute split; H20 GEMM1/GEMM2 expert-stream interleaving | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:229` / `weave_moe/include/deep_gemm/impls/amd/ep8/megamoe_amd_ep8.hip:80` |
 
 ### Temporal
 
 | Parameter | Category | Values (`0` = auto) | Mechanism | Code (`host` / `kernel`) |
 |---|---|---|---|---|
-| `WEAVE_V_HEAD` | Temporal | `0=auto`, `N=1..65536` | Opening pull quota for helper warps before transitioning into GEMM1 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:197` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:979` |
-| `WEAVE_READY_GROUP_SIZE` | Temporal | `0=full expert`, `1, 2, 4, 8, 16` | Publishes readiness every `N` `BLOCK_M` tiles so GEMM1 starts before full expert arrives | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:131` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:111` |
-| `WEAVE_SCATTER_OWNER` | Temporal | `0=epilogue_only`, `1=comm_only` | Assigns FC2 cross-GPU scatter either to epilogue warps directly or to freed comm warps | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:280` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1780` |
+| `WEAVE_V_HEAD` | Temporal | `0=auto`, `N=1..65536` | Opening pull quota for helper warps before transitioning into GEMM1 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:239` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:985` |
+| `WEAVE_READY_GROUP_SIZE` | Temporal | `0=full expert`, `1, 2, 4, 8, 16` | Publishes readiness every `N` `BLOCK_M` tiles so GEMM1 starts before full expert arrives | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:138` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:111` |
+| `WEAVE_SCATTER_OWNER` | Temporal | `0=epilogue_only`, `1=comm_only` | Assigns FC2 cross-GPU scatter either to epilogue warps directly or to freed comm warps | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:318` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1793` |
 
 ### Implementation
 
 | Parameter | Category | Values (`0` = auto) | Mechanism | Code (`host` / `kernel`) |
 |---|---|---|---|---|
-| `WEAVE_PRECISION_MODE` | Implementation | `0=fp8xfp4`, `1=fp4xfp4`, `2=fp8`, `3=bf16` | Tensor/Matrix Core numeric format across GEMM1 and GEMM2 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:409` / `deep_gemm/include/deep_gemm/scheduler/weave_knobs.cuh:621` |
-| `WEAVE_GEMM1_CONFIG` | Implementation | `0=auto` or `BM[:STORE_BM[:BK[:ST[:EPI]]]]` (`EPI=1..4`) | Independent FC1 tile & multi-stage mainloop/epilogue configuration | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:133` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1253` |
-| `WEAVE_GEMM2_CONFIG` | Implementation | `0=auto` or `BM[:STORE_BM[:BK[:ST[:EPI]]]]` (decoupled) | Independent FC2 tile & multi-stage configuration decoupled from GEMM1 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:136` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1255` |
-| `WEAVE_REG_PULL_BYTES` | Implementation | `0=SMEM`, `1024/2048/4096` (NV/EP8), `8192` (MI308X EP16) | Dispatch register-direct pull chunk width per warp/wavefront (preserves SMEM/LDS for GEMM) | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:135` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:143` |
-| `WEAVE_DEDUP_MODE` | Implementation | `0=off`, `1=on` | Dispatch remote-pull deduplication: pulls unique `(src_rank, token)` once and fans out locally | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:170` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:443` |
-| `WEAVE_SCATTER_STAGING` | Implementation | `0=reg`, `1=smem`, `2=hbm` | Scatter staging path: multi-stage register-direct (`reg`), shared memory (`smem`), or HBM buffer (`hbm`) | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:283` / `deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1786` |
+| `WEAVE_PRECISION_MODE` | Implementation | `0=fp8xfp4`, `1=fp4xfp4`, `2=fp8`, `3=bf16` | Tensor/Matrix Core numeric format across GEMM1 and GEMM2 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:434` / `weave_moe/include/deep_gemm/scheduler/weave_knobs.cuh:621` |
+| `WEAVE_GEMM1_CONFIG` | Implementation | `0=auto` or `BM[:STORE_BM[:BK[:ST[:EPI]]]]` (`EPI=0..4`) | Independent FC1 tile & multi-stage mainloop/epilogue configuration | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:169` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1261` |
+| `WEAVE_GEMM2_CONFIG` | Implementation | `0=auto` or `BM[:STORE_BM[:BK[:ST[:EPI]]]]` (decoupled: `lo%64==0, lo|hi`) | Independent FC2 tile & multi-stage configuration decoupled from GEMM1 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:172` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1263` |
+| `WEAVE_REG_PULL_BYTES` | Implementation | `0=SMEM`, `1024/2048/4096` (NV/EP8), `8192` (MI308X EP16) | Dispatch register-direct pull chunk width per warp/wavefront (preserves SMEM/LDS for GEMM) | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:147` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:143` |
+| `WEAVE_DEDUP_MODE` | Implementation | `0=off`, `1=on` | Dispatch remote-pull deduplication: pulls unique `(src_rank, token)` once and fans out locally | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:186` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:443` |
+| `WEAVE_SCATTER_STAGING` | Implementation | `0=reg`, `1=smem`, `2=hbm` | Scatter staging path: multi-stage register-direct (`reg`), shared memory (`smem`), or HBM buffer (`hbm`) | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:321` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1799` |
 
-## Examples, baselines, and ablation studies
+## Documentation
 
-- **Launch presets**: [examples/README.md](examples/README.md) provides reproducible presets across SM103, H20, and MI308X plus the WeaveProfiler timeline driver.
-- **Baselines**: [baselines/README.md](baselines/README.md) documents baseline setup, multi-rank verification, and matched-precision comparisons.
-- **Ablation & EPLB**: [ablation/README.md](ablation/README.md) covers the 4-arm progressive ablation (`Weave`, `-S`, `-S-T`, `-S-T-C`) and EPLB compatibility; across 48 evaluation cells, full Weave reaches `1.301x / 1.162x / 2.147x` geomean speedup on SM103 / H20 / MI308X EP16 (`1.192x / 1.137x / 1.808x` without Spatial `-S`; `1.010x / 1.053x / 1.537x` without `-S-T`), and fresh 48-cell single-node EP8 receipts re-measured on the unified 14-knob codebase are archived in [results/ablation/](results/ablation/) (H20 48-cell `1.091x -> 1.036x -> 1.022x`, `S <= 128` `1.194x -> 1.111x -> 1.102x`; single-node MI308X EP8 `S <= 128` `1.769x -> 1.501x -> 1.387x -> 1.349x`, 48-cell `0.977x -> 0.930x -> 0.877x -> 0.828x`).
+| Page | Contents |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | Layers, host selection, the CTA-0 on-device policy, the three axes |
+| [docs/cost-model.md](docs/cost-model.md) | L0 / L1 / L2, the formula, a complete worked example, accuracy |
+| [docs/benchmarks.md](docs/benchmarks.md) | Measurement contract, every table's receipt, reproduction steps |
+| [docs/TUNABLE_PARAMETERS.md](docs/TUNABLE_PARAMETERS.md) | Generated parameter reference |
+| [docs/AUTOTUNE_AND_TUNING_GUIDE.md](docs/AUTOTUNE_AND_TUNING_GUIDE.md) | Calibration and tuning workflow |
+| [docs/SGLANG_INTEGRATION.md](docs/SGLANG_INTEGRATION.md) | SGLang coexistence, symbol isolation, and serving integration |
+| [docs/scaling-factor-format.md](docs/scaling-factor-format.md) | Scaling-factor layouts for the quantized backends |
+| [docs/faq.md](docs/faq.md) | Common questions |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Build, tests, rules for changes |
+| [CHANGELOG.md](CHANGELOG.md) | Notable changes |
+| [baselines/README.md](baselines/README.md) | Baseline installation and per-platform arms |
+| [ablation/README.md](ablation/README.md) | Four-arm ablation, cost-model ranking, profiler capture |
+| [data/routing/README.md](data/routing/README.md) | Public routing statistics |
+
+WeaveProfiler timelines captured from single executions, aligning on-device software traces with
+hardware counters:
+
+![SM103 WeaveProfiler software and hardware timeline](docs/figures/weaveprofiler_sm103_timeline.png)
+
+![H20 WeaveProfiler software and hardware timeline](docs/figures/weaveprofiler_h20_timeline.png)
+
+![MI308X 16-GPU EP16 WeaveProfiler software and hardware timeline](docs/figures/weaveprofiler_mi308x_timeline.png)
+
+## Limitations
+
+- **The SM103 end-to-end comparison is not same-precision.** Weave runs NVFP4 × NVFP4 there while
+  the official DeepGEMM arm defaults to FP8 × MXFP4. The shipped receipt does not record a
+  numeric format for FlashInfer, SGLang, mKernel, FlashMoE or NanoFlow, so no precision claim is
+  made for those columns.
+- **Weave is not always faster.** On single-node MI308X EP8 the unified 14-knob build is 0.977×
+  the official baseline over the full 48-cell ablation grid; its advantage is at small batch
+  (1.768× at `S ≤ 128`). In the matched-precision SM103 GC-MoE sweep it is slower at
+  `S_rank = 128` and `256`. Both results are documented in [docs/benchmarks.md](docs/benchmarks.md).
+- **Some SM103 candidates are held out on measured evidence.** Decoupled `BM1 != BM2` tiles,
+  8-warp dispatch/scatter, and `WEAVE_READY_GROUP_SIZE > 0` are excluded from the SM103 candidate
+  set pending correctness fixes; `WEAVE_DEDUP_MODE=1` is held at default `0` on SM103 because
+  hottest-expert concentration is not isolated in the SM103 calibration set; and local combine
+  pre-reduction (`WEAVE_COMBINE_MERGE`) was evaluated and not merged because every measured cell
+  was slower (+24%..+172%; see [docs/benchmarks.md](docs/benchmarks.md)).
+- **Setting any startup `WEAVE_*` tuning variable disables automatic selection.** This includes
+  variables outside the public 14-knob surface. The launch presets in `examples/` export several
+  such retired variables, so they run in manual mode.
+- **The upstream raw measurements are not shipped.** 11 of the 12 entries in the ledger's
+  `sources` list point at a `paper_data/` directory that is not in this repository. The published
+  numbers still recompute from the shipped ledger, but regenerating the ledger from raw
+  measurements requires those files.
+- **Figure rendering needs the Arial font.** Both figure scripts assert its presence and abort
+  otherwise. The bound-utilization script additionally needs `WEAVE_PAPER_DATA_DIR`.
+- **Only the three platforms above are measured.** Other architectures are not covered.
+- **No EPLB latency claim.** The shipped EPLB data is routing statistics only; it shows mean rank
+  imbalance falling from 1.361 to 1.001 with 32 redundant experts, not an end-to-end speedup.
 
 ## Citation
-
-Ziyu Huang, Yangjie Zhou, Chenhao Zhu, Hongzhe Yan, Tianwei Qiao, Sicheng He, Zihan Liu, Peng Yu, Shulai Zhang, Xingxun Tang, Xinhao Luo, Minyi Guo, Xiu Lin, Yinghao Yu, Guodong Yang, Liping Zhang, Shixuan Sun, Qingyun Chen, and Jingwen Leng. Weave: Routing-Adaptive Runtime Warp Scheduling for MoE Megakernels. arXiv:2611.27765, 2026. [PDF](https://arxiv.org/pdf/2611.27765) | [arXiv](https://arxiv.org/abs/2611.27765)
 
 ```bibtex
 @misc{huang2026weaveroutingadaptiveruntimewarp,
@@ -122,6 +392,11 @@ Ziyu Huang, Yangjie Zhou, Chenhao Zhu, Hongzhe Yan, Tianwei Qiao, Sicheng He, Zi
       eprint={2611.27765},
       archivePrefix={arXiv},
       primaryClass={cs.DC},
-      url={https://arxiv.org/pdf/2611.27765},
+      url={https://arxiv.org/abs/2611.27765},
 }
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE). This repository derives from DeepGEMM and
+retains its copyright notice.

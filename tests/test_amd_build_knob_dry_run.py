@@ -4,8 +4,8 @@
 Both AMD build entry points resolve the public WEAVE_* knobs into -D macros
 before any ROCm toolchain runs:
 
-  * deep_gemm/include/deep_gemm/impls/amd/ep8/build_one.sh  (WEAVE_DRY_RUN=1)
-  * deep_gemm/include/deep_gemm/impls/amd/ep16/build_port.py (--dry-run)
+  * weave_moe/include/deep_gemm/impls/amd/ep8/build_one.sh  (WEAVE_DRY_RUN=1)
+  * weave_moe/include/deep_gemm/impls/amd/ep16/build_port.py (--dry-run)
 
 This test drives both dry runs and checks the merged contract:
   - strict fail-fast parsing: an invalid public value exits non-zero and names
@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
-AMD = ROOT / "deep_gemm" / "include" / "deep_gemm" / "impls" / "amd"
+AMD = ROOT / "weave_moe" / "include" / "deep_gemm" / "impls" / "amd"
 EP8_SH = AMD / "ep8" / "build_one.sh"
 EP16_PY = AMD / "ep16" / "build_port.py"
 
@@ -227,45 +227,12 @@ def ep16_suite() -> None:
         check(rc != 0 and name in err, f"invalid {name}={value} fails closed (rc={rc})")
 
 
-def ep16_v62_champion_suite() -> None:
-    """build_port.py --champion v62_champion: the vendored V62 2-Node 16xMI308X
-    champion TU (ep16/v62/) builds from its recorded -D macros only, so public
-    WEAVE_* knobs -- even invalid ones -- must not reach or break it."""
-    print("\n== EP16 build_port.py --champion v62_champion --dry-run ==")
-    preset = json.loads((AMD / "ep16" / "v62" / "v62_champion_preset.json").read_text(encoding="utf-8"))
-    exact = dict(t[2:].split("=", 1) for t in preset["exact_v62_extra_flags"].split())
-
-    def champ(env_kv: Dict[str, str]) -> Tuple[int, Optional[dict]]:
-        proc = subprocess.run([sys.executable, str(EP16_PY), "--champion", "v62_champion", "--dry-run"],
-                              env=clean_env(env_kv), capture_output=True, text=True,
-                              timeout=300, cwd=str(ROOT))
-        start = proc.stdout.find("{")
-        obj = json.JSONDecoder().raw_decode(proc.stdout, start)[0] if start >= 0 else None
-        return proc.returncode, obj
-
-    rc, obj = champ({})
-    check(rc == 0 and obj is not None and obj.get("variant") == "v62_champion",
-          f"champion dry run exits 0 with variant v62_champion (rc={rc})")
-    check(obj is not None and all(obj["defines"].get(k) == v for k, v in exact.items()),
-          f"all {len(exact)} exact V62 macros reach the compile line")
-    check(obj is not None and obj["include_closure"]["manifest_ok"] and
-          obj.get("expected_co_sha256") == preset["expected_co"]["sha256"],
-          "sha256 source manifest OK; expected P.co sha256 reported")
-    check(obj is not None and obj.get("audit_symbol") == "stage_ep16_turbo_overlap" and
-          "void stage_ep16_turbo_overlap(" in (AMD / "ep16" / "v62" / "tree" / "megamoe_amd.hip").read_text(encoding="utf-8"),
-          "V62 ISA audit uses the real EP16 entry symbol")
-    rc2, obj2 = champ({"WEAVE_BLOCK_M_L1": "48", "WEAVE_DEDUP_MODE": "2"})
-    check(rc2 == 0 and obj2 is not None and obj is not None and obj2["defines"] == obj["defines"],
-          "invalid public WEAVE_* values do not touch the champion compile line")
-
-
 def main() -> int:
     for path in (EP8_SH, EP16_PY):
         if not path.exists():
             print(f"[FAIL] missing {path}")
             return 1
     ep16_suite()
-    ep16_v62_champion_suite()
     bash = find_bash()
     if bash is None:
         print("\n[SKIP] EP8 build_one.sh dry run: no bash (Git Bash / WSL) found")

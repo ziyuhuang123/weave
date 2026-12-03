@@ -6,10 +6,10 @@ import torch
 import torch.distributed as dist
 from typing import Optional, Tuple
 
-import deep_gemm
-from deep_gemm.utils import align, per_token_cast_to_fp4, per_token_cast_to_fp8
-from deep_gemm.utils.dist import dist_print, init_dist, uneven_all_gather
-from deep_gemm.testing import bench_kineto, calc_diff
+import weave_moe
+from weave_moe.utils import align, per_token_cast_to_fp4, per_token_cast_to_fp8
+from weave_moe.utils.dist import dist_print, init_dist, uneven_all_gather
+from weave_moe.testing import bench_kineto, calc_diff
 
 
 def import_baseline():
@@ -90,7 +90,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     assert num_tokens <= num_max_tokens_per_rank
 
     # Allocate symmetric memory
-    buffer = deep_gemm.get_symm_buffer_for_mega_moe(
+    buffer = weave_moe.get_symm_buffer_for_mega_moe(
         group, num_experts,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
@@ -105,7 +105,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         w_sf = torch.empty((num_groups, n, k // 32), device='cuda', dtype=torch.float)
         for i in range(num_groups):
             w[i], w_sf[i] = per_token_cast_to_fp4(bf16_weights[i], use_ue8m0=True, gran_k=32)
-        w_sf = deep_gemm.transform_sf_into_required_layout(w_sf, n, k, (1, 32), num_groups)
+        w_sf = weave_moe.transform_sf_into_required_layout(w_sf, n, k, (1, 32), num_groups)
         return w, w_sf
 
     def _cast_weights_to_fp8(bf16_weights: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -114,7 +114,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         w_sf = torch.empty((num_groups, n, k // 32), device='cuda', dtype=torch.float)
         for i in range(num_groups):
             w[i], w_sf[i] = per_token_cast_to_fp8(bf16_weights[i], use_ue8m0=True, gran_k=32)
-        w_sf = deep_gemm.transform_sf_into_required_layout(w_sf, n, k, (1, 32), num_groups)
+        w_sf = weave_moe.transform_sf_into_required_layout(w_sf, n, k, (1, 32), num_groups)
         return w, w_sf
 
     # Create inputs
@@ -153,7 +153,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         if not is_bf16xbf16:
             # FP8 path: cast inputs and weights with per-32 UE8M0 SF
             assert hidden % 128 == 0 and intermediate_hidden % 128 == 0 and shared_intermediate_hidden % 128 == 0
-            block_m = deep_gemm.get_block_m_for_mega_moe(
+            block_m = weave_moe.get_block_m_for_mega_moe(
                 num_ranks, num_experts, buffer.num_max_tokens_per_rank, num_tokens, num_topk, args.mma_type)
             x_fp8, x_sf, x_sf_tma = _cast_fp8_for_mega_moe(x)
             x = (x_fp8, x_sf)
@@ -168,10 +168,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 shared_l2_weights = _cast_fp8_for_mega_moe(shared_l2_weights)[0::2]
 
         transformed_l1_weights, transformed_l2_weights = (
-            deep_gemm.transform_weights_for_mega_moe(l1_weights, l2_weights))
+            weave_moe.transform_weights_for_mega_moe(l1_weights, l2_weights))
         if num_shared_experts > 0:
             transformed_shared_l1_weights, transformed_shared_l2_weights = (
-                deep_gemm.transform_weights_for_mega_moe(shared_l1_weights, shared_l2_weights))
+                weave_moe.transform_weights_for_mega_moe(shared_l1_weights, shared_l2_weights))
         else:
             transformed_shared_l1_weights = transformed_shared_l2_weights = None
 
@@ -204,7 +204,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 shared_l1_weights=transformed_shared_l1_weights,
                 shared_l2_weights=transformed_shared_l2_weights
             )
-        (deep_gemm.bf16_mega_moe if is_bf16xbf16 else deep_gemm.fp8_fp4_mega_moe)(**kernel_kwargs)
+        (weave_moe.bf16_mega_moe if is_bf16xbf16 else weave_moe.fp8_fp4_mega_moe)(**kernel_kwargs)
         return y, cumulative_local_expert_recv_stats_fused
 
     dist_print('Config:', once_in_node=True)
@@ -232,8 +232,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Non-overlapped baseline: EP dispatch + GEMM + EP combine
     deep_ep, tilelang_ops, tilelang_bench, is_legacy_loaded = import_baseline()
-    alignment = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout()
-    deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+    alignment = weave_moe.get_theoretical_mk_alignment_for_contiguous_layout()
+    weave_moe.set_mk_alignment_for_contiguous_layout(alignment)
     num_correctness_tests = 1 if args.num_correctness_tests is None else args.num_correctness_tests
     ep_buffer = deep_ep.ElasticBuffer(
         group,
@@ -249,14 +249,14 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     if is_legacy_loaded:
         if is_bf16xbf16:
             dispatch_kwargs = {'do_cpu_sync': False, 'do_handle_copy': False, 'do_expand': True}
-            gemm_fn = deep_gemm.m_grouped_bf16_gemm_nt_contiguous
+            gemm_fn = weave_moe.m_grouped_bf16_gemm_nt_contiguous
             gemm_kwargs = {'compiled_dims': '', 'use_psum_layout': True}
             swiglu_kwargs = {'round_scale': False, 'ue8m0_scale': False, 'output_bf16': True}
             get_num_tokens = lambda recv_x: recv_x.size(0)
         else:
             dispatch_kwargs = {'do_cpu_sync': False, 'do_handle_copy': False,
                                'do_expand': True, 'use_tma_aligned_col_major_sf': True}
-            gemm_fn = deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous
+            gemm_fn = weave_moe.m_grouped_fp8_fp4_gemm_nt_contiguous
             gemm_kwargs = {'use_psum_layout': True, 'recipe': (1, 1, 32)}
             swiglu_kwargs = {'round_scale': True, 'ue8m0_scale': True, 'output_bf16': False}
             get_num_tokens = lambda recv_x: recv_x[0].size(0)
@@ -268,24 +268,24 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             y = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
             if is_bf16xbf16:
                 l1_out = torch.empty((num_tokens, shared_intermediate_hidden * 2), dtype=torch.bfloat16, device='cuda')
-                deep_gemm.bf16_gemm_nt(x, shared_l1_weights, l1_out)
+                weave_moe.bf16_gemm_nt(x, shared_l1_weights, l1_out)
                 l2_in = tilelang_ops.swiglu_apply_weight_to_fp8(
                     x=l1_out, topk_weights=None,
                     avail_tokens=None,
                     num_per_channels=128, use_col_major_scales=True,
                     clamp_value=args.activation_clamp, fast_math=bool(args.fast_math),
                     round_scale=False, ue8m0_scale=False, output_bf16=True)[-1]
-                deep_gemm.bf16_gemm_nt(l2_in, shared_l2_weights, y)
+                weave_moe.bf16_gemm_nt(l2_in, shared_l2_weights, y)
             else:
                 l1_out = torch.empty((num_tokens, shared_intermediate_hidden * 2), dtype=torch.bfloat16, device='cuda')
-                deep_gemm.fp8_gemm_nt(shared_x, shared_l1_weights, l1_out, recipe=(1, 1, 32), disable_ue8m0_cast=True)
+                weave_moe.fp8_gemm_nt(shared_x, shared_l1_weights, l1_out, recipe=(1, 1, 32), disable_ue8m0_cast=True)
                 l2_in = tilelang_ops.swiglu_apply_weight_to_fp8(
                     x=l1_out, topk_weights=None,
                     avail_tokens=None,
                     num_per_channels=32, use_col_major_scales=True,
                     clamp_value=args.activation_clamp, fast_math=bool(args.fast_math),
                     round_scale=True, ue8m0_scale=True, output_bf16=False)
-                deep_gemm.fp8_gemm_nt(l2_in, shared_l2_weights, y, recipe=(1, 1, 32), disable_ue8m0_cast=True)
+                weave_moe.fp8_gemm_nt(l2_in, shared_l2_weights, y, recipe=(1, 1, 32), disable_ue8m0_cast=True)
             return y
 
         def run_baseline():

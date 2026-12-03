@@ -1,5 +1,5 @@
 {
- "hw_id": "nvidia_h20_nvidia_h20_78cu_ep8",
+ "hw_id": "sm90_nvidia_h20_78sm_ep8",
  "family": "hopper",
  "num_sms": 78,
  "b_hbm_gbps": 2665.64,

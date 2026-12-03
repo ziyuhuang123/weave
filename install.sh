@@ -1,13 +1,11 @@
-# Change current directory into project root
+#!/usr/bin/env bash
+set -e
 original_dir=$(pwd)
 script_dir=$(realpath "$(dirname "$0")")
 cd "$script_dir"
 
-# Remove old dist file, build files, and install
-rm -rf build dist
-rm -rf *.egg-info
-python setup.py bdist_wheel
-pip install dist/*.whl --force-reinstall
+rm -rf build dist *.egg-info
+python -m build --wheel --no-isolation
+pip install dist/weave_moe-*.whl --force-reinstall --no-deps
 
-# Open users' original directory
 cd "$original_dir"

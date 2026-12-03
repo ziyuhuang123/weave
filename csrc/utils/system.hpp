@@ -99,25 +99,6 @@ static std::tuple<int, std::string> call_external_command(std::string command) {
     return {exit_code, output};
 }
 
-static std::vector<std::filesystem::path> collect_files(const std::filesystem::path& root) {
-    std::vector<std::filesystem::path> files;
-    std::function<void(const std::filesystem::path&)> impl;
-    impl = [&](const std::filesystem::path& dir) {
-        for (const auto& entry: std::filesystem::directory_iterator(dir)) {
-            if (entry.is_directory()) {
-                impl(entry.path());
-            } else if (entry.is_regular_file() and entry.path().extension() == ".cuh") {
-                files.emplace_back(entry.path());
-            }
-        }
-    };
-    impl(root);
-
-    // Be consistent
-    std::sort(files.begin(), files.end());
-    return files;
-}
-
 static std::filesystem::path make_dirs(const std::filesystem::path& path) {
     // OK if existed
     std::error_code capture;
@@ -126,7 +107,7 @@ static std::filesystem::path make_dirs(const std::filesystem::path& path) {
         DG_HOST_UNREACHABLE(fmt::format("Failed to make directory: {}, created: {}, value: {}",
                                         path.string(), created, capture.value()));
     }
-    if (created and get_env<int>("DG_JIT_DEBUG"))
+    if (created and get_env<int>("WEAVE_JIT_DEBUG"))
         printf("Create directory: %s\n", path.string().c_str());
     return path;
 }

@@ -198,11 +198,6 @@ struct SM120ArchSpec {
         };
     }
 
-    static int get_smem_d_size(const SM120GemmDesc& desc, const Layout& layout) {
-        const auto storage = get_storage_config(desc, layout);
-        return get_smem_d_size_for_swizzle(desc, layout, storage.swizzle_cd_mode, storage.store_block_m);
-    }
-
     static PipelineConfig get_pipeline_config(const SM120GemmDesc& desc, const Layout& layout, const StorageConfig& storage_config) {
         constexpr int kNumMaxStages = 16;
 

@@ -111,7 +111,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int& num_bytes_per_pull, const int& store_block_m,
     const int& sf_block_m, const int& sf_block_n, const int& gran_k,
     const int& num_dispatch_warps, const int& num_epilogue_warps,
-    const weave::WeaveKnobs& knobs) {
+    const weave::WeaveKnobs& knobs,
+    const WeaveLaunchConfig& cfg = WeaveLaunchConfig::startup_env()) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
@@ -131,7 +132,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     constexpr int kNumScheduleStages = 2;
     const int smem_task_info = kNumScheduleStages * static_cast<int>(sizeof(sched::nvfp4::TaskInfo<true>));
     const int smem_barriers = (num_dispatch_warps + kNumEpilogueStages * 2 + num_epilogue_warps * 2 + kNumScheduleStages * 2) * 8;
-    const int smem_weave_policy = weave_knobs::runtime_policy_enabled(knobs)
+    const int smem_weave_policy = weave_knobs::runtime_policy_enabled(knobs, cfg)
         ? align(static_cast<int>(sizeof(weave::PolicyDecision)) + 5 * static_cast<int>(sizeof(uint32_t)), 16)
         : 0;
     const int smem_tmem_ptr = 4;
@@ -172,14 +173,25 @@ static MegaMoEConfig get_mega_moe_config(
     const int& num_max_tokens_per_rank, const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const int& num_ring_tokens,
-    const int& num_sf_ring_tokens) {
-    const auto [cluster_size, block_m_auto, store_block_m_auto, block_k, num_epilogue_threads] =
+    const int& num_sf_ring_tokens,
+    const WeaveLaunchConfig& cfg = WeaveLaunchConfig::startup_env()) {
+    const auto [cluster_size, block_m_auto, store_block_m_auto, block_k_auto, num_epilogue_threads] =
         get_block_config_for_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens);
     DG_HOST_ASSERT(num_ring_tokens % block_m_auto == 0);
 
     // Unified WEAVE_* knob request.
-    const auto knobs = weave_knobs::from_env(
-        weave::HardwareArch::B300_SM100, weave::PrecisionMode::NVFP4);
+    const auto knobs = weave_knobs::from_config(
+        weave::HardwareArch::B300_SM100, weave::PrecisionMode::NVFP4, cfg);
+    // BK is launch-wide: one kernel runs both GEMMs, so the two phase tuples must agree.
+    const auto gemm1_cfg = weave_knobs::gemm1_config_cfg(cfg);
+    const auto gemm2_cfg = weave_knobs::gemm2_config_cfg(cfg);
+    DG_HOST_ASSERT(gemm1_cfg.bk == 0 or gemm2_cfg.bk == 0 or gemm1_cfg.bk == gemm2_cfg.bk);
+    int block_k = block_k_auto;
+    if (gemm1_cfg.bk != 0 or gemm2_cfg.bk != 0)
+        block_k = gemm1_cfg.bk != 0 ? gemm1_cfg.bk : gemm2_cfg.bk;
+    // Mirrors the device's `BLOCK_K_BYTES % 128 == 0` so an illegal tile is rejected
+    // on the host instead of failing a JIT compile.
+    DG_HOST_ASSERT(block_k % 256 == 0);
     const int block_m = resolve_block_m_envelope(knobs, block_m_auto);
     int store_block_m = store_block_m_auto;
     if (block_m != block_m_auto) {
@@ -198,7 +210,8 @@ static MegaMoEConfig get_mega_moe_config(
     while (store_block_m > 8 and (store_block_m > wg_bm or wg_bm % store_block_m != 0))
         store_block_m -= 8;
     store_block_m = std::max(8, store_block_m);
-    DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
+    DG_HOST_ASSERT(num_ring_tokens > 0 and num_ring_tokens % block_m == 0);
+    DG_HOST_ASSERT(layout::nvfp4::get_num_sf_ring_tokens(num_ring_tokens, block_m) <= num_sf_ring_tokens);
 
     const int block_n = 128;
     const int load_block_m = block_m / 2;
@@ -225,7 +238,7 @@ static MegaMoEConfig get_mega_moe_config(
         block_m, block_n, block_k, num_bytes_per_pull, store_block_m,
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
-        knobs);
+        knobs, cfg);
 
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
@@ -239,7 +252,7 @@ static MegaMoEConfig get_mega_moe_config(
         knobs
     };
 
-    if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
+    if (deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS")) {
         const auto key = std::format(
             "NVFP4MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, num_topk={})",
             num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens, num_topk);

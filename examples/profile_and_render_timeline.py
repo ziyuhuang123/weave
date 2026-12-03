@@ -11,6 +11,7 @@ any drawn string would contain a forbidden display string. With WEAVE_REDUCE_WAR
 the Panel C comm tracks that reduce during Middle are labeled, e.g.
 "W02..W03 (Dispatch -> Streaming Reduce)". --validate-only stops after the gate.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -148,8 +149,14 @@ def run_preset(preset_key: str) -> None:
     subprocess.run(["bash", str(script)], cwd=str(EXAMPLES_DIR), check=True)
 
 
-def validate_preview(preset_key: str, trace: Path | None, renderer: Path, validator: Path,
-                     report_json: Path | None = None, no_banner: bool = False) -> Path:
+def validate_preview(
+    preset_key: str,
+    trace: Path | None,
+    renderer: Path,
+    validator: Path,
+    report_json: Path | None = None,
+    no_banner: bool = False,
+) -> Path:
     """Resolve the preset trace exactly as the renderer does and run every red line on it."""
     p = PRESETS[preset_key]
     platform = p["platform"]
@@ -160,9 +167,13 @@ def validate_preview(preset_key: str, trace: Path | None, renderer: Path, valida
         raise SystemExit(f"ERROR: driver banner and renderer SHARED_BANNERS disagree for {platform}")
     resolved = Path(module.resolve_trace(module.platform_cfg(platform, trace=trace)))
     vmod = load_validator(validator)
-    rep = vmod.validate_trace(resolved, platform=platform,
-                              config_banner="" if no_banner else BANNERS[platform],
-                              repro_script="" if no_banner else f"examples/{p['script']}", renderer=module)
+    rep = vmod.validate_trace(
+        resolved,
+        platform=platform,
+        config_banner="" if no_banner else BANNERS[platform],
+        repro_script="" if no_banner else f"examples/{p['script']}",
+        renderer=module,
+    )
     vmod.print_report(rep)
     if report_json is not None:
         report_json.parent.mkdir(parents=True, exist_ok=True)
@@ -174,8 +185,9 @@ def validate_preview(preset_key: str, trace: Path | None, renderer: Path, valida
     return resolved
 
 
-def render_preview(preset_key: str, trace: Path | None, out_dir: Path, renderer: Path,
-                   no_banner: bool = False, title: str = "") -> None:
+def render_preview(
+    preset_key: str, trace: Path | None, out_dir: Path, renderer: Path, no_banner: bool = False, title: str = ""
+) -> None:
     p = PRESETS[preset_key]
     platform = p["platform"]
     if platform is None:
@@ -184,9 +196,12 @@ def render_preview(preset_key: str, trace: Path | None, out_dir: Path, renderer:
     if module.SHARED_BANNERS.get(platform) != BANNERS[platform]:
         raise SystemExit(f"ERROR: driver banner and renderer SHARED_BANNERS disagree for {platform}")
     cmd = [
-        sys.executable, str(renderer),
-        "--platform", platform,
-        "--out-dir", str(out_dir),
+        sys.executable,
+        str(renderer),
+        "--platform",
+        platform,
+        "--out-dir",
+        str(out_dir),
     ]
     if no_banner:
         cmd += ["--no-banner"]
@@ -209,13 +224,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--renderer", type=Path, default=RENDERER)
     ap.add_argument("--validator", type=Path, default=VALIDATOR)
-    ap.add_argument("--validate-only", action="store_true",
-                    help="run the WeaveProfiler red-line gate on the preset trace and stop")
+    ap.add_argument(
+        "--validate-only", action="store_true", help="run the WeaveProfiler red-line gate on the preset trace and stop"
+    )
     ap.add_argument("--validation-json", type=Path, default=None, help="write the red-line report as JSON")
-    ap.add_argument("--no-banner", action="store_true",
-                    help="draw no parameter banner (how the delivered README figures were rendered)")
-    ap.add_argument("--title", default="",
-                    help="explicit figure title (the sm103 / h20 renderer presets already title the delivered 4x EP4 figures)")
+    ap.add_argument(
+        "--no-banner", action="store_true", help="draw no parameter banner (used to render the README figures)"
+    )
+    ap.add_argument(
+        "--title", default="", help="explicit figure title (the sm103 / h20 presets already title the 4x EP4 figures)"
+    )
     args = ap.parse_args(argv)
     print_table(args.preset)
     if args.run:
@@ -226,8 +244,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.trace is not None and not args.trace.is_file():
         raise SystemExit(f"ERROR: trace not found: {args.trace}")
-    resolved = validate_preview(args.preset, args.trace, args.renderer, args.validator, args.validation_json,
-                                no_banner=args.no_banner)
+    resolved = validate_preview(
+        args.preset, args.trace, args.renderer, args.validator, args.validation_json, no_banner=args.no_banner
+    )
     if args.validate_only:
         return 0
     render_preview(args.preset, resolved, args.out_dir, args.renderer, no_banner=args.no_banner, title=args.title)

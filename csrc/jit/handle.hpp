@@ -45,7 +45,7 @@ DECL_LAZY_CUDA_DRIVER_FUNCTION(cuKernelGetFunction);
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuLaunchKernelEx);
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuTensorMapEncodeTiled);
 
-#if CUDART_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
+#if CUDART_VERSION >= 12080 and defined(WEAVE_JIT_USE_RUNTIME_API)
 
 // Use CUDA runtime API
 using LibraryHandle = cudaLibrary_t;
@@ -122,7 +122,7 @@ using LaunchAttrHandle = CUlaunchAttribute;
 
 // `cuLibraryEnumerateKernels` is supported since CUDA Driver API 12.4
 #if CUDA_VERSION >= 12040
-    #define DG_JIT_USE_LIBRARY_ENUM_KERNELS
+    #define WEAVE_JIT_USE_LIBRARY_ENUM_KERNELS
     DECL_LAZY_CUDA_DRIVER_FUNCTION(cuLibraryGetKernelCount);
     DECL_LAZY_CUDA_DRIVER_FUNCTION(cuLibraryEnumerateKernels);
     using LibraryHandle = CUlibrary;
@@ -137,7 +137,7 @@ static KernelHandle load_kernel(const std::filesystem::path& cubin_path, const s
     LibraryHandle library;
     KernelHandle kernel;
 
-#ifdef DG_JIT_USE_LIBRARY_ENUM_KERNELS
+#ifdef WEAVE_JIT_USE_LIBRARY_ENUM_KERNELS
     DG_CUDA_DRIVER_CHECK(lazy_cuLibraryLoadFromFile(&library, cubin_path.c_str(), nullptr, nullptr, 0, nullptr, nullptr, 0));
     unsigned int num_kernels;
     DG_CUDA_DRIVER_CHECK(lazy_cuLibraryGetKernelCount(&num_kernels, library));
@@ -163,7 +163,7 @@ static KernelHandle load_kernel(const std::filesystem::path& cubin_path, const s
 }
 
 static void unload_library(const LibraryHandle& library) {
-#ifdef DG_JIT_USE_LIBRARY_ENUM_KERNELS
+#ifdef WEAVE_JIT_USE_LIBRARY_ENUM_KERNELS
     const auto error = lazy_cuLibraryUnload(library);
 #else
     const auto error = lazy_cuModuleUnload(library);

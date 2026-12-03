@@ -2,8 +2,8 @@ import pytest
 import random
 import torch
 
-import deep_gemm
-from deep_gemm.testing import get_arch_major, test_filter
+import weave_moe
+from weave_moe.testing import get_arch_major, test_filter
 
 
 @test_filter(lambda: get_arch_major() >= 9)
@@ -20,9 +20,9 @@ def test_hc_prenorm_empty_layout_contract(splits, zero_batch_stride):
     s = torch.empty((0,) if splits is None else (splits, 0), device='cuda')
     if get_arch_major() != 12 and splits is not None and not zero_batch_stride:
         with pytest.raises(RuntimeError, match=r't.stride\(0\)'):
-            deep_gemm.tf32_hc_prenorm_gemm(a, b, d, s, num_splits=splits)
+            weave_moe.tf32_hc_prenorm_gemm(a, b, d, s, num_splits=splits)
     else:
-        deep_gemm.tf32_hc_prenorm_gemm(a, b, d, s, num_splits=splits)
+        weave_moe.tf32_hc_prenorm_gemm(a, b, d, s, num_splits=splits)
     assert d.numel() == s.numel() == 0
     assert (storage == 19).all()
 
@@ -52,7 +52,7 @@ def test_sm120_hc_prenorm_empty_validation(invalid):
     elif kind == 'shape':
         tensors[name] = torch.empty((splits, 0, n + 1) if name == 'd' else (splits + 1, 0), device='cuda')
     with pytest.raises(RuntimeError, match='Assertion'):
-        deep_gemm.tf32_hc_prenorm_gemm(tensors['a'], tensors['b'], tensors['d'], tensors['s'], num_splits=splits)
+        weave_moe.tf32_hc_prenorm_gemm(tensors['a'], tensors['b'], tensors['d'], tensors['s'], num_splits=splits)
 
 
 if __name__ == '__main__':
@@ -60,7 +60,7 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     for splits in (None, 1, 3):
         for zero_batch_stride in (False, True):

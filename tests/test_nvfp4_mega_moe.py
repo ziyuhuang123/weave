@@ -5,10 +5,10 @@ import torch
 import torch.distributed as dist
 from typing import Optional, Tuple
 
-import deep_gemm
-from deep_gemm.utils import cast_back_from_fp4
-from deep_gemm.utils.dist import dist_print, init_dist
-from deep_gemm.testing import calc_diff
+import weave_moe
+from weave_moe.utils import cast_back_from_fp4
+from weave_moe.utils.dist import dist_print, init_dist
+from weave_moe.testing import calc_diff
 
 
 def _quantize_to_fp4_e2m1_rne(x: torch.Tensor) -> torch.Tensor:
@@ -105,7 +105,7 @@ def _reference_expert_ffn(x_dq: torch.Tensor,
 # noinspection PyShadowingNames
 def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     rank_idx, num_ranks, group = init_dist(local_rank, num_local_ranks)
-    deep_gemm.set_pdl(bool(args.pdl))
+    weave_moe.set_pdl(bool(args.pdl))
     torch.manual_seed(args.seed + rank_idx)
     random.seed(args.seed + rank_idx)
 
@@ -123,7 +123,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Allocate symmetric memory
     num_shared_experts = args.num_shared_experts
-    buffer = deep_gemm.get_symm_buffer_for_mega_moe(
+    buffer = weave_moe.get_symm_buffer_for_mega_moe(
         group, num_experts,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
@@ -136,7 +136,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     # while still placing every FP4 input at the wrong offset.
     buffer.mma_type = 'fp8xfp4'
     try:
-        deep_gemm.fp4_fp4_mega_moe(None, None, None, buffer)
+        weave_moe.fp4_fp4_mega_moe(None, None, None, buffer)
         raise AssertionError('FP4 API accepted an FP8-layout symmetric buffer')
     except ValueError as exception:
         assert 'requires an fp4xfp4 symmetric buffer' in str(exception)
@@ -182,7 +182,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     l1_weights, l1_weights_dq = _quantize_weights_to_nvfp4(l1_weights_bf16)
     l2_weights, l2_weights_dq = _quantize_weights_to_nvfp4(l2_weights_bf16)
     transformed_l1_weights, transformed_l2_weights = (
-        deep_gemm.transform_weights_for_mega_moe(l1_weights, l2_weights))
+        weave_moe.transform_weights_for_mega_moe(l1_weights, l2_weights))
 
     # Optional per-local-expert scales (mirroring modelopt's `weight_scale_2`)
     if args.per_expert_alphas:
@@ -199,7 +199,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         shared_l2_weights = args.shared_weight_scale * torch.randn(
             (hidden, shared_intermediate_hidden), dtype=torch.bfloat16, device='cuda')
         transformed_shared_l1_weights, transformed_shared_l2_weights = (
-            deep_gemm.transform_weights_for_mega_moe(shared_l1_weights, shared_l2_weights))
+            weave_moe.transform_weights_for_mega_moe(shared_l1_weights, shared_l2_weights))
     else:
         shared_l1_weights, shared_l2_weights = None, None
         transformed_shared_l1_weights, transformed_shared_l2_weights = None, None
@@ -223,7 +223,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
         if y is None:
             y = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
-        deep_gemm.fp4_fp4_mega_moe(
+        weave_moe.fp4_fp4_mega_moe(
             y=y, l1_weights=transformed_l1_weights, l2_weights=transformed_l2_weights,
             sym_buffer=buffer,
             shared_l1_weights=transformed_shared_l1_weights,
@@ -381,7 +381,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         stable_x_ptr = x.data_ptr()
         ring_tokens = buffer.l1_acts.size(0)
         assert buffer.l2_acts.size(0) == ring_tokens
-        block_m = deep_gemm.get_block_m_for_mega_moe(
+        block_m = weave_moe.get_block_m_for_mega_moe(
             num_ranks, num_experts, buffer.num_max_tokens_per_rank,
             num_tokens, num_topk, 'fp4xfp4')
         assert ring_tokens > 0 and ring_tokens % block_m == 0
@@ -538,7 +538,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.require_ring_wrap and not args.stateful_checks:
         parser.error('--require-ring-wrap requires --stateful-checks')
-    if args.stateful_checks and int(os.getenv('DG_COMM_KERNEL_DEBUG', '0')):
-        parser.error('--stateful-checks requires DG_COMM_KERNEL_DEBUG=0: buffer clearing would hide stale state')
+    if args.stateful_checks and int(os.getenv('WEAVE_COMM_KERNEL_DEBUG', '0')):
+        parser.error('--stateful-checks requires WEAVE_COMM_KERNEL_DEBUG=0: buffer clearing would hide stale state')
 
     torch.multiprocessing.spawn(test, args=(args.num_processes, args), nprocs=args.num_processes)

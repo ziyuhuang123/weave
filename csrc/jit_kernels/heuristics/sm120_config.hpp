@@ -106,7 +106,7 @@ static SM120GemmConfig get_best_sm120_config(const SM120GemmDesc& desc) {
         .pipeline_config = pipeline_config,
         .launch_config = launch_config
     };
-    if (deep_jit::get_env<int>("DG_JIT_DEBUG") or deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
+    if (deep_jit::get_env<int>("WEAVE_JIT_DEBUG") or deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS")) {
         std::stringstream ss;
         ss << desc;
         const auto key = ss.str();

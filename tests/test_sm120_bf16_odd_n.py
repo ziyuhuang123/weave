@@ -2,8 +2,8 @@ import pytest
 import random
 import torch
 
-import deep_gemm
-from deep_gemm.testing import get_arch_major, test_filter
+import weave_moe
+from weave_moe.testing import get_arch_major, test_filter
 from sm120_test_storage import native_matrix
 from sm120_exercise import exercise_sm120_bf16_native, sm120_grouped_intervals
 
@@ -65,7 +65,7 @@ def exercise_sm120_bf16_odd_n_grouped(mode, n, nn, zero_padding, graph):
         return expected, valid
 
     def run():
-        deep_gemm.m_grouped_bf16_gemm_nt_contiguous(
+        weave_moe.m_grouped_bf16_gemm_nt_contiguous(
             a, b, d, metadata, use_psum_layout=mode == 'psum', ensure_zero_padding=zero_padding)
 
     def check(expected, valid):
@@ -84,10 +84,10 @@ def exercise_sm120_bf16_odd_n_grouped(mode, n, nn, zero_padding, graph):
         torch.testing.assert_close(b.cpu(), bv, rtol=0, atol=0)
         assert (b_storage[:8] == 19).all() and (b_storage[8 + bv.numel():] == 19).all()
 
-    old_alignment, old_pdl = deep_gemm.get_mk_alignment_for_contiguous_layout(), deep_gemm.get_pdl()
+    old_alignment, old_pdl = weave_moe.get_mk_alignment_for_contiguous_layout(), weave_moe.get_pdl()
     try:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
-        deep_gemm.set_pdl(graph)
+        weave_moe.set_mk_alignment_for_contiguous_layout(alignment)
+        weave_moe.set_pdl(graph)
         expected, valid = inputs(0)
         for _ in range(3):
             d.fill_(float('nan'))
@@ -110,8 +110,8 @@ def exercise_sm120_bf16_odd_n_grouped(mode, n, nn, zero_padding, graph):
                 torch.cuda.synchronize()
                 check(expected, valid)
     finally:
-        deep_gemm.set_pdl(old_pdl)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_pdl(old_pdl)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
     print(f' > Native SM120 BF16 odd-N grouped: {mode=}, {n=}, {nn=}, {zero_padding=}, {graph=}')
 
 
@@ -128,7 +128,7 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     for n in (1, 7, 17, 33):
         for dtype in (torch.bfloat16, torch.float32):

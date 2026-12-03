@@ -1,20 +1,143 @@
 """Single-SM100 MegaMoE lifecycle, shared-expert and main-API regressions."""
 
 import os
+import socket
 import unittest
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
-import deep_gemm
-from deep_gemm.mega import SymmBuffer
-from deep_gemm.utils import per_token_cast_to_fp8
-from deep_gemm.utils.dist import init_dist
-from test_mega_moe_situ import (
-    CASES, HIDDEN, INTERMEDIATE, NUM_EXPERTS, NUM_TOKENS,
-    _assert_rejected, _cast_weights_to_fp4, _decode_fp4, _decode_ue8m0,
-    _find_free_port, _reference, _validate_oracle,
-)
+import weave_moe
+from weave_moe.mega import SymmBuffer
+from weave_moe.utils import per_token_cast_to_fp4, per_token_cast_to_fp8
+from weave_moe.utils.dist import init_dist
+
+NUM_EXPERTS = 4
+NUM_TOKENS = 64
+HIDDEN = 1024
+INTERMEDIATE = 512
+
+
+class Case(NamedTuple):
+    activation: str
+    situ_beta: Optional[float]
+    situ_linear_beta: Optional[float]
+
+
+CASES = {
+    'swiglu': Case('swiglu', None, None),
+    'situ_hi': Case('situ', 4096.0, 4096.0),
+    'situ_gate_low': Case('situ', 0.25, 4096.0),
+    'situ_linear_low': Case('situ', 4096.0, 0.5),
+    'situ_tiny': Case('situ', 1e-40, 1e-40),
+}
+
+
+def _cast_weights_to_fp4(
+        bf16_weights: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    num_groups, n, k = bf16_weights.shape
+    w = torch.empty((num_groups, n, k // 2), device='cuda', dtype=torch.int8)
+    w_sf = torch.empty((num_groups, n, k // 32), device='cuda', dtype=torch.float)
+    for group_idx in range(num_groups):
+        w[group_idx], w_sf[group_idx] = per_token_cast_to_fp4(
+            bf16_weights[group_idx], use_ue8m0=True, gran_k=32)
+    w_sf = weave_moe.transform_sf_into_required_layout(
+        w_sf, n, k, (1, 32), num_groups)
+    return w, w_sf
+
+
+def _relative_l2(actual: torch.Tensor, reference: torch.Tensor) -> float:
+    actual_f = actual.float()
+    reference_f = reference.float()
+    denominator = max(torch.linalg.vector_norm(reference_f).item(), 1e-12)
+    return torch.linalg.vector_norm(actual_f - reference_f).item() / denominator
+
+
+def _decode_ue8m0(packed: torch.Tensor) -> torch.Tensor:
+    packed = packed.cpu().to(torch.int64)
+    exponents = torch.stack(
+        [(packed >> shift) & 255 for shift in (0, 8, 16, 24)], dim=-1)
+    return torch.pow(2.0, exponents.flatten(-2).double() - 127).float()
+
+
+def _decode_fp4(pair: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    packed, sf = pair
+    packed = packed.cpu().to(torch.int64)
+    codes = torch.stack((packed & 15, (packed >> 4) & 15), dim=-1).flatten(-2)
+    magnitudes = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device='cpu')
+    values = magnitudes[codes & 7] * torch.where(codes & 8 != 0, -1.0, 1.0)
+    return values * _decode_ue8m0(sf).repeat_interleave(32, dim=-1)
+
+
+def _requantize_fp8(x: torch.Tensor) -> torch.Tensor:
+    groups = x.reshape(x.shape[0], -1, 32)
+    amax = groups.abs().amax(dim=-1, keepdim=True).clamp_min(1e-4)
+    scale = torch.pow(2.0, torch.ceil(torch.log2(amax.double() / 448.0))).float()
+    return ((groups / scale).to(torch.float8_e4m3fn).float() * scale).reshape_as(x)
+
+
+def _reference(
+        x: torch.Tensor, l1: torch.Tensor, l2: torch.Tensor,
+        topk_idx: torch.Tensor, topk_weights: torch.Tensor, case: Case,
+        *, bf16: bool = False, shared: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        activation_clamp: Optional[float] = None
+) -> torch.Tensor:
+    topk_idx, topk_weights = topk_idx.cpu(), topk_weights.cpu()
+    output = torch.zeros((x.shape[0], l2.shape[1]), dtype=torch.float32, device='cpu')
+    for expert_idx in range(l1.shape[0]):
+        rows, slots = torch.where(topk_idx == expert_idx)
+        if rows.numel() == 0:
+            continue
+        projected = (x[rows].double() @ l1[expert_idx].double().T).float()
+        gate, up = projected.to(torch.bfloat16).float().chunk(2, dim=-1)
+        if activation_clamp is not None:
+            gate = gate.clamp(max=activation_clamp)
+            up = up.clamp(-activation_clamp, activation_clamp)
+        if case.activation == 'situ':
+            gated = torch.sigmoid(gate) * (case.situ_beta * torch.tanh(gate / case.situ_beta))
+            linear = case.situ_linear_beta * torch.tanh(up / case.situ_linear_beta)
+        else:
+            gated, linear = torch.nn.functional.silu(gate), up
+        activated = (gated * linear) * topk_weights[rows, slots, None]
+        quantized = activated.to(torch.bfloat16).float() if bf16 else _requantize_fp8(activated)
+        down = (quantized.double() @ l2[expert_idx].double().T).float().to(torch.bfloat16).float()
+        output.index_add_(0, rows, down)
+    if shared is not None:
+        shared_idx = torch.zeros((x.shape[0], 1), dtype=torch.long, device='cpu')
+        shared_weights = torch.ones((x.shape[0], 1), device='cpu')
+        shared_output = _reference(
+            x, shared[0].unsqueeze(0), shared[1].unsqueeze(0),
+            shared_idx, shared_weights, case, bf16=bf16,
+            activation_clamp=activation_clamp)
+        output += shared_output.float()
+    return output.to(torch.bfloat16)
+
+
+def _validate_oracle(actual: torch.Tensor, reference: torch.Tensor, label: str) -> None:
+    actual = actual.cpu()
+    assert torch.isfinite(actual.float()).all(), label
+    assert torch.isfinite(reference.float()).all(), label
+    if torch.count_nonzero(reference) == 0:
+        assert torch.count_nonzero(actual) == 0, label
+    else:
+        error = _relative_l2(actual, reference)
+        assert error < 0.02, f'{label}: decoded reference relative L2={error:.6f}'
+
+
+def _assert_rejected(call, label: str) -> None:
+    try:
+        call()
+    except (AssertionError, NotImplementedError, RuntimeError, ValueError):
+        return
+    raise AssertionError(f'Invalid contract accepted: {label}')
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return int(sock.getsockname()[1])
 
 
 def _cast_fp8(tensor):
@@ -25,7 +148,7 @@ def _cast_fp8(tensor):
     scales = torch.empty((groups, n, k // 32), dtype=torch.float32, device='cuda')
     for index in range(groups):
         values[index], scales[index] = per_token_cast_to_fp8(source[index], True, gran_k=32)
-    scales = deep_gemm.transform_sf_into_required_layout(scales, n, k, (1, 32), groups)
+    scales = weave_moe.transform_sf_into_required_layout(scales, n, k, (1, 32), groups)
     return (values.squeeze(0), scales.squeeze(0)) if squeeze else (values, scales)
 
 
@@ -35,7 +158,7 @@ def _decode_fp8(pair):
 
 
 def _shared_input_scales(buffer, scales, num_tokens):
-    block_m = deep_gemm.get_block_m_for_mega_moe(
+    block_m = weave_moe.get_block_m_for_mega_moe(
         1, NUM_EXPERTS, buffer.num_max_tokens_per_rank, num_tokens,
         buffer.num_topk, buffer.mma_type)
     rows = torch.arange(num_tokens, device='cuda')
@@ -70,7 +193,7 @@ class _Fixture:
             decode = _decode_fp4 if mma_type == 'fp8xfp4' else _decode_fp8
             l1, l2 = cast(l1), cast(l2)
             self.decoded_l1, self.decoded_l2 = decode(l1), decode(l2)
-        self.l1, self.l2 = deep_gemm.transform_weights_for_mega_moe(l1, l2)
+        self.l1, self.l2 = weave_moe.transform_weights_for_mega_moe(l1, l2)
         self.shared_l1 = self.shared_l2 = self.decoded_shared = None
         if shared_count:
             shared_l1 = randn((2 * INTERMEDIATE * shared_count, HIDDEN), 0.05)
@@ -80,7 +203,7 @@ class _Fixture:
             else:
                 shared_l1, shared_l2 = _cast_fp8(shared_l1), _cast_fp8(shared_l2)
                 self.decoded_shared = (_decode_fp8(shared_l1), _decode_fp8(shared_l2))
-            self.shared_l1, self.shared_l2 = deep_gemm.transform_weights_for_mega_moe(shared_l1, shared_l2)
+            self.shared_l1, self.shared_l2 = weave_moe.transform_weights_for_mega_moe(shared_l1, shared_l2)
 
     def reference(self, routes, weights, case, clamp=None):
         return _reference(
@@ -106,7 +229,7 @@ class _Fixture:
             activation=case.activation, activation_clamp=clamp, fast_math=False)
         if case.activation == 'situ':
             kwargs.update(situ_beta=case.situ_beta, situ_linear_beta=case.situ_linear_beta)
-        (deep_gemm.bf16_mega_moe if self.bf16 else deep_gemm.fp8_fp4_mega_moe)(**kwargs)
+        (weave_moe.bf16_mega_moe if self.bf16 else weave_moe.fp8_fp4_mega_moe)(**kwargs)
 
 
 def _routes(n=NUM_TOKENS, num_topk=2):
@@ -168,12 +291,12 @@ def _graph_lifecycle(fixture, buffer, case, clamp=None):
 
 
 def _base_reuse(group):
-    alignment = deep_gemm._C.get_token_alignment_for_mega_moe()
+    alignment = weave_moe._C.get_token_alignment_for_mega_moe()
     base = normal = smaller = other_group = None
     try:
         fixture = _Fixture('fp8xfp4', 0)
         base = SymmBuffer(group, NUM_EXPERTS, 2 * alignment, 2, HIDDEN, INTERMEDIATE,
-                          mma_type='fp8xfp4', activation='situ')
+                          mma_type='fp8xfp4', activation='swiglu')
         smaller = SymmBuffer(group, NUM_EXPERTS, alignment, 2, HIDDEN, INTERMEDIATE,
                              mma_type='fp8xfp4', activation='swiglu', base=base)
         assert smaller.buffer is base.buffer and smaller.handle is base.handle
@@ -215,17 +338,15 @@ def _base_reuse(group):
 
 def _worker(local_rank, port):
     os.environ.update(MASTER_ADDR='127.0.0.1', MASTER_PORT=str(port), WORLD_SIZE='1', RANK='0',
-                      DG_COMM_KERNEL_DEBUG='0')
+                      WEAVE_COMM_KERNEL_DEBUG='0')
     try:
         _, _, group = init_dist(local_rank, 1)
         torch.set_default_device('cpu')
         for mma_type, shared_count, case in (
             ('bf16xbf16', 1, CASES['swiglu']),
-            ('fp8xfp8', 1, CASES['swiglu']),
             ('fp8xfp4', 0, CASES['swiglu']),
-            ('fp8xfp4', 0, CASES['situ_gate_low']),
-            ('fp8xfp4', 1, CASES['situ_gate_low']),
-            ('fp8xfp4', 2, CASES['situ_linear_low']),
+            ('fp8xfp4', 1, CASES['swiglu']),
+            ('fp8xfp4', 2, CASES['swiglu']),
         ):
             buffer = SymmBuffer(group, NUM_EXPERTS, NUM_TOKENS, 2, HIDDEN, INTERMEDIATE,
                                 num_shared_experts=shared_count, mma_type=mma_type,
@@ -236,8 +357,15 @@ def _worker(local_rank, port):
                 _graph_lifecycle(fixture, buffer, case, clamp)
             finally:
                 buffer.destroy()
+        # The SM10x fp8xfp8 weight spelling and the situ activation were removed;
+        # both must be refused on the host instead of launched (see corr07_1_situ).
+        _assert_rejected(lambda: SymmBuffer(group, NUM_EXPERTS, NUM_TOKENS, 2, HIDDEN,
+                                            INTERMEDIATE, mma_type='fp8xfp8'), 'legacy fp8xfp8 buffer')
+        _assert_rejected(lambda: SymmBuffer(group, NUM_EXPERTS, NUM_TOKENS, 2, HIDDEN,
+                                            INTERMEDIATE, mma_type='fp8xfp4',
+                                            activation='situ'), 'situ activation')
         _base_reuse(group)
-        for mma_type in ('bf16xbf16', 'fp8xfp8', 'fp8xfp4'):
+        for mma_type in ('bf16xbf16', 'fp8xfp4'):
             buffer = SymmBuffer(group, NUM_EXPERTS, NUM_TOKENS, 3, HIDDEN, INTERMEDIATE,
                                 num_shared_experts=2, mma_type=mma_type)
             try:

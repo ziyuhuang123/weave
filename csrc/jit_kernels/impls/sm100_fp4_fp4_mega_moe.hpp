@@ -36,7 +36,8 @@ static void sm100_fp4_fp4_mega_moe(
     const float& activation_clamp,
     const bool& fast_math,
     const void* l1_alphas, const void* l2_alphas, const void* a2_scales,
-    const float& routed_scaling_factor
+    const float& routed_scaling_factor,
+    const WeaveLaunchConfig& launch_config = WeaveLaunchConfig::startup_env()
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -48,7 +49,7 @@ static void sm100_fp4_fp4_mega_moe(
     const auto config = get_mega_moe_config(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
-        num_ring_tokens, num_sf_ring_tokens);
+        num_ring_tokens, num_sf_ring_tokens, launch_config);
 
     // View all packed-FP4 tensors as raw bytes: TMA moves plain byte rows, so the
     // K dimensions below are all `elements / 2`
@@ -160,6 +161,7 @@ static void sm100_fp4_fp4_mega_moe(
     // throttle and the ring / thread-layout static asserts).
     const auto& knobs = config.knobs;
     std::ostringstream knob_macros;
+    knob_macros << "// WeaveLaunchConfig: " << launch_config.cache_key() << "\n";
     // Single locality domain: this backend has no SM-domain routing.
     knob_macros << "#define WEAVE_LOCALITY_DOMAINS 1\n";
     knob_macros << "#define WEAVE_PRECISION_MODE " << knobs.precision_mode << "u\n";
@@ -168,8 +170,8 @@ static void sm100_fp4_fp4_mega_moe(
     knob_macros << "#define WEAVE_DISPATCH_WARPS " << (config.num_dispatch_threads / 32) << "\n";
     knob_macros << "#define WEAVE_REDUCE_WARPS " << knobs.reduce_warps << "\n";
     knob_macros << "#define WEAVE_SM0_STREAM_SCHED " << knobs.sm0_stream_sched << "\n";
-    knob_macros << "#define WEAVE_RUNTIME_POLICY " << (weave_knobs::runtime_policy_enabled(knobs) ? 1 : 0) << "\n";
-    weave_knobs::emit_cta0_profile_macros(knob_macros);
+    knob_macros << "#define WEAVE_RUNTIME_POLICY " << (weave_knobs::runtime_policy_enabled(knobs, launch_config) ? 1 : 0) << "\n";
+    weave_knobs::emit_cta0_profile_macros(knob_macros, launch_config);
     knob_macros << "#define WEAVE_L2_KBLOCK_DEP " << knobs.l2_kblock_dep << "\n";
     knob_macros << "#define WEAVE_RING_BLOCKS " << knobs.ring_blocks << "\n";
     knob_macros << "#define WEAVE_EARLY_STREAM_REDUCE " << knobs.early_stream_reduce << "\n";
@@ -190,6 +192,9 @@ static void sm100_fp4_fp4_mega_moe(
         weave_knobs::resolve_tmem_pipeline_mode(knobs, static_cast<uint32_t>(config.block_m))) << "\n";
     knob_macros << "#define WEAVE_SCHED_L2_RATIO " << knobs.sched_l2_ratio << "\n";
     knob_macros << "#define WEAVE_REG_BALANCE " << knobs.reg_balance << "\n";
+    // Overlap the routing-weight peer read with the data/SF pull round trip (default ON;
+    // verified bit-identical and faster on small/medium H with zero cross-model regressions).
+    knob_macros << "#define WEAVE_PULL_EARLY_WEIGHT " << launch_config.get_single<int>("WEAVE_PULL_EARLY_WEIGHT", 1) << "\n";
 
     const std::string kernel_source = std::format(R"(
 {}
@@ -233,7 +238,7 @@ static void __instantiate_kernel() {{
         to_string(activation_clamp),
         fast_math ? "true" : "false");
 
-    // Compile-only mode (`DG_JIT_COMPILE_ONLY=1`): build the cubin but never load or launch it,
+    // Compile-only mode (`WEAVE_JIT_COMPILE_ONLY=1`): build the cubin but never load or launch it,
     // so any target arch / SM count can be compiled on any device.
     if (compile_only_enabled()) {
         jit->compile_without_load("sm100_fp4_fp4_mega_moe", kernel_source);

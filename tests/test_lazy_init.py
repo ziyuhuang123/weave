@@ -1,7 +1,7 @@
 import argparse
 import torch
 import torch.multiprocessing as mp
-import deep_gemm
+import weave_moe
 
 
 def main(local_rank: int):

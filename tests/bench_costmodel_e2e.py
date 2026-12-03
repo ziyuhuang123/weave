@@ -1,28 +1,27 @@
 #!/usr/bin/env python3
-"""End-to-end validation of the measured Weave cost model (deep_gemm/mega/costmodel.py).
+"""End-to-end validation of the measured Weave cost model (weave_moe/mega/costmodel.py).
 
 For every (S_global, routing) cell, inside ONE process group and one palindromic timing
 window, measure:
   * every GEMM-tuple variant of an L1 operator profile (`--op-profile`), with env
     base_env + variant.env;
   * `hw_default`   = the L0 hardware env alone (base_env);
-  * `compiled_default` = the compiled defaults ({}), nothing injected;
-  * `legacy_autotune` (optional, `--legacy-envs`) = the old autotune bucket env for the
-    bucket whose S is nearest in log2(S).
+  * `compiled_default` = the compiled defaults ({}), nothing injected.
 Then predict every variant from the routing of THIS step
-(`costmodel.rank_histograms_from_topk(wl.topk_global, E, world)`), take the predicted
+(`costmodel.features_from_topk(wl.topk_global, E, world, bms)`), take the predicted
 argmin as the model's choice, and report
   * the regret against the measured oracle (fastest of all arms) and the ratios against
-    the compiled defaults / hw defaults / legacy autotune;
+    the compiled defaults / hw defaults;
   * the prediction error of every variant and the Spearman rank correlation between
     predictions and measurements;
   * whether the model picked the measured-best variant.
-With `--check-runtime 1` it also drives `autotune.select_launch_env()` in eager mode with
-WEAVE_COSTMODEL_FILE set and checks that the runtime selector reports
-source == "costmodel" and the same variant as the offline cost model, and times the
-selector (cached and with the routing cache invalidated on every call).
+With `--check-runtime 1` it also drives `selector.RuntimeSelector.select()` in eager mode
+against an explicit StartupEnv pointing at the op profile, and checks that the runtime
+selector reports source == "costmodel" and the same variant as the offline cost model.
+The selector is timed twice: steady state, and with a fresh routing written into the
+buffer before every call.  No process environment variable is written at any point.
 
-The routings come from `autotune.make_routing` (uniform / skew / zipf:a / spread /
+The routings come from `workload.make_routing` (uniform / skew / zipf:a / spread /
 concentrated) -- NOT the synthetic grid routings the L1 calibration used (every active
 expert gets exactly r rows) -- so this is an out-of-sample check by construction.
 
@@ -119,36 +118,68 @@ def ratio(num, den):
     return None if (num is None or not den) else round(float(num) / float(den), 5)
 
 
-def select_legacy_env(table, s_global: int):
-    """`--legacy-envs` = {"<S>": {WEAVE_*: ...}}: nearest calibrated bucket in log2(S).
+# Mirrors get_block_config_for_mega_moe() in csrc/jit_kernels/heuristics/nvfp4_mega_moe.hpp:
+# (expected tokens/expert threshold, block_m, store_block_m); above the last tier it is 192/32.
+NVFP4_AUTO_TIERS = ((8.5, 16, 8), (16.5, 32, 16), (32.5, 64, 32), (64.5, 96, 16), (96.5, 128, 32))
 
-    Ties go to the larger bucket (the rule autotune.select_bucket uses).  Returns
-    (bucket_S, env) or (None, None) when the table is empty / unparsable.
+
+def nvfp4_auto_block_config(s_global: int, num_experts: int, num_topk: int):
+    """The (block_m, store_block_m) the nvfp4 heuristic picks with no WEAVE_* injected."""
+    expected = float(s_global) * float(num_topk) / float(num_experts)
+    for thr, bm, store in NVFP4_AUTO_TIERS:
+        if expected <= thr:
+            return bm, store
+    return 192, 32
+
+
+def bf16_auto_block_config(s_global: int, num_experts: int, num_topk: int, world: int):
+    """Same for bf16: the ``not d3_opt`` branch of get_block_config_for_mega_moe (mega_moe.hpp).
+
+    d3_opt is only enabled by explicit WEAVE_ tuning knobs, so it is off for the default arms.
+    The MXFP8FP4-only sub-branches are omitted because this is the bf16 path.
+    ``num_experts / num_ranks`` is integer division in the C++ and is mirrored here.
     """
-    if not table:
-        return None, None
-    s = max(1, int(s_global))
-    best = None  # (distance, bucket_S, env)
-    for k, env in table.items():
-        try:
-            ks = int(k)
-        except (TypeError, ValueError):
-            continue
-        if ks <= 0:
-            continue
-        d = abs(math.log2(s) - math.log2(ks))
-        if best is None or d < best[0] - 1e-12 or (abs(d - best[0]) <= 1e-12 and ks > best[1]):
-            best = (d, ks, dict(env or {}))
-    return (best[1], best[2]) if best else (None, None)
+    x = float(s_global) * float(num_topk) / float(num_experts)
+    covered = x + math.sqrt(x)
+    if x <= 8.5:
+        return 16, 8
+    if x <= 16.5:
+        return 32, 16
+    if x <= 32.5:
+        return (32, 16) if (covered <= 32.0 and num_experts // world > 64) else (64, 16)
+    if x <= 64.5:
+        return 96, 16
+    if x <= 96.5:
+        return 128, 32
+    blocks = math.ceil(covered / 240)
+    if blocks == 1 and covered > 192 and num_experts // world < 14:
+        blocks = 2
+    chosen = 240
+    for cand in (64, 80, 96, 128, 192, 240):
+        chosen = cand
+        if blocks * cand >= covered:
+            break
+    store = 16 if chosen <= 64 else (32 if chosen <= 192 else 40)
+    return chosen, store
 
 
-def plan_arms(base_env, variant_deltas, legacy_env=None):
+def auto_block_config(mma: str, s_global: int, num_experts: int, num_topk: int, world: int):
+    """Resolved (block_m, store_block_m) of the compiled default, or None if not mirrored."""
+    if mma == "fp4xfp4":
+        return nvfp4_auto_block_config(s_global, num_experts, num_topk)
+    if mma == "bf16":
+        return bf16_auto_block_config(s_global, num_experts, num_topk, world)
+    return None
+
+
+def plan_arms(base_env, variant_deltas, auto_cfg=None):
     """Ordered arm plan for one cell, de-duplicated by env.
 
     variant_deltas: [(name, delta)] exactly as stored in the L1 op profile; every variant
-    arm runs with base_env + delta.  `hw_default` is base_env, `compiled_default` is {},
-    `legacy_autotune` (when legacy_env is not None) is the legacy env verbatim (the old
-    autotune bucket env is a complete env for the old selector).
+    arm runs with base_env + delta.  `hw_default` is base_env, `compiled_default` is {}.
+
+    auto_cfg: optional (block_m, store_block_m) the heuristic resolves to for this cell.
+    When given, the two default arms share a measurement with the matching variant arm.
 
     Returns (names, envs, index_of, alias_of):
       names     every requested arm, in order (variants first)
@@ -160,11 +191,38 @@ def plan_arms(base_env, variant_deltas, legacy_env=None):
     wanted = [(str(n), {**base, **dict(d)}) for n, d in variant_deltas]
     wanted.append(("hw_default", dict(base)))
     wanted.append(("compiled_default", {}))
-    if legacy_env is not None:
-        wanted.append(("legacy_autotune", dict(legacy_env)))
+    identity = {}
+    if auto_cfg is not None:
+        bm, store = auto_cfg
+        gemm_keys = {"WEAVE_GEMM1_CONFIG", "WEAVE_GEMM2_CONFIG"}
+
+        def cfg_of(e):
+            g1, g2 = str(e.get("WEAVE_GEMM1_CONFIG", "")), str(e.get("WEAVE_GEMM2_CONFIG", ""))
+            if not g1 or g1 != g2:
+                return None
+            p = g1.split(":")
+            if len(p) < 2:
+                return None
+            try:
+                return int(p[0]), int(p[1])
+            except ValueError:
+                return None
+
+        # hw_default runs base_env; a variant that adds only the two GEMM configs naming the
+        # auto pick compiles to the same device code.  compiled_default runs {} so it can only
+        # alias when base_env is empty.
+        for _n, d in variant_deltas:
+            e = {**base, **dict(d)}
+            if set(e) - set(base) - gemm_keys:
+                continue
+            if cfg_of(e) == (bm, store):
+                identity["hw_default"] = env_key(e)
+                if not base:
+                    identity["compiled_default"] = env_key(e)
+                break
     names, envs, index_of, canon, alias_of = [], [], {}, {}, {}
     for n, e in wanted:
-        k = env_key(e)
+        k = identity.get(n, env_key(e))
         if k in canon:
             names.append(n)
             index_of[n] = index_of[canon[k]]
@@ -203,8 +261,6 @@ def summarize(cells):
         model_oracle_frac=_round(sum(oracle_picks) / len(oracle_picks), 5) if oracle_picks else None,
         geomean_model_over_compiled_default=_round(geomean(col("model_over_compiled_default"))),
         geomean_model_over_hw_default=_round(geomean(col("model_over_hw_default"))),
-        geomean_model_over_legacy=_round(geomean(col("model_over_legacy"))),
-        n_cells_with_legacy=len(col("model_over_legacy")),
         n_variant_predictions=len(errs),
         pred_abs_rel_err_median=_round(percentile(errs, 50)),
         pred_abs_rel_err_p90=_round(percentile(errs, 90)),
@@ -222,116 +278,106 @@ def summarize(cells):
 # Runtime selector check (torch is imported by the caller)
 # =============================================================================
 
-def selector_wiring(at):
-    """Static picture of the runtime cost-model wiring (diagnostic, recorded once per run).
-
-    A `False` in `select_launch_env_builds_hist_fn` means the runtime selector never sees the
-    real per-step routing and falls back to its expected-uniform histogram, so every cell's
-    `runtime.variant` will differ from the offline prediction.
-    """
+def selector_wiring(selector_mod, features_mod, config_mod):
+    """Static picture of the runtime cost-model wiring (diagnostic, recorded once per run)."""
     import dataclasses
     import inspect
-    try:
-        fields = {f.name for f in dataclasses.fields(at.Selection)}
-    except Exception:                           # noqa: BLE001 - diagnostic only
-        fields = set()
-    try:
-        parameters = inspect.signature(at.RuntimeSelector.select).parameters
-        has_hist_arg = "hist_fn" in parameters
-        has_feat_arg = "feat_fn" in parameters
-    except Exception:                           # noqa: BLE001
-        has_hist_arg = None
-        has_feat_arg = None
-    try:
-        src = inspect.getsource(at.select_launch_env)
-    except Exception:                           # noqa: BLE001
-        src = ""
+    fields = {f.name for f in dataclasses.fields(selector_mod.Selection)}
+    params = inspect.signature(selector_mod.RuntimeSelector.select).parameters
+    src = inspect.getsource(selector_mod.RuntimeSelector)
     return dict(
         selection_has_variant="variant" in fields,
         selection_has_predicted_us="predicted_us" in fields,
-        select_accepts_hist_fn=has_hist_arg,
-        select_accepts_feat_fn=has_feat_arg,
-        select_launch_env_builds_hist_fn=("hist_fn=" in src),
-        select_launch_env_builds_feat_fn=("feat_fn=" in src),
-        non_tuning_env_has_costmodel_file="WEAVE_COSTMODEL_FILE" in getattr(at, "_NON_TUNING_ENV", frozenset()),
+        selection_has_features_age="features_age" in fields,
+        select_accepts_site="site" in params,
+        select_accepts_config="config" in params,
+        select_uses_fixed_lag_tracker="FixedLagFeatureTracker" in src,
+        select_uses_integer_matrix="select_matrix" in src,
+        selector_never_writes_environ=("os.environ" not in src),
+        tracker_has_fixed_ring=hasattr(features_mod, "FixedLagFeatureTracker"),
+        non_tuning_env_has_costmodel_file="WEAVE_COSTMODEL_FILE" in config_mod.NON_TUNING_ENV,
     )
 
 
-def runtime_path_check(at, wl, mma, op_path, expected_variant, expected_pred_us, n_calls: int = 20,
-                       expected_env=None):
-    """Drive autotune.select_launch_env() in eager mode and verify the cost-model wiring.
+def runtime_path_check(selector_mod, config_mod, wl, mma, op_path, expected_variant,
+                       expected_pred_us, n_calls: int = 20, expected_env=None, site=0):
+    """Drive ``RuntimeSelector.select()`` in eager mode and verify the cost-model wiring.
 
-    Sets WEAVE_COSTMODEL_FILE for the duration of the check, times the selector with warm
-    statistics and again with the routing cache invalidated before every call (in-place
-    `topk_idx.add_(0)` bumps `_version`), then restores the environment and clears the
-    process-wide selector cache.  `ok` requires source == "costmodel", the same variant as
-    the offline cost model, the same predicted us and (when given) the same injected env.
+    The selector gets an explicit ``StartupEnv`` naming the op profile; the process
+    environment is never touched.  Times the selector in steady state and again with a
+    fresh routing written into the buffer before every call.  ``ok`` requires
+    source == "costmodel", the same variant / predicted us as the offline cost model and
+    (when given) the same injected env.
     """
     res = dict(expected_variant=expected_variant,
                expected_predicted_us=_round(expected_pred_us, 3))
-    saved = {k: os.environ.get(k) for k in ("WEAVE_COSTMODEL_FILE", "WEAVE_AUTOTUNE")}
-    sel_obj = at.get_runtime_selector()
-    try:
-        os.environ["WEAVE_COSTMODEL_FILE"] = str(op_path)
-        os.environ.pop("WEAVE_AUTOTUNE", None)
-        sel_obj.clear()
-        res["manual_keys"] = list(at.manual_env_keys())
-        s0 = at.select_launch_env(wl.buffer, wl.y, mma)
-        res["source"] = getattr(s0, "source", None)
-        res["variant"] = getattr(s0, "variant", None)
-        res["predicted_us"] = _round(getattr(s0, "predicted_us", None), 3)
-        res["env"] = dict(getattr(s0, "env", {}) or {})
-        res["source_ok"] = res["source"] == "costmodel"
-        res["variant_matches"] = res["variant"] == expected_variant
-        res["predicted_us_abs_delta"] = (
-            None if (res["predicted_us"] is None or res["expected_predicted_us"] is None)
-            else round(abs(res["predicted_us"] - res["expected_predicted_us"]), 3))
-        # selector overhead with warm (sticky) statistics
-        t = []
-        for _ in range(int(n_calls)):
-            t0 = time.perf_counter()
-            at.select_launch_env(wl.buffer, wl.y, mma)
-            t.append((time.perf_counter() - t0) * 1e6)
-        res["overhead_us"] = round(statistics.median(t), 3)
-        # ... and with the routing cache invalidated before every call
-        bump_ok = True
-        try:
-            wl.buffer.topk_idx.add_(0)
-        except Exception:                       # noqa: BLE001 - a read-only view is not fatal
-            bump_ok = False
-        t, last = [], s0
-        for _ in range(int(n_calls)):
-            if bump_ok:
-                wl.buffer.topk_idx.add_(0)
-            t0 = time.perf_counter()
-            last = at.select_launch_env(wl.buffer, wl.y, mma)
-            t.append((time.perf_counter() - t0) * 1e6)
-        res["version_bump_ok"] = bump_ok
-        res["overhead_invalidated_us"] = round(statistics.median(t), 3)
-        res["invalidated_variant"] = getattr(last, "variant", None)
-        res["invalidated_predicted_us"] = _round(getattr(last, "predicted_us", None), 3)
-        res["env_matches"] = (None if expected_env is None
-                              else env_key(res["env"]) == env_key(expected_env))
-        res["ok"] = bool(res["source_ok"] and res["variant_matches"]
-                         and res["env_matches"] is not False
-                         and (res["predicted_us_abs_delta"] is None
-                              or res["predicted_us_abs_delta"] <= 0.01))
-        if not res["ok"]:
-            res["error"] = (f"runtime selector disagrees with the offline cost model: "
-                            f"source={res['source']!r} (want 'costmodel'), "
-                            f"variant={res['variant']!r} (want {expected_variant!r}), "
-                            f"predicted_us={res['predicted_us']} (want {res['expected_predicted_us']}), "
-                            f"env_matches={res['env_matches']}")
-    except Exception as exc:                    # noqa: BLE001 - recorded, never fatal per cell
-        res["ok"] = False
-        res["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-    finally:
-        for k, old in saved.items():
-            if old is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = old
-        sel_obj.clear()
+    env = config_mod.StartupEnv(costmodel_file=str(op_path))
+    sel_obj = selector_mod.RuntimeSelector(startup_env=env)
+    res["manual_keys"] = list(env.manual_keys)
+    import torch
+    tokens = int(wl.tokens)
+    sel_obj.select(wl.buffer, tokens, mma, site=site)   # step 0: no lag-1 features yet
+    torch.cuda.synchronize()
+    s0 = sel_obj.select(wl.buffer, tokens, mma, site=site)
+    res["source"] = s0.source
+    res["variant"] = s0.variant
+    res["predicted_us"] = _round(s0.predicted_us, 3)
+    res["features_age"] = s0.features_age
+    res["env"] = dict(s0.config.to_env_dict())
+    res["source_ok"] = res["source"] == "costmodel"
+    res["variant_matches"] = res["variant"] == expected_variant
+    res["predicted_us_abs_delta"] = (
+        None if (res["predicted_us"] is None or res["expected_predicted_us"] is None)
+        else round(abs(res["predicted_us"] - res["expected_predicted_us"]), 3))
+    t = []
+    for _ in range(int(n_calls)):
+        t0 = time.perf_counter()
+        sel_obj.select(wl.buffer, tokens, mma, site=site)
+        t.append((time.perf_counter() - t0) * 1e6)
+    res["overhead_us"] = round(statistics.median(t), 3)
+    # ... and with the routing rewritten before every call (a real new step, not a cache bump)
+    t, last = [], s0
+    for _ in range(int(n_calls)):
+        wl.buffer.topk_idx[:tokens].copy_(wl.topk_local)
+        t0 = time.perf_counter()
+        last = sel_obj.select(wl.buffer, tokens, mma, site=site)
+        t.append((time.perf_counter() - t0) * 1e6)
+    res["overhead_invalidated_us"] = round(statistics.median(t), 3)
+    res["invalidated_variant"] = last.variant
+    res["invalidated_predicted_us"] = _round(last.predicted_us, 3)
+    res["env_matches"] = (None if expected_env is None
+                          else env_key(res["env"]) == env_key(expected_env))
+    artifact_ok = True
+    device_error = 0
+    if getattr(wl, "family", None) == "cdna3":
+        from weave_moe.mega import costmodel as cm
+        from weave_moe.mega import weave_mega_moe
+        weave_mega_moe(wl.y, wl.l1, wl.l2, wl.buffer, mma_type=mma, site=site, config=s0.config)
+        torch.cuda.synchronize()
+        prof_art = (cm.load_op_profile(op_path).method.get("amd_artifacts") or {}).get(expected_variant)
+        expected_artifact = (prof_art if isinstance(prof_art, dict) and prof_art.get("co")
+                             else wl.artifacts[expected_variant])
+        launched_art = getattr(wl.buffer.runtime, "last_artifact", None) or {}
+        res["artifact_co"] = launched_art.get("co")
+        res["artifact_sha256"] = launched_art.get("co_sha256")
+        res["expected_artifact_co"] = expected_artifact["co"]
+        res["expected_artifact_sha256"] = expected_artifact["co_sha256"]
+        device_error = wl.device_error()
+        artifact_ok = bool(res["artifact_sha256"] == expected_artifact["co_sha256"]
+                           and res["artifact_co"] == expected_artifact["co"] and device_error == 0)
+    res["artifact_ok"] = artifact_ok
+    res["device_error"] = device_error
+    res["ok"] = bool(res["source_ok"] and res["variant_matches"]
+                     and res["env_matches"] is not False and artifact_ok
+                     and (res["predicted_us_abs_delta"] is None
+                          or res["predicted_us_abs_delta"] <= 0.01))
+    if not res["ok"]:
+        res["error"] = (f"runtime selector disagrees with the offline cost model: "
+                        f"source={res['source']!r} (want 'costmodel'), "
+                        f"variant={res['variant']!r} (want {expected_variant!r}), "
+                        f"predicted_us={res['predicted_us']} (want {res['expected_predicted_us']}), "
+                        f"env_matches={res['env_matches']}")
+    sel_obj.clear()
     return res
 
 
@@ -342,30 +388,44 @@ def runtime_path_check(at, wl, mma, op_path, expected_variant, expected_pred_us,
 def worker(local_rank, args):
     import torch
     import torch.distributed as dist
-    from deep_gemm.utils.dist import init_dist
+    from weave_moe.utils.dist import init_dist
     rank, world, group = init_dist(local_rank, args.num_processes)
-    from deep_gemm.mega import autotune as at
-    from deep_gemm.mega import costmodel as cm
+    from weave_moe.mega import config as cfgmod
+    from weave_moe.mega import costmodel as cm
+    from weave_moe.mega import features as featmod
+    from weave_moe.mega import fingerprint as fp
+    from weave_moe.mega import selector as selmod
+    from weave_moe.mega import workload as wlmod
     log = print if rank == 0 else (lambda *a, **k: None)
 
-    # Every arm below is expressed as an explicit env; never let a caller's WEAVE_* leak in.
-    for k in at.manual_env_keys():
-        os.environ.pop(k, None)
+    # Every arm below is an explicit WeaveConfig; a caller's WEAVE_* must not leak in.
+    startup = cfgmod.get_startup_env()
+    if startup.manual_keys:
+        raise SystemExit(f"[cm-e2e] unset these WEAVE_* before running: {startup.manual_keys}")
 
-    hw = at.query_fingerprint(world)
+    hw = fp.query_fingerprint(world)
     fam = hw.family
-    if fam not in ("blackwell", "hopper"):
-        raise SystemExit(f"[cm-e2e] unsupported family {fam!r} (this bench supports SM10x / SM90)")
-    E, K, H, I = at.resolve_model_preset(args.model)
-    mma = at.default_mma_type(fam)
+    if fam not in ("blackwell", "hopper", "cdna3"):
+        raise SystemExit(f"[cm-e2e] unsupported family {fam!r} (supports SM10x / SM90 / gfx942 EP8)")
+    if fam == "cdna3" and world != 8:
+        raise SystemExit("[cm-e2e] gfx942 .co validation requires EP8")
+    from weave_moe.mega.precision import canonical_precision
+    E, K, H, I = fp.resolve_model_preset(args.model)
 
     op_path = Path(args.op_profile).expanduser()
     if not op_path.is_file():
         raise SystemExit(f"[cm-e2e] op profile not found: {op_path}")
     prof = cm.load_op_profile(op_path)
     pm = dict(prof.model)
+    pm_mma = canonical_precision(pm["mma_type"]) if pm.get("mma_type") else ""
+    if getattr(args, "mma_type", "auto") not in (None, "", "auto"):
+        mma = canonical_precision(args.mma_type)
+    elif pm_mma:
+        mma = pm_mma
+    else:
+        mma = fp.default_mma_type(fam)
     dims_ok = all(int(pm.get(k, -1)) == v for k, v in (("E", E), ("K", K), ("H", H), ("I", I)))
-    dims_ok = dims_ok and str(pm.get("mma_type", "")) == mma and int(pm.get("shared", 0)) == 0
+    dims_ok = dims_ok and pm_mma == mma and int(pm.get("shared", 0)) == 0
     if not dims_ok:
         log(f"[cm-e2e] WARNING op profile model {pm} does not match runtime "
             f"(E={E} K={K} H={H} I={I} mma={mma} shared=0)")
@@ -385,26 +445,58 @@ def worker(local_rank, args):
     s_list = [int(x) for x in str(args.s_list).split(",") if x.strip()]
     routings = [x.strip() for x in str(args.routings).split(",") if x.strip()]
     buf_s = max([args.buffer_s] + s_list)
-    wl = at.MoEWorkload(group, hw, E, K, H, I, mma, (buf_s + world - 1) // world, seed=args.seed)
-    timer = at.Timer(wl, "graph" if fam == "blackwell" else "eager", rounds=args.rounds)
-
-    legacy_table = None
-    if args.legacy_envs:
-        legacy_table = json.loads(Path(args.legacy_envs).expanduser().read_text(encoding="utf-8"))
-        if not isinstance(legacy_table, dict):
-            raise SystemExit("[cm-e2e] --legacy-envs must be a JSON object {S: {WEAVE_*: ...}}")
+    if fam == "cdna3":
+        from weave_moe.mega.amd_co import normalize_ep8_env, sha256_file
+        from weave_moe.mega.amd_ep8 import AMDEP8Timer, AMDEP8Workload
+        wl = AMDEP8Workload(group, hw, E, K, H, I, mma, (buf_s + world - 1) // world, seed=args.seed)
+        timer = AMDEP8Timer(wl, rounds=args.rounds)
+        artifacts = prof.method.get("amd_artifacts", {})
+        arm_envs = {v.name: {**base_env, **dict(v.env)} for v in variants}
+        arm_envs["hw_default"] = dict(base_env)
+        arm_envs["compiled_default"] = {}
+        missing_names, missing_envs = [], []
+        for name in [v.name for v in variants] + ["hw_default", "compiled_default"]:
+            art = artifacts.get(name) if isinstance(artifacts, dict) else None
+            co_path = Path(art["co"]) if (isinstance(art, dict) and art.get("co")) else None
+            if co_path is not None and co_path.is_file():
+                artifact = dict(art)
+                actual_sha = sha256_file(co_path)
+                if actual_sha != artifact["co_sha256"]:
+                    raise SystemExit(f"[cm-e2e] AMD artifact SHA mismatch for {name}")
+                wl.artifacts[name] = artifact
+                wl.buffer.prebuilt[tuple(sorted(normalize_ep8_env(artifact["env"]).items()))] = artifact
+            else:
+                missing_names.append(name)
+                missing_envs.append(arm_envs[name])
+        if missing_names:
+            if rank == 0:
+                log(f"[cm-e2e] building {len(missing_names)} MI308X .co arm(s) via AMDCoRegistry: {missing_names}")
+                wl.prebuild(missing_envs, missing_names)
+            dist.barrier(group=group)
+            if rank != 0:
+                wl.prebuild(missing_envs, missing_names)
+            dist.barrier(group=group)
+    else:
+        wl = wlmod.MoEWorkload(group, hw, E, K, H, I, mma, (buf_s + world - 1) // world, seed=args.seed)
+        timer = wlmod.Timer(wl, "graph" if fam == "blackwell" else "eager", rounds=args.rounds)
 
     out = dict(
         schema="weave_costmodel_bench/v1",
         hw=hw.to_dict(), model=args.model, dims=dict(E=E, K=K, H=H, I=I), mma_type=mma, world=world,
-        op_profile=str(op_path), op_profile_hw_id=prof.hw_id, op_profile_model=pm,
+        op_profile=op_path.name, op_profile_hw_id=prof.hw_id, op_profile_model=pm,
         op_profile_ep_matches=bool(int(pm.get("ep", world)) == world),
         op_profile_matches_runtime=bool(dims_ok and prof.hw_id == hw.hw_id),
         base_env=base_env,
         variants=[dict(name=v.name, block_m=int(v.block_m), block_m2=v.bm2(), env=dict(v.env),
                        t0_us=v.t0_us, tau_us=v.tau_us, tau_extra_us=v.tau_extra_us,
-                       tau_extra2_us=v.tau_extra2_us, gamma_us=v.gamma_us,
-                       pi_us=v.pi_us, psi_us=v.psi_us, dup_us=v.dup_us, overlap_inv_p=v.overlap_inv_p, fit=v.fit) for v in variants],
+                       tau_extra2_us=v.tau_extra2_us, gamma_us=v.gamma_us, hot_us=v.hot_us,
+                       psi_us=v.psi_us, dup_us=v.dup_us, imbal_us=v.imbal_us,
+                       overlap_inv_p=v.overlap_inv_p,
+                       flat_us=v.flat_us, adaptive_plan=v.adaptive_plan,
+                       tile_workers=v.tile_workers, switch_margin=v.switch_margin, fit=v.fit,
+                       artifact_co=(wl.artifacts.get(v.name, {}).get("co") if fam == "cdna3" else None),
+                       artifact_sha256=(wl.artifacts.get(v.name, {}).get("co_sha256") if fam == "cdna3" else None))
+                  for v in variants],
         op_profile_method={k: prof.method[k] for k in
                            ("design", "base_env_policy", "timing", "rounds", "wall_s", "created_utc",
                             "weight_pass_lower_bound_us", "pi_lb_in_us", "pi_lb_out_us")
@@ -412,15 +504,14 @@ def worker(local_rank, args):
         timing=("cuda_graph_replay_l2_flush" if fam == "blackwell" else "aligned_eager_launch")
                + f", palindromic multi-arm windows x{args.rounds}, slowest rank per window",
         rounds=args.rounds, seed=args.seed, check_runtime=bool(args.check_runtime),
-        legacy_envs_file=str(args.legacy_envs or ""),
-        selector_wiring=selector_wiring(at),
+        alias_default_kernel=bool(getattr(args, "alias_default_kernel", 0)) and mma in ("fp4xfp4", "bf16"),
+        selector_wiring=selector_wiring(selmod, featmod, cfgmod),
         cells=[], summary={},
     )
     log(f"[cm-e2e] {hw.hw_id} {args.model} EP{world} variants={[v.name for v in variants]} "
         f"base_env={base_env} bms={bms} cells={len(s_list) * len(routings)}")
-    if not out["selector_wiring"]["select_launch_env_builds_feat_fn"]:
-        log("[cm-e2e] WARNING select_launch_env does not build a feat_fn: the runtime selector "
-            "cannot use the fast routing-feature path")
+    if not out["selector_wiring"]["select_uses_integer_matrix"]:
+        log("[cm-e2e] WARNING the runtime selector does not use costmodel.select_matrix")
 
     for s in s_list:
         for routing in routings:
@@ -434,44 +525,52 @@ def worker(local_rank, args):
                 n_ref = min(64, tokens)
                 rows_ref = torch.arange(n_ref, device="cuda")
                 ref = wl.reference_rows(rows_ref)          # collective (all_gather), all ranks
-                legacy_s, legacy_env = select_legacy_env(legacy_table, s)
-                names, envs, index_of, alias_of = plan_arms(base_env, var_deltas, legacy_env)
-                cell.update(tokens_per_rank=tokens, ref_rows=n_ref, legacy_bucket_S=legacy_s, arms={})
+                auto_cfg = (auto_block_config(mma, s, E, K, world)
+                            if out["alias_default_kernel"] else None)
+                names, envs, index_of, alias_of = plan_arms(base_env, var_deltas, auto_cfg=auto_cfg)
+                cell.update(tokens_per_rank=tokens, ref_rows=n_ref, arms={})
+                if auto_cfg is not None:
+                    cell["auto_block_config"] = list(auto_cfg)
 
-                # -- accuracy + compile guard of every arm (mirrors bench_autotune_e2e) --------
+                # -- accuracy + compile guard of every arm --------
                 for n in names:
                     if n in alias_of:
                         src = cell["arms"].get(alias_of[n], {})
                         ent = dict(env=envs[index_of[n]], status=src.get("status", "skipped"),
                                    alias_of=alias_of[n])
-                        for k in ("cos_vs_ref", "finite", "error"):
+                        for k in ("cos_vs_ref", "finite", "error", "device_error",
+                                  "artifact_sha256", "expected_artifact_sha256"):
                             if k in src:
                                 ent[k] = src[k]
                         cell["arms"][n] = ent
                         continue
                     env = envs[index_of[n]]
                     ok, msg, fin, cos = 1.0, "", True, 0.0
+                    dev_err = 0
                     try:
-                        with at.scoped_env(env):
-                            wl.y.zero_()
-                            wl.launch()
+                        wl.y.zero_()
+                        wl.launch(config=cfgmod.WeaveConfig.from_env(env, allow_extra=(fam == "cdna3")))
                         torch.cuda.synchronize()
                         y = wl.y.clone()
                         fin = bool(torch.isfinite(y).all())
-                        cos = at._cos(y[rows_ref], ref)
+                        cos = wlmod._cos(y[rows_ref], ref)
+                        dev_err = wl.device_error() if fam == "cdna3" else 0
                     except Exception as exc:            # noqa: BLE001 - recorded per arm
                         ok, fin, cos = 0.0, False, 0.0
                         msg = f"{type(exc).__name__}: {str(exc)[:300]}"
-                    if at._all_reduce_scalar(ok, "min", group) < 1.0:
+                    if wlmod._all_reduce_scalar(ok, "min", group) < 1.0:
                         cell["arms"][n] = dict(env=env, status="skipped",
                                                error=msg or "failed on another rank")
                         continue
-                    fin = at._all_reduce_scalar(1.0 if fin else 0.0, "min", group) >= 1.0
-                    cos = at._all_reduce_scalar(cos, "min", group)
-                    status = "ok" if (fin and cos > args.cos_gate) else "accuracy_failed"
+                    fin = wlmod._all_reduce_scalar(1.0 if fin else 0.0, "min", group) >= 1.0
+                    cos = wlmod._all_reduce_scalar(cos, "min", group)
+                    dev_err = int(wlmod._all_reduce_scalar(float(dev_err), "max", group))
+                    status = "ok" if (fin and cos > args.cos_gate and dev_err == 0) else "accuracy_failed"
                     cell["arms"][n] = dict(env=env, cos_vs_ref=round(cos, 6), finite=fin, status=status)
+                    if fam == "cdna3":
+                        cell["arms"][n]["device_error"] = dev_err
                     if status != "ok":
-                        cell["arms"][n]["error"] = f"cos={cos:.5f} finite={fin}"
+                        cell["arms"][n]["error"] = f"cos={cos:.5f} finite={fin} device_error={dev_err}"
 
                 arm_names = [n for n in names
                              if n not in alias_of and cell["arms"][n]["status"] == "ok"]
@@ -515,7 +614,8 @@ def worker(local_rank, args):
                           if cell["arms"].get(p.variant, {}).get("median_us") is not None]
                 pick = viable[0] if viable else None
                 sel_env, sel_preds = cm.select_features(prof, feats)
-                expect_env = {**base_env, **dict(prof.variant(pick_any).env)}
+                expect_env = {**base_env, **dict(prof.variant(pick_any).env),
+                              **cm.cta0_env_for_profile(prof, prof.variant(pick_any))}
                 cell["model"] = dict(
                     pick=pick, pick_any=pick_any, pick_overrode_skipped=bool(pick and pick != pick_any),
                     predicted_us=round(pred_us[pick_any], 3),
@@ -538,7 +638,6 @@ def worker(local_rank, args):
                                   else round(cell["model_over_oracle"] - 1.0, 5))
                 cell["model_over_compiled_default"] = ratio(mu, measured.get("compiled_default"))
                 cell["model_over_hw_default"] = ratio(mu, measured.get("hw_default"))
-                cell["model_over_legacy"] = ratio(mu, measured.get("legacy_autotune"))
                 var_meas = {n: measured[n] for n in measured if n in pred_us}
                 cell["model_picked_best_variant"] = bool(
                     pick and var_meas and pick == min(var_meas, key=var_meas.get))
@@ -554,10 +653,13 @@ def worker(local_rank, args):
                         cell["runtime"] = dict(ok=False,
                                                error="no variant survived the accuracy/compile guard")
                     else:
+                        pick_var = prof.variant(pick)
                         cell["runtime"] = runtime_path_check(
-                            at, wl, mma, op_path, pick, cell["model"]["predicted_us_pick"],
+                            selmod, cfgmod, wl, mma, op_path, pick,
+                            cell["model"]["predicted_us_pick"],
                             n_calls=args.selector_calls,
-                            expected_env={**base_env, **dict(prof.variant(pick).env)})
+                            expected_env={**base_env, **dict(pick_var.env),
+                                          **cm.cta0_env_for_profile(prof, pick_var)})
 
                 cell["wall_s"] = round(time.time() - t_cell, 2)
                 if rank == 0:
@@ -567,14 +669,14 @@ def worker(local_rank, args):
                     log(f"[cm-e2e] S={s} {routing}: model={pick} pred={cell['model']['predicted_us_pick']}us "
                         f"meas={mu}us oracle={best_arm}:{measured[best_arm]}us regret={cell['regret']} "
                         f"m/cd={cell['model_over_compiled_default']} m/hw={cell['model_over_hw_default']} "
-                        f"m/lg={cell['model_over_legacy']} rho={cell['spearman']} "
+                        f"rho={cell['spearman']} "
                         f"best={cell['model_picked_best_variant']} rt={rt.get('source')}/{rt.get('variant')} "
                         f"rt_ok={rt.get('ok')} ovh={rt.get('overhead_us')}/{rt.get('overhead_invalidated_us')}us "
                         f"({cell['wall_s']}s)")
                     log(f"[cm-e2e]   S={s} {routing} pred/meas us: {pairs}")
             except Exception as exc:                    # noqa: BLE001 - one bad cell must not kill the run
                 err = f"{type(exc).__name__}: {str(exc)[:300]}"
-            if at._all_reduce_scalar(1.0 if err else 0.0, "max", group) >= 1.0:
+            if wlmod._all_reduce_scalar(1.0 if err else 0.0, "max", group) >= 1.0:
                 cell["error"] = err or "failed on another rank"
                 if rank == 0:
                     log(f"[cm-e2e] S={s} {routing}: CELL FAILED: {cell['error']}")
@@ -601,7 +703,9 @@ def worker(local_rank, args):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="", help="shape preset from autotune.MODEL_PRESETS")
+    ap.add_argument("--model", default="", help="shape preset from fingerprint.MODEL_PRESETS")
+    ap.add_argument("--mma-type", default="auto",
+                    help="precision backend (auto = op_profile mma_type or family default)")
     ap.add_argument("--num-processes", type=int, default=1)
     ap.add_argument("--op-profile", default="", help="L1 operator profile JSON (costmodel_calibrate)")
     ap.add_argument("--s-list", default="256,1024,2048,4096,8192")
@@ -609,13 +713,15 @@ def main(argv=None) -> int:
     ap.add_argument("--buffer-s", type=int, default=8192)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--cos-gate", type=float, default=0.99)
-    ap.add_argument("--legacy-envs", default="",
-                    help='JSON {"<S>": {WEAVE_*: ...}} of the legacy autotune bucket envs')
     ap.add_argument("--check-runtime", type=int, default=1)
-    ap.add_argument("--selector-calls", type=int, default=20, help="timed select_launch_env calls")
+    ap.add_argument("--selector-calls", type=int, default=20, help="timed RuntimeSelector.select calls")
     ap.add_argument("--strict-runtime", type=int, default=1,
                     help="exit non-zero (after writing --out) when the runtime selector disagrees")
     ap.add_argument("--seed", type=int, default=20261126)
+    ap.add_argument("--alias-default-kernel", type=int, default=0,
+                    help="fp4xfp4/bf16: share one measurement between the default arms and the "
+                         "variant arm that requests the heuristic's own auto block config "
+                         "(identical device code); off keeps the historical per-env arms")
     ap.add_argument("--out", default="")
     ap.add_argument("--selftest", action="store_true", help="run the torch-free self-test and exit")
     args = ap.parse_args(argv)
@@ -677,33 +783,20 @@ def run_selftest() -> int:
     check("constant -> None", spearman([1, 1, 1], [1, 2, 3]), None)
     check("short -> None", spearman([1], [2]), None)
 
-    print("[selftest] select_legacy_env")
-    table = {"256": {"WEAVE_GEMM1_CONFIG": "16"}, "1024": {"WEAVE_GEMM1_CONFIG": "64"}}
-    check("S=2048 -> 1024", select_legacy_env(table, 2048), (1024, {"WEAVE_GEMM1_CONFIG": "64"}))
-    check("S=512 tie -> larger", select_legacy_env(table, 512), (1024, {"WEAVE_GEMM1_CONFIG": "64"}))
-    check("S=256 -> 256", select_legacy_env(table, 256), (256, {"WEAVE_GEMM1_CONFIG": "16"}))
-    check("S=8192 -> 1024", select_legacy_env(table, 8192), (1024, {"WEAVE_GEMM1_CONFIG": "64"}))
-    check("empty table", select_legacy_env({}, 1024), (None, None))
-    check("none table", select_legacy_env(None, 1024), (None, None))
-    check("bad keys ignored", select_legacy_env({"x": {}, "512": {"a": "1"}}, 512), (512, {"a": "1"}))
-
     print("[selftest] plan_arms")
     names, envs, index_of, alias_of = plan_arms(
         {"WEAVE_DISPATCH_ACTIVE_SMS": "148"},
-        [("bm64", {"WEAVE_GEMM1_CONFIG": "64"}), ("bm96", {"WEAVE_GEMM1_CONFIG": "96"})],
-        {"WEAVE_GEMM1_CONFIG": "32"})
-    check("names order", names, ["bm64", "bm96", "hw_default", "compiled_default", "legacy_autotune"])
+        [("bm64", {"WEAVE_GEMM1_CONFIG": "64"}), ("bm96", {"WEAVE_GEMM1_CONFIG": "96"})])
+    check("names order", names, ["bm64", "bm96", "hw_default", "compiled_default"])
     check("unique envs", [env_key(e) for e in envs],
           [env_key({"WEAVE_DISPATCH_ACTIVE_SMS": "148", "WEAVE_GEMM1_CONFIG": "64"}),
            env_key({"WEAVE_DISPATCH_ACTIVE_SMS": "148", "WEAVE_GEMM1_CONFIG": "96"}),
            env_key({"WEAVE_DISPATCH_ACTIVE_SMS": "148"}),
-           env_key({}),
-           env_key({"WEAVE_GEMM1_CONFIG": "32"})])
+           env_key({})])
     check("variant overrides base", envs[0]["WEAVE_GEMM1_CONFIG"], "64")
     check("variant keeps base", envs[0]["WEAVE_DISPATCH_ACTIVE_SMS"], "148")
     check("hw_default == base", envs[index_of["hw_default"]], {"WEAVE_DISPATCH_ACTIVE_SMS": "148"})
     check("compiled_default == {}", envs[index_of["compiled_default"]], {})
-    check("legacy not merged with base", envs[index_of["legacy_autotune"]], {"WEAVE_GEMM1_CONFIG": "32"})
     check("no aliases here", alias_of, {})
     names2, envs2, index_of2, alias_of2 = plan_arms(
         {}, [("bm64", {"WEAVE_GEMM1_CONFIG": "64"}), ("bm96", {})])
@@ -714,22 +807,83 @@ def run_selftest() -> int:
     check("compiled_default aliased too", alias_of2.get("compiled_default"), "bm96")
     check("alias index shared", index_of2["hw_default"], index_of2["bm96"])
 
+    print("[selftest] nvfp4_auto_block_config / auto-kernel aliasing")
+    check("auto tier 16", nvfp4_auto_block_config(256, 128, 4), (16, 8))
+    check("auto tier 32", nvfp4_auto_block_config(512, 128, 4), (32, 16))
+    check("auto tier 64", nvfp4_auto_block_config(1024, 128, 4), (64, 32))
+    check("auto tier 96", nvfp4_auto_block_config(2048, 128, 4), (96, 16))
+    check("auto tier 128", nvfp4_auto_block_config(3072, 128, 4), (128, 32))
+    check("auto tier 192", nvfp4_auto_block_config(4096, 128, 4), (192, 32))
+    check("auto minimax S12288", nvfp4_auto_block_config(12288, 128, 4), (192, 32))
+    check("auto q38 S4096", nvfp4_auto_block_config(4096, 512, 10), (128, 32))
+    check("auto q38 S8192", nvfp4_auto_block_config(8192, 512, 10), (192, 32))
+    check("auto just above 8.5", nvfp4_auto_block_config(288, 128, 4), (32, 16))
+    check("auto at 8.5 boundary", nvfp4_auto_block_config(272, 128, 4), (16, 8))
+    check("auto dskv4 S2048", nvfp4_auto_block_config(2048, 256, 6), (96, 16))
+
+    g192 = {"WEAVE_GEMM1_CONFIG": "192:32", "WEAVE_GEMM2_CONFIG": "192:32"}
+    deltas = [("bm128", {"WEAVE_GEMM1_CONFIG": "128:32", "WEAVE_GEMM2_CONFIG": "128:32"}),
+              ("bm192", dict(g192)),
+              ("bm192+d128", {**g192, "WEAVE_DISPATCH_ACTIVE_SMS": "128"})]
+    n3, e3, i3, a3 = plan_arms({}, deltas, auto_cfg=(192, 32))
+    check("auto alias: compiled_default -> bm192", a3.get("compiled_default"), "bm192")
+    check("auto alias: hw_default -> bm192", a3.get("hw_default"), "bm192")
+    check("auto alias: d128 stays separate", a3.get("bm192+d128"), None)
+    check("auto alias: one measurement", i3["compiled_default"], i3["bm192"])
+    check("auto alias: env count", len(e3), 3)
+    n4, e4, i4, a4 = plan_arms({}, deltas)
+    check("no auto_cfg: defaults stay unaliased to variants",
+          {k: v for k, v in a4.items() if k != "compiled_default"}, {})
+    check("no auto_cfg: empty-base defaults still dedup", a4.get("compiled_default"), "hw_default")
+    check("no auto_cfg env count", len(e4), 4)
+    n5, _, _, a5 = plan_arms({}, [("bm64", {"WEAVE_GEMM1_CONFIG": "64:16",
+                                            "WEAVE_GEMM2_CONFIG": "64:16"})], auto_cfg=(64, 32))
+    check("store mismatch does not alias", a5.get("bm64"), None)
+    check("store mismatch: hw_default unaliased", a5.get("hw_default"), None)
+    n6, _, i6, a6 = plan_arms({"WEAVE_DISPATCH_ACTIVE_SMS": "148"},
+                              [("bm192", dict(g192))], auto_cfg=(192, 32))
+    check("base env: hw_default aliases", a6.get("hw_default"), "bm192")
+    check("base env: compiled_default separate", a6.get("compiled_default"), None)
+
+    print("[selftest] bf16_auto_block_config / BK-bearing envs")
+    check("bf16 minimax S2048", bf16_auto_block_config(2048, 128, 4, 4), (96, 16))
+    check("bf16 minimax S6144", bf16_auto_block_config(6144, 128, 4, 4), (240, 40))
+    check("bf16 minimax S12288", bf16_auto_block_config(12288, 128, 4, 4), (240, 40))
+    check("bf16 q38 S2048", bf16_auto_block_config(2048, 512, 10, 4), (96, 16))
+    check("bf16 q38 S6144", bf16_auto_block_config(6144, 512, 10, 4), (192, 32))
+    check("bf16 q38 S12288", bf16_auto_block_config(12288, 512, 10, 4), (128, 32))
+    check("bf16 small S256", bf16_auto_block_config(256, 128, 4, 4), (16, 8))
+    check("auto dispatch fp4", auto_block_config("fp4xfp4", 12288, 128, 4, 4), (192, 32))
+    check("auto dispatch bf16", auto_block_config("bf16", 6144, 128, 4, 4), (240, 40))
+    check("auto dispatch fp8 untouched", auto_block_config("fp8xfp4", 6144, 128, 4, 4), None)
+    bdel = [("bm192", {"WEAVE_GEMM1_CONFIG": "192:32:128", "WEAVE_GEMM2_CONFIG": "192:32:128"}),
+            ("bm240", {"WEAVE_GEMM1_CONFIG": "240:40:128", "WEAVE_GEMM2_CONFIG": "240:40:128"}),
+            ("bm240+rp2048", {"WEAVE_GEMM1_CONFIG": "240:40:128", "WEAVE_GEMM2_CONFIG": "240:40:128",
+                              "WEAVE_REG_PULL_BYTES": "2048"})]
+    _, _, i7, a7 = plan_arms({}, bdel, auto_cfg=(240, 40))
+    check("bf16 alias with BK field", a7.get("compiled_default"), "bm240")
+    check("bf16 rp variant stays separate", a7.get("bm240+rp2048"), None)
+    check("bf16 shared index", i7["compiled_default"], i7["bm240"])
+    _, _, _, a8 = plan_arms({}, [("bm96", {"WEAVE_GEMM1_CONFIG": "96:32:128",
+                                           "WEAVE_GEMM2_CONFIG": "96:32:128"})], auto_cfg=(96, 16))
+    check("bf16 store mismatch no alias", a8.get("hw_default"), None)
+
     print("[selftest] ratio / summarize")
     check("ratio", ratio(9.0, 10.0), 0.9)
     check("ratio den 0", ratio(9.0, 0.0), None)
     fake = [
         dict(model_over_oracle=1.0, regret=0.0, model_over_compiled_default=0.9,
-             model_over_hw_default=0.95, model_over_legacy=0.92,
+             model_over_hw_default=0.95,
              model_picked_best_variant=True, model_picked_oracle=True, spearman=1.0,
              predicted_rel_err={"a": -0.1, "b": 0.2},
              runtime=dict(ok=True, overhead_us=40.0, overhead_invalidated_us=300.0)),
         dict(model_over_oracle=1.05, regret=0.05, model_over_compiled_default=1.0,
-             model_over_hw_default=1.0, model_over_legacy=None,
+             model_over_hw_default=1.0,
              model_picked_best_variant=False, model_picked_oracle=False, spearman=0.5,
              predicted_rel_err={"a": -0.05},
              runtime=dict(ok=True, overhead_us=44.0, overhead_invalidated_us=320.0)),
         dict(model_over_oracle=1.02, regret=0.02, model_over_compiled_default=None,
-             model_over_hw_default=None, model_over_legacy=None,
+             model_over_hw_default=None,
              model_picked_best_variant=True, model_picked_oracle=False, spearman=None,
              predicted_rel_err={}, runtime=dict(ok=False, error="source='profile'")),
     ]
@@ -742,8 +896,6 @@ def run_selftest() -> int:
     check("oracle frac", s["model_oracle_frac"], 0.33333, 2e-5)
     check("geomean model/cd", s["geomean_model_over_compiled_default"], 0.94868, 2e-5)
     check("geomean model/hw", s["geomean_model_over_hw_default"], 0.97468, 2e-5)
-    check("geomean model/legacy", s["geomean_model_over_legacy"], 0.92, 1e-9)
-    check("n legacy cells", s["n_cells_with_legacy"], 1)
     check("n predictions", s["n_variant_predictions"], 3)
     check("median abs err", s["pred_abs_rel_err_median"], 0.1)
     check("p90 abs err", s["pred_abs_rel_err_p90"], 0.18)
@@ -754,9 +906,9 @@ def run_selftest() -> int:
     check("overhead median", s["selector_overhead_us_median"], 42.0)
     check("overhead invalidated median", s["selector_overhead_invalidated_us_median"], 310.0)
 
-    print("[selftest] features_from_topk + predict_features (v2 compat & v3 comm)")
+    print("[selftest] features_from_topk + predict_features (hist parity & comm variants)")
     import importlib.util
-    cm_spec = importlib.util.spec_from_file_location("_selftest_cm", REPO / "deep_gemm" / "mega" / "costmodel.py")
+    cm_spec = importlib.util.spec_from_file_location("_selftest_cm", REPO / "weave_moe" / "mega" / "costmodel.py")
     cm_mod = importlib.util.module_from_spec(cm_spec)
     sys.modules[cm_spec.name] = cm_mod
     cm_spec.loader.exec_module(cm_mod)
@@ -766,19 +918,27 @@ def run_selftest() -> int:
                             t0_us=10.0, tau_us=2.5, tau_extra_us=1.2, gamma_us=0.01)
     h_hi = cm_mod.rank_histograms_from_topk(tk_hi, 16, 2)
     f_hi = cm_mod.features_from_topk(tk_hi, 16, 2, [64, 128])
-    check("v2 pi=psi=0 matches hist predict", cm_mod.predict_features(v2_var, f_hi).us,
+    check("psi=dup=0 matches hist predict", cm_mod.predict_features(v2_var, f_hi).us,
           cm_mod.predict(v2_var, h_hi).us)
-    v_def = cm_mod.Variant("g128", {"WEAVE_GEMM1_CONFIG": "128:32:128:0:1"}, 128,
-                           t0_us=20.0, tau_us=1.0, tau_extra_us=0.5, gamma_us=0.005, pi_us=0.08, psi_us=0.02)
-    v_comm = cm_mod.Variant("g128+comm_smem", {"WEAVE_GEMM1_CONFIG": "128:32:128:0:1",
-                                               "WEAVE_SCATTER_OWNER": "comm_only",
-                                               "WEAVE_SCATTER_STAGING": "smem"}, 128,
-                            t0_us=24.0, tau_us=1.0, tau_extra_us=0.5, gamma_us=0.005, pi_us=0.02, psi_us=0.01)
-    prof_v3 = cm_mod.OpProfile("hw", {"E": 16, "K": 4, "H": 64, "I": 32, "shared": 0, "mma_type": "fp8xfp4"},
-                               {}, [v_def, v_comm])
-    f_lo = cm_mod.features_from_topk(tk_lo, 16, 2, prof_v3.block_ms())
-    check("v3 kr=0 picks default comm", cm_mod.select_features(prof_v3, f_lo)[1][0].variant, "g128")
-    check("v3 kr=4 picks comm_smem", cm_mod.select_features(prof_v3, f_hi)[1][0].variant, "g128+comm_smem")
+    v_def = cm_mod.Variant("bm128", {"WEAVE_GEMM1_CONFIG": "128:32:128:0:1"}, 128,
+                           t0_us=20.0, tau_us=1.0, tau_extra_us=0.5, gamma_us=0.005,
+                           psi_us=0.02, dup_us=0.08)
+    v_comm = cm_mod.Variant("bm128+comm_smem", {"WEAVE_GEMM1_CONFIG": "128:32:128:0:1",
+                                                "WEAVE_SCATTER_OWNER": "comm_only",
+                                                "WEAVE_SCATTER_STAGING": "smem"}, 128,
+                            t0_us=24.0, tau_us=1.0, tau_extra_us=0.5, gamma_us=0.005,
+                            psi_us=0.01, dup_us=0.02)
+    prof_c = cm_mod.OpProfile("hw", {"E": 16, "K": 4, "H": 64, "I": 32, "shared": 0, "mma_type": "fp8xfp4"},
+                              {}, [v_def, v_comm])
+    f_lo = cm_mod.features_from_topk(tk_lo, 16, 2, prof_c.block_ms())
+    check("kr=0 picks default comm", cm_mod.select_features(prof_c, f_lo)[1][0].variant, "bm128")
+    check("kr=4 picks comm_smem", cm_mod.select_features(prof_c, f_hi)[1][0].variant, "bm128+comm_smem")
+    bms = tuple(prof_c.block_ms())
+    for feats, want in ((f_lo, "bm128"), (f_hi, "bm128+comm_smem")):
+        rows = [[f["experts"], f["rows"], *[f["k_tiles"][bm] for bm in bms],
+                 f["r_in"], f["u_in"], f["hot_rows"]] for f in feats]
+        check("select_matrix agrees with select_features",
+              cm_mod.select_matrix(prof_c, rows, bms)[1], want)
 
     if failures:
         print(f"[selftest] FAILED ({len(failures)}):")

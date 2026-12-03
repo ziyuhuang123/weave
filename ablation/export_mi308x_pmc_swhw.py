@@ -467,7 +467,7 @@ def _is_compute_wave(spans: List[Tuple[Any, ...]], has_local_plan: bool) -> bool
     has_gemm = any(eid in EP16_GEMM_IDS for _, _, eid, *_ in spans)
     if not has_gemm:
         return False
-    # In V70 Path B (V70_R8_HYB), hybrid Comm CTAs skip Route_Plan_Local (17) and may
+    # In DUAL_CTA Path B (DUAL_CTA_R8_HYB), hybrid Comm CTAs skip Route_Plan_Local (17) and may
     # borrow spare cycles for GEMM1 before handing off to Middle Scatter/Reduce; true
     # Compute CTAs always execute Route_Plan_Local (17).
     if has_local_plan:
@@ -552,7 +552,7 @@ def build_trace(dump: str, pmc_bin: str, pmc_json: str, out_gz: str, model: str,
     ctas, t0_ns, t1_ns = extract_flat_wave_spans(parsed["slots"], wpc)
     if ep == 16:
         if wpc == 4 and parsed["n_slots"] == 640 and len(ctas) == 160:
-            # V70 Path B (160 CTAs x 4 waves/CTA = 2 CTAs/CU = 8 physical waves/CU):
+            # DUAL_CTA Path B (160 CTAs x 4 waves/CTA = 2 CTAs/CU = 8 physical waves/CU):
             # merge each co-resident pair sharing a physical CU hw_key into an 8-wave CU
             # record (Compute CTA in W00..W03, Comm CTA in W04..W07 when hybrid 4-4).
             by_hw: Dict[int, List[Dict[str, Any]]] = {}
@@ -899,7 +899,7 @@ def main() -> None:
     ap.add_argument("--seqlen", type=int, default=1024)
     ap.add_argument("--uninstrumented-us", type=float, default=0.0)
     ap.add_argument("--rank", type=int, default=0)
-    ap.add_argument("--arm", default="pure21")
+    ap.add_argument("--arm", default="weave")
     ap.add_argument("--co-sha256", default="")
     ap.add_argument("--comm-mode", default="pmc")
     ap.add_argument("--comm-counter", default="")

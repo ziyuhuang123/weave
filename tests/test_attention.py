@@ -4,14 +4,14 @@ import random
 import torch
 from typing import Tuple, List
 
-import deep_gemm
-from deep_gemm.testing import (
+import weave_moe
+from weave_moe.testing import (
     bench_kineto,
     assert_bitwise_equal, calc_diff, count_bytes,
     get_arch_major,
     test_filter
 )
-from deep_gemm.utils import ceil_div, per_custom_dims_cast_to_fp8, per_token_cast_to_fp4, cast_back_from_fp4, per_token_cast_to_fp8, cast_back_from_fp8
+from weave_moe.utils import ceil_div, per_custom_dims_cast_to_fp8, per_token_cast_to_fp4, cast_back_from_fp4, per_token_cast_to_fp8, cast_back_from_fp8
 
 from generators import generate_normal, get_ue8m0_usage, get_kernel_types, MajorTypeAB
 
@@ -49,11 +49,11 @@ def test_gemm_skip_head_mid() -> None:
                 d = apply_skip_head_mid(d, head_splits)
                 ref_d = apply_skip_head_mid(ref_d, head_splits)
 
-                deep_gemm.fp8_gemm_nt_skip_head_mid(a, b, d, head_splits, disable_ue8m0_cast=disable_ue8m0_cast)
+                weave_moe.fp8_gemm_nt_skip_head_mid(a, b, d, head_splits, disable_ue8m0_cast=disable_ue8m0_cast)
                 diff = calc_diff(d, ref_d)
                 assert diff < 0.001, f'{m=}, {n=}, {k=}, {kernel_opt}, {diff:.5f}'
 
-                t = bench_kineto(lambda: deep_gemm.fp8_gemm_nt_skip_head_mid(a, b, d, head_splits, disable_ue8m0_cast=disable_ue8m0_cast),
+                t = bench_kineto(lambda: weave_moe.fp8_gemm_nt_skip_head_mid(a, b, d, head_splits, disable_ue8m0_cast=disable_ue8m0_cast),
                                  'gemm_', suppress_kineto_output=True)
                 print(f' > Perf (m={m:5}, n={n:5}, k={k:5}, {kernel_opt}): '
                       f'{t * 1e6:4.0f} us | '
@@ -212,7 +212,7 @@ def test_mqa_logits():
             kernel_kwargs['max_seqlen_k'] = max_seqlen_k
 
         # Run kernel
-        logits = deep_gemm.fp8_fp4_mqa_logits(**kernel_kwargs)
+        logits = weave_moe.fp8_fp4_mqa_logits(**kernel_kwargs)
 
         if compressed_logits:
             self_mask = torch.arange(logits.size(1), device='cuda')[None, :] < (ke - ks)[:, None]
@@ -220,15 +220,15 @@ def test_mqa_logits():
         else:
             masked_logits = logits
         for _ in range(20):
-            logits_again = deep_gemm.fp8_fp4_mqa_logits(**kernel_kwargs)
+            logits_again = weave_moe.fp8_fp4_mqa_logits(**kernel_kwargs)
             if compressed_logits:
                 logits_again = logits_again.masked_fill(~self_mask, 0)
             assert_bitwise_equal(logits_again, masked_logits, 'mqa logits self-consistency')
 
         workspace = None
         if get_arch_major() == 10:
-            workspace = deep_gemm.get_mqa_logits_metadata(ks, ke, seq_len_kv, num_heads)
-            scheduled_logits = deep_gemm.fp8_fp4_mqa_logits(**kernel_kwargs, schedule_meta=workspace)
+            workspace = weave_moe.get_mqa_logits_metadata(ks, ke, seq_len_kv, num_heads)
+            scheduled_logits = weave_moe.fp8_fp4_mqa_logits(**kernel_kwargs, schedule_meta=workspace)
             if compressed_logits:
                 scheduled_logits = scheduled_logits.masked_fill(~self_mask, 0)
             assert_bitwise_equal(scheduled_logits, masked_logits, 'mqa logits scheduled path')
@@ -256,15 +256,15 @@ def test_mqa_logits():
 
         # Profiling
         tflops = 2 * ref_cost * num_heads * head_dim / 1e12
-        t = bench_kineto(lambda: deep_gemm.fp8_fp4_mqa_logits(**kernel_kwargs), 'mqa_logits')
+        t = bench_kineto(lambda: weave_moe.fp8_fp4_mqa_logits(**kernel_kwargs), 'mqa_logits')
         t_scheduled = t_build = 0
         if workspace is not None:
-            t_scheduled = bench_kineto(lambda: deep_gemm.fp8_fp4_mqa_logits(
+            t_scheduled = bench_kineto(lambda: weave_moe.fp8_fp4_mqa_logits(
                 **kernel_kwargs, schedule_meta=workspace), 'mqa_logits')
-            t_build = bench_kineto(lambda: deep_gemm.get_mqa_logits_metadata(
+            t_build = bench_kineto(lambda: weave_moe.get_mqa_logits_metadata(
                 ks, ke, seq_len_kv, num_heads), 'mqa_logits_metadata')
         reduce_relus = ref_cost * num_heads
-        relu_per_sm_cycle = reduce_relus / (t * deep_gemm.get_num_sms() * 1.95 * 1e9)
+        relu_per_sm_cycle = reduce_relus / (t * weave_moe.get_num_sms() * 1.95 * 1e9)
         print(f' > Fmt={fmt:5}, Logits={dtype_tag(logits_dtype):4}, Reduce={dtype_tag(weights_dtype):4}, '
               f'CMP={int(compressed_logits):1d}, SQ={seq_len:4}, SK={seq_len_kv:5}, H={num_heads:2}, D={head_dim:3}, CP={0 if disable_cp else 1}: '
               f'{tflops / t:4.0f} TFLOPS, {t * 1e6:4.0f} us '
@@ -473,21 +473,21 @@ def test_paged_mqa_logits():
         assert context_lens_nextn.max().item() <= max_model_len
         metadata_kwargs = dict(
             context_lens=context_lens_nextn, block_kv=block_kv,
-            num_sms=deep_gemm.get_num_sms(), indices=indices,
+            num_sms=weave_moe.get_num_sms(), indices=indices,
         )
         kernel_kwargs = dict(
             q=q_in, kv_cache=kv_in, weights=kernel_weights,
             context_lens=context_lens_nextn, block_table=block_table,
-            schedule_meta=deep_gemm.get_paged_mqa_logits_metadata(**metadata_kwargs),
+            schedule_meta=weave_moe.get_paged_mqa_logits_metadata(**metadata_kwargs),
             max_context_len=max_model_len, clean_logits=clean_logits, logits_dtype=logits_dtype,
             indices=indices,
         )
-        logits = deep_gemm.fp8_fp4_paged_mqa_logits(**kernel_kwargs)
+        logits = weave_moe.fp8_fp4_paged_mqa_logits(**kernel_kwargs)
 
         self_mask = ~ref_neginf_mask
         masked_logits = logits.masked_fill(~self_mask, 0)
         for _ in range(20):
-            logits_again = deep_gemm.fp8_fp4_paged_mqa_logits(**kernel_kwargs).masked_fill(~self_mask, 0)
+            logits_again = weave_moe.fp8_fp4_paged_mqa_logits(**kernel_kwargs).masked_fill(~self_mask, 0)
             assert_bitwise_equal(logits_again, masked_logits, 'paged mqa logits self-consistency')
 
         # Validation
@@ -514,12 +514,12 @@ def test_paged_mqa_logits():
         total_bytes = q_weight_bytes + kv_sum_lens * kv_bytes_per_token + (sum_lens * next_n * logits_dtype.itemsize)
 
         metadata_t = bench_kineto(
-            lambda: deep_gemm.get_paged_mqa_logits_metadata(**metadata_kwargs),
+            lambda: weave_moe.get_paged_mqa_logits_metadata(**metadata_kwargs),
             'paged_mqa_logits_metadata',
         )
-        t = bench_kineto(lambda: deep_gemm.fp8_fp4_paged_mqa_logits(**kernel_kwargs), 'paged_mqa_logits')
+        t = bench_kineto(lambda: weave_moe.fp8_fp4_paged_mqa_logits(**kernel_kwargs), 'paged_mqa_logits')
         reduce_relus = sum_lens * next_n * num_heads
-        relu_per_sm_cycle = reduce_relus / (t * deep_gemm.get_num_sms() * 1.95 * 1e9)
+        relu_per_sm_cycle = reduce_relus / (t * weave_moe.get_num_sms() * 1.95 * 1e9)
         next_n_desc = f'MaxTPR={max_tokens_per_batch:2}' if is_varlen else f'NextN ={raw_next_n:2}'
         print(f' > Fmt={fmt:5}, Logits={dtype_tag(logits_dtype):4}, Reduce={dtype_tag(weights_dtype):4}, '
               f'VAR={int(is_varlen):1d}, PAGE_KV={block_kv:2}, BSZ={raw_batch_size:4}, {next_n_desc}, H={num_heads:2}, D={head_dim:3}, L={avg_kv:5}: '
@@ -577,7 +577,7 @@ def test_sparse_mqa_logits() -> None:
 
     def enumerate_sparse_mqa_logits():
         avg_kv_lens = (4 * 1024, 8 * 1024, 16 * 1024, 32 * 1024, 64 * 1024, 128 * 1024, 256 * 1024)
-        num_sms = deep_gemm.get_num_sms()
+        num_sms = weave_moe.get_num_sms()
 
         for fmt in ('mxfp4', 'mxfp8'):
             # Contiguous KV
@@ -711,19 +711,19 @@ def test_sparse_mqa_logits() -> None:
                 request_block_table[request_idx, :num_request_pages] = page_pool[page_begin:page_end]
                 page_begin = page_end
             block_table = request_block_table[indices.long()].contiguous()
-            metadata = deep_gemm.get_paged_sparse_mqa_logits_metadata(
+            metadata = weave_moe.get_paged_sparse_mqa_logits_metadata(
                 context_lens_tensor, block_table, indices, page_kv, sparse_indices, q[0].dtype, sparse_block_kv)
             sparse_kwargs = dict(q=q, kv_cache=kv_cache, weights=weights, metadata=metadata,
                                  num_max_sparse_blocks=num_max_sparse_blocks, sparse_block_kv=sparse_block_kv)
             context_lens_2d = context_lens_tensor.view(-1, 1)
             full_kwargs = dict(
                 q=q, kv_cache=kv_cache, weights=weights, context_lens=context_lens_2d, block_table=block_table,
-                schedule_meta=deep_gemm.get_paged_mqa_logits_metadata(
-                    context_lens_2d, page_kv, deep_gemm.get_num_sms(), indices),
+                schedule_meta=weave_moe.get_paged_mqa_logits_metadata(
+                    context_lens_2d, page_kv, weave_moe.get_num_sms(), indices),
                 max_context_len=max(context_lens), clean_logits=False,
                 logits_dtype=torch.bfloat16, indices=indices)
-            run_sparse = lambda: deep_gemm.fp8_fp4_paged_sparse_mqa_logits(**sparse_kwargs)
-            run_full = lambda: deep_gemm.fp8_fp4_paged_mqa_logits(**full_kwargs)
+            run_sparse = lambda: weave_moe.fp8_fp4_paged_sparse_mqa_logits(**sparse_kwargs)
+            run_full = lambda: weave_moe.fp8_fp4_paged_mqa_logits(**full_kwargs)
             sparse_kernel_name, full_kernel_name = 'sm100_paged_sparse_mqa_logits', 'paged_mqa_logits'
             case = f'Paged BSZ={batch_size:3}, SQ={num_q_tokens:4}'
         else:
@@ -738,15 +738,15 @@ def test_sparse_mqa_logits() -> None:
                 sparse_kv_block_indices=sparse_indices, qk_dtype=q[0].dtype, sparse_block_kv=sparse_block_kv)
             if use_unaligned_ks:
                 metadata_kwargs['use_unaligned_ks'] = True
-            metadata = deep_gemm.get_sparse_mqa_logits_metadata(**metadata_kwargs)
+            metadata = weave_moe.get_sparse_mqa_logits_metadata(**metadata_kwargs)
             sparse_kwargs = dict(q=q, kv=kv, weights=weights, metadata=metadata,
                                  num_max_sparse_blocks=num_max_sparse_blocks, sparse_block_kv=sparse_block_kv)
             if use_unaligned_ks:
                 sparse_kwargs['use_unaligned_ks'] = True
             full_kwargs = dict(q=q, kv=kv, weights=weights, cu_seq_len_k_start=starts, cu_seq_len_k_end=ends,
                                clean_logits=False, max_seqlen_k=num_kv_tokens, logits_dtype=torch.bfloat16)
-            run_sparse = lambda: deep_gemm.fp8_fp4_sparse_mqa_logits(**sparse_kwargs)
-            run_full = lambda: deep_gemm.fp8_fp4_mqa_logits(**full_kwargs)
+            run_sparse = lambda: weave_moe.fp8_fp4_sparse_mqa_logits(**sparse_kwargs)
+            run_full = lambda: weave_moe.fp8_fp4_mqa_logits(**full_kwargs)
             sparse_kernel_name, full_kernel_name = 'sm100_sparse_mqa_logits', 'mqa_logits'
             case = f'Contiguous SQ={num_q_tokens:4}, UnalignedKS={int(use_unaligned_ks)}'
 
@@ -793,7 +793,7 @@ def test_sparse_mqa_logits() -> None:
         total_bytes = count_bytes(q, weights, metadata) + sparse_output_bytes + num_union_blocks * kv_bytes_per_block
         tflops = 2 * num_sum_blocks * sparse_block_kv * num_heads * head_dim / 1e12
         reduce_relus = num_sum_blocks * sparse_block_kv * num_heads
-        relu_per_sm_cycle = reduce_relus / (sparse_t * deep_gemm.get_num_sms() * 1.95 * 1e9)
+        relu_per_sm_cycle = reduce_relus / (sparse_t * weave_moe.get_num_sms() * 1.95 * 1e9)
         print(f' > Fmt={fmt:5}, {case}, KV={avg_kv_len:7}, SPARSE_BLOCK_KV={sparse_block_kv:2}, '
               f'MAX_BLOCKS={num_max_sparse_blocks:4}: sparse {sparse_t * 1e6:5.1f} us, '
               f'{tflops / sparse_t:4.0f} TFLOPS, '

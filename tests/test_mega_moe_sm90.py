@@ -37,10 +37,10 @@ import torch
 import torch.distributed as dist
 from typing import Tuple, List, Dict, Any
 
-import deep_gemm
-from deep_gemm.utils import per_token_cast_to_fp8
-from deep_gemm.utils.dist import dist_print, init_dist, uneven_all_gather
-from deep_gemm.testing import calc_diff, get_arch_major
+import weave_moe
+from weave_moe.utils import per_token_cast_to_fp8
+from weave_moe.utils.dist import dist_print, init_dist, uneven_all_gather
+from weave_moe.testing import calc_diff, get_arch_major
 
 
 # Quantization helpers
@@ -274,13 +274,13 @@ def _run_scenario(
     # SF, the SF tensor is consumed by the kernel as-is — no MN-major TMA
     # transform and no SF-side gate/up interleave is needed.
     _trace('weight_transform')
-    transformed_l1, transformed_l2 = deep_gemm.transform_weights_for_mega_moe_sm90(
+    transformed_l1, transformed_l2 = weave_moe.transform_weights_for_mega_moe_sm90(
         (l1_w_fp8, l1_w_sf), (l2_w_fp8, l2_w_sf)
     )
 
     # ---- Allocate symm buffer -----------------------------------------------
     _trace('alloc_symm_buffer')
-    buffer = deep_gemm.get_symm_buffer_for_sm90_mega_moe(
+    buffer = weave_moe.get_symm_buffer_for_sm90_mega_moe(
         group, num_experts,
         num_max, num_topk,
         hidden, intermediate_hidden,
@@ -296,7 +296,7 @@ def _run_scenario(
 
     y_fused = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
     _trace('launch_sm90 (may JIT-compile, can take minutes)')
-    deep_gemm.fp8_mega_moe(
+    weave_moe.fp8_mega_moe(
         y_fused, transformed_l1, transformed_l2, buffer,
         cumulative_local_expert_recv_stats=cum_stats,
         recipe=(128, 128, 128),
@@ -509,7 +509,7 @@ def test_sm90_mega_moe_host_guards():
         args = dict(base, **changes)
         # Invalid recipe is a second stop before any launch if the intended guard regresses.
         with pytest.raises(RuntimeError, match=re.escape(guard)):
-            deep_gemm._C.fp8_mega_moe(
+            weave_moe._C.fp8_mega_moe(
                 args['y'], args['l1'], args['l2'], args['stats'], args['raw'],
                 args['pointers'], args['rank'], 128, 1, 1,
                 (0, 0, 0), 'swiglu', 10.0, True)
@@ -530,8 +530,8 @@ def _run_stateful_scenario(
     rank_idx: int, num_ranks: int, group: dist.ProcessGroup,
     diff_tol: float,
 ):
-    assert int(os.environ.get('DG_COMM_KERNEL_DEBUG', '0')) == 0, (
-        'Layer 6 requires DG_COMM_KERNEL_DEBUG=0: raw workspace clearing hides reuse bugs')
+    assert int(os.environ.get('WEAVE_COMM_KERNEL_DEBUG', '0')) == 0, (
+        'Layer 6 requires WEAVE_COMM_KERNEL_DEBUG=0: raw workspace clearing hides reuse bugs')
     hidden, intermediate_hidden, num_topk = 512, 512, 2
     num_experts_per_rank = 4
     num_experts = num_experts_per_rank * num_ranks
@@ -543,9 +543,9 @@ def _run_stateful_scenario(
     l2_fp8, l2_sf = _quantize_grouped_fp8_block_128_128(torch.randn(
         (num_experts_per_rank, hidden, intermediate_hidden),
         dtype=torch.bfloat16, device='cuda') * 0.05)
-    transformed_l1, transformed_l2 = deep_gemm.transform_weights_for_mega_moe_sm90(
+    transformed_l1, transformed_l2 = weave_moe.transform_weights_for_mega_moe_sm90(
         (l1_fp8, l1_sf), (l2_fp8, l2_sf))
-    buffer = deep_gemm.get_symm_buffer_for_sm90_mega_moe(
+    buffer = weave_moe.get_symm_buffer_for_sm90_mega_moe(
         group, num_experts, 128, num_topk, hidden, intermediate_hidden)
     expected_stats = torch.arange(num_experts_per_rank, dtype=torch.int, device='cpu')
     expected_stats += 17 + rank_idx * num_experts_per_rank
@@ -555,7 +555,7 @@ def _run_stateful_scenario(
     graph = None
 
     def launch():
-        deep_gemm.fp8_mega_moe(
+        weave_moe.fp8_mega_moe(
             y, transformed_l1, transformed_l2, buffer,
             cumulative_local_expert_recv_stats=cum_stats,
             recipe=(128, 128, 128), activation='swiglu',
@@ -654,7 +654,7 @@ def _run_stateful_scenario(
 
 def _test_worker(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     rank_idx, num_ranks, group = init_dist(local_rank, num_local_ranks)
-    deep_gemm.set_pdl(bool(args.pdl))
+    weave_moe.set_pdl(bool(args.pdl))
 
     # Skip on non-SM90
     if get_arch_major() != 9:

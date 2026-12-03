@@ -31,22 +31,33 @@ python ablation/run_progressive_ablation.py --backend h20 --presets 0,1,2,3 --dr
 python ablation/run_progressive_ablation.py --backend mi308x --presets 0,1,2,3 --dry-run
 ```
 
-每个实验臂自动使用独立的 `DG_JIT_CACHE_DIR` 编译缓存目录以保证宏配置隔离。48 组评测点上相对各平台官方基线的实测几何平均加速比汇总如下：
+每个实验臂自动使用独立的 `WEAVE_JIT_CACHE_DIR` 编译缓存目录以保证宏配置隔离。
 
-| 平台 | `S` 范围 | `Weave` | `-S` | `-S-T` | `-S-T-C` |
-|---|---|---:|---:|---:|---:|
-| NVIDIA SM103 (148-SM) | `S <= 128`（12 格） | 1.165 | 1.076 | 0.915 | 0.913 |
-| NVIDIA SM103 (148-SM) | `1K–4K`（18 格） | 1.112 | 1.073 | 0.919 | 0.916 |
-| NVIDIA SM103 (148-SM) | `S >= 8K`（18 格） | 1.638 | 1.416 | 1.185 | 1.148 |
-| NVIDIA SM103 (148-SM) | 全部（48 格） | 1.301 | 1.192 | 1.010 | 0.996 |
-| NVIDIA H20 | 全部（48 格，论文全策略池） | 1.162 | 1.137 | 1.053 | 0.947 |
-| NVIDIA H20 | `S <= 128`（12 格，14 参数统一实现实测） | 1.194 | 1.111 | 1.102 | 1.105 |
-| NVIDIA H20 | 全部（48 格，14 参数统一实现实测） | 1.091 | 1.036 | 1.022 | 1.059 |
-| AMD MI308X EP16 | 全部（48 格，双机 16 卡） | 2.147 | 1.808 | 1.537 | 1.362 |
-| AMD MI308X EP8 | `S <= 128`（12 格，单机 8 卡统一实现实测） | 1.769 | 1.501 | 1.387 | 1.349 |
-| AMD MI308X EP8 | 全部（48 格，单机 8 卡统一实现实测） | 0.977 | 0.930 | 0.877 | 0.828 |
+统一 14 参数代码库上已发布逐格回执的配置有两个。下表的几何平均由
+[`../scripts/verify_docs_numbers.py`](../scripts/verify_docs_numbers.py) 从逐格数据复算：
 
-统一 14 参数代码库上的最新 48 格实测逐格回执保存在 `results/ablation/h20_ep8_48cells_progressive_ablation.json` 与 `results/ablation/mi308x_ep8_48cells_progressive_ablation.json`（注：在单机 H20 中大批量下关闭 `WEAVE_DEDUP_MODE` 可省去片内去重元数据开销，因此在 `1K–4K` 略微提升 `-S-T-C`；单机 MI308X EP8 因全部流量走 `287.2 GB/s` 节点内全双工 xGMI 而无跨机 RDMA 瓶颈，大批量下分离式 `RCCL + AITER` 两阶段算子更快，但四臂消融在全部批量区间严格满足单调递减 `Weave > -S > -S-T > -S-T-C`）。
+| 平台 | 格数 | `Weave` | `-S` | `-S-T` | `-S-T-C` |
+|---|---:|---:|---:|---:|---:|
+| NVIDIA H20 EP8 | 48 | 1.091 | 1.036 | 1.022 | 1.059 |
+| NVIDIA H20 EP8，`S <= 128` | 12 | 1.194 | 1.111 | 1.102 | 1.105 |
+| AMD MI308X EP8（单机） | 48 | 0.977 | 0.930 | 0.877 | 0.828 |
+| AMD MI308X EP8，`S <= 128` | 12 | 1.768 | 1.501 | 1.387 | 1.348 |
+
+回执：[`results/ablation/h20_ep8_48cells_progressive_ablation.json`](../results/ablation/h20_ep8_48cells_progressive_ablation.json)
+与 [`results/ablation/mi308x_ep8_48cells_progressive_ablation.json`](../results/ablation/mi308x_ep8_48cells_progressive_ablation.json)。
+两个网格均为 6 模型 x 8 档单卡 `S in {32, 128, 1024, 2048, 4096, 8192, 16384, 20000}`，
+真实 ShareGPT true-prefix 路由。
+
+如实解读这些结果：
+
+- 单机 MI308X EP8 **整体比官方基线慢**（0.977x），优势集中在小 batch（`S <= 128` 为 1.768x）。
+  单机 EP8 全部流量走节点内 xGMI，没有跨机 RDMA 瓶颈，因此可重叠的空间小得多。README 的 90 格
+  端到端表用的是**双机 EP16**，是另一种配置。
+- 四臂在 H20 上**不单调**：全网格 `-S-T-C`（1.059）优于 `-S-T`（1.022），因为中大批量下关闭
+  `WEAVE_DEDUP_MODE` 可省去片内去重元数据开销。在 MI308X EP8 上四臂在每个批量区间都单调。
+
+SM103 与 MI308X EP16 没有已发布的 48 格四臂回执，因此本页不对这两种配置作消融声明。
+参见 [../docs/benchmarks.md](../docs/benchmarks.md)。
 
 ## 2. 代价模型选参精度验证
 
@@ -59,16 +70,24 @@ python ablation/eval_cost_model_vs_oracle.py --selftest
 
 直接输出相对实测最优配置的命中率、几何平均/最大选择遗憾与逐格预测误差。
 
-## 3. EPLB 专家负载均衡兼容性（Table V）
+## 3. EPLB 专家负载均衡兼容性
 
-在 6 个模型 x `S in {128, 1024, 4096, 16384}`（共 24 格，配置 32 个冗余专家副本）下，Weave 与动态专家重布局（EPLB）正交叠加：
+Weave 与动态专家重布局（EPLB）正交叠加。本仓库已发布的是**路由统计**，不是端到端时延：
+[`../data/routing/ep8_eplb/`](../data/routing/ep8_eplb/)。
 
-| 指标 | 实测值 |
+[`eplb/summary.json`](../data/routing/ep8_eplb/eplb/summary.json) 共 22 个 workload
+（6 个模型的 ShareGPT 路由，外加 COIG / Dolly / MetaMath 变体，配置 32 个冗余专家）。
+按 workload 取平均的 rank 不均衡度（8 个 rank 上 `最大路由数 / 平均路由数`）：
+
+| | 平均 rank 不均衡度 |
 |---|---:|
-| Weave 相对官方基线（原始路由） | `1.274x` |
-| Weave 相对官方基线（启用 EPLB） | `1.128x` |
-| Weave + EPLB 相对官方基线 + EPLB | `1.144x` |
-| 最大/平均 Token 不均衡度（原始 -> EPLB） | `1.37 -> 1.27` |
+| 原始放置 | 1.361 |
+| 启用 EPLB（32 冗余专家） | 1.001 |
+
+[`eplb/redundancy_sweep.json`](../data/routing/ep8_eplb/eplb/redundancy_sweep.json)
+扫描 +0 / +8 / +16 / +32 / +64 个冗余专家。
+
+本仓库没有已发布的 EPLB 端到端时延回执，因此这里不作 EPLB 加速比声明。
 
 ## 4. WeaveProfiler 软硬件对齐时间线采集与渲染
 
@@ -83,7 +102,17 @@ WEAVE_PROFILER_LEVEL=2 nsys profile --trace=cuda,nvtx,osrt --gpu-metrics-devices
 WEAVE_PROFILER_LEVEL=2 rocprofv3 --hip-trace --kernel-trace \
     -o results/profiler/mi308x_run1 -- python tests/bench_mi308x_ep8_ep16.py --ep 16 --dry-run
 
-# 渲染四面板 SW+HW 时间线 PNG
+# 将 SW 记录与同一次运行的 HW 计数器配对。SW_DUMP 是 WEAVE_PROFILER_LEVEL=2 下
+# 采集的 rank-0 tile-profiler dump（DG_MEGA_TILE_PROF）；
+# --sw-pt 收 torch.save({"buf", "meta"}) dump，--sqlite 收 nsys 导出。
+SW_DUMP=rank0_tile_prof.pt
+python ablation/merge_sm103_nsys_swhw.py \
+    --sw-pt "$SW_DUMP" --sqlite results/profiler/sm103_run1.sqlite \
+    --out results/profiler/run.sw_hw.perfetto.json.gz
+# AMD 对应步骤：ablation/export_mi308x_pmc_swhw.py SW_DUMP_BIN \
+#     --pmc-bin PMC_BIN --pmc-json PMC_JSON -o results/profiler/run.sw_hw.perfetto.json.gz
+
+# 渲染四面板 SW+HW 时间线 PNG（需 WEAVE_PROFILER_ROOT 指向 WeaveProfiler 检出目录）
 python ablation/capture_weaveprofiler_timeline.py \
     --trace results/profiler/run.sw_hw.perfetto.json.gz \
     --out-png results/profiler/run.png

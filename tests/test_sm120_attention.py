@@ -2,9 +2,9 @@ import pytest
 import random
 import torch
 
-import deep_gemm
-from deep_gemm.testing import calc_diff, get_arch_major, assert_bitwise_equal, test_filter
-from deep_gemm.utils import ceil_div, per_token_cast_to_fp4, cast_back_from_fp4
+import weave_moe
+from weave_moe.testing import calc_diff, get_arch_major, assert_bitwise_equal, test_filter
+from weave_moe.utils import ceil_div, per_token_cast_to_fp4, cast_back_from_fp4
 from test_sm120_gemm import fp8_operand
 from sm120_test_storage import native_matrix
 
@@ -29,9 +29,9 @@ def mqa_reference(q, kv, weights):
 
 def graph_mqa_call(call, weights):
     original = weights.clone()
-    old_pdl = deep_gemm.get_pdl()
+    old_pdl = weave_moe.get_pdl()
     try:
-        deep_gemm.set_pdl(True)
+        weave_moe.set_pdl(True)
         for _ in range(3):
             eager = call()
         stream = torch.cuda.Stream()
@@ -55,7 +55,7 @@ def graph_mqa_call(call, weights):
         return eager, output, mutated
     finally:
         weights.copy_(original)
-        deep_gemm.set_pdl(old_pdl)
+        weave_moe.set_pdl(old_pdl)
 
 
 def check_logits(actual, expected, dtype):
@@ -84,7 +84,7 @@ def test_sm120_dense_mqa_contract(fp4, dim, heads):
         ks, ke = starts.cuda(), ends.cuda()
         expected = mqa_reference(qr, kr, weights_cpu)
         width = int((ends - starts).max()) if compressed else 0
-        call = lambda: deep_gemm.fp8_fp4_mqa_logits((q, qsf), (kv, kvsf), weights, ks, ke,
+        call = lambda: weave_moe.fp8_fp4_mqa_logits((q, qsf), (kv, kvsf), weights, ks, ke,
                                                    clean_logits=not compressed, max_seqlen_k=width, logits_dtype=dtype)
         if heads == 16:
             eager, result, mutated = graph_mqa_call(call, weights)
@@ -101,7 +101,7 @@ def test_sm120_dense_mqa_contract(fp4, dim, heads):
             if not compressed:
                 assert torch.isneginf(actual[row, :start]).all() and torch.isneginf(actual[row, end:]).all()
         if not fp4 and dtype == torch.float32 and not compressed:
-            legacy = deep_gemm.fp8_mqa_logits(q, (kv, kvsf), weights, ks, ke)
+            legacy = weave_moe.fp8_mqa_logits(q, (kv, kvsf), weights, ks, ke)
             torch.testing.assert_close(legacy, result, rtol=0, atol=0)
         print(f' > SM120 dense MQA: {fp4=}, {dim=}, {heads=}, {dtype=}, {compressed=}')
 
@@ -140,8 +140,8 @@ def test_sm120_paged_mqa_contract(fp4, page, dtype):
         if empty:
             contexts_cpu.zero_()
         contexts = contexts_cpu.cuda()
-        meta = deep_gemm.get_paged_mqa_logits_metadata(contexts, page, deep_gemm.get_num_sms(), indices=indices)
-        call = lambda: deep_gemm.fp8_fp4_paged_mqa_logits((q, qsf), cache, weights, contexts, table, meta, 2 * page, indices=indices, logits_dtype=dtype)
+        meta = weave_moe.get_paged_mqa_logits_metadata(contexts, page, weave_moe.get_num_sms(), indices=indices)
+        call = lambda: weave_moe.fp8_fp4_paged_mqa_logits((q, qsf), cache, weights, contexts, table, meta, 2 * page, indices=indices, logits_dtype=dtype)
         mutated = None
         if next_n == 3 or varlen:
             eager, out, mutated = graph_mqa_call(call, weights)
@@ -158,12 +158,12 @@ def test_sm120_paged_mqa_contract(fp4, page, dtype):
                     torch.testing.assert_close(eager[row * next_n + token, :end], out[row * next_n + token, :end], rtol=0, atol=0)
         assert torch.equal(backing, before)
         if not fp4 and next_n == 1 and dtype == torch.float32:
-            legacy = deep_gemm.fp8_paged_mqa_logits(q, cache, weights, contexts, table, meta, 2 * page, indices=indices)
+            legacy = weave_moe.fp8_paged_mqa_logits(q, cache, weights, contexts, table, meta, 2 * page, indices=indices)
             for row in range(batch):
                 end = contexts_cpu[row, 0].item()
                 torch.testing.assert_close(legacy[row, :end], out[row, :end], rtol=0, atol=0)
         with pytest.raises(RuntimeError, match='clean_logits'):
-            deep_gemm.fp8_fp4_paged_mqa_logits((q, qsf), cache, weights, contexts, table, meta, 2 * page, clean_logits=True)
+            weave_moe.fp8_fp4_paged_mqa_logits((q, qsf), cache, weights, contexts, table, meta, 2 * page, clean_logits=True)
         print(f' > SM120 paged MQA: {fp4=}, {page=}, {next_n=}')
 
 
@@ -200,8 +200,8 @@ def test_sm120_paged_mqa_page32_smem_edge(varlen):
     else:
         contexts_cpu = torch.stack([torch.linspace(0, pages_per_req * page - i, next_n).int() for i in range(batch)])
     contexts = contexts_cpu.cuda()
-    meta = deep_gemm.get_paged_mqa_logits_metadata(contexts, page, deep_gemm.get_num_sms(), indices=indices)
-    out = deep_gemm.fp8_fp4_paged_mqa_logits((q, qsf), cache, weights, contexts, table, meta, pages_per_req * page,
+    meta = weave_moe.get_paged_mqa_logits_metadata(contexts, page, weave_moe.get_num_sms(), indices=indices)
+    out = weave_moe.fp8_fp4_paged_mqa_logits((q, qsf), cache, weights, contexts, table, meta, pages_per_req * page,
                                              indices=indices, logits_dtype=torch.bfloat16)
     for row in range(batch):
         keys = torch.cat([decoded[p * page:(p + 1) * page] for p in table_cpu[row].tolist()])
@@ -220,7 +220,7 @@ def test_sm120_skip_head_mid(dtype):
     bb, sb, br = fp8_operand(1, n, k, 1, 128, 2)
     a, b = (aa[0].cuda(), sa[0].cuda()), (bb[0].cuda(), sb[0].cuda())
     d, storage = native_matrix(torch.full((m, 640), 19, dtype=dtype), True, 1)
-    deep_gemm.fp8_gemm_nt_skip_head_mid(a, b, d, (128, 64, 128), recipe=(1, 1, 128))
+    weave_moe.fp8_gemm_nt_skip_head_mid(a, b, d, (128, 64, 128), recipe=(1, 1, 128))
     actual = d.cpu().float().reshape(m, 2, 320)
     expected = (ar[0] @ br[0].T).reshape(m, 2, 256)
     check_logits(actual[..., :128], expected[..., :128], dtype)
@@ -238,19 +238,19 @@ def test_sm120_skip_head_mid_reject_fp32_scale_without_cast(dtype, packed_a, pac
     a = torch.ones((1, 512), dtype=torch.float8_e4m3fn, device='cuda')
     b = torch.ones((256, 512), dtype=torch.float8_e4m3fn, device='cuda')
     sa, sb = torch.ones((1, 4), device='cuda'), torch.ones((256, 4), device='cuda')
-    packed_sa = deep_gemm.get_mn_major_tma_aligned_packed_ue8m0_tensor(sa)
-    packed_sb = deep_gemm.get_mn_major_tma_aligned_packed_ue8m0_tensor(sb)
+    packed_sa = weave_moe.get_mn_major_tma_aligned_packed_ue8m0_tensor(sa)
+    packed_sb = weave_moe.get_mn_major_tma_aligned_packed_ue8m0_tensor(sb)
     sfa, sfb = packed_sa if packed_a else sa, packed_sb if packed_b else sb
     d, storage = native_matrix(torch.full((1, 320), 19, dtype=dtype), True, 1)
     before = storage.clone()
     match = 'sfb.scalar_type' if packed_a else 'Unsupported architecture or scaling factor types'
     with pytest.raises(RuntimeError, match=match):
-        deep_gemm.fp8_gemm_nt_skip_head_mid((a, sfa), (b, sfb), d, (128, 64, 128),
+        weave_moe.fp8_gemm_nt_skip_head_mid((a, sfa), (b, sfb), d, (128, 64, 128),
                                           recipe=(1, 1, 128), disable_ue8m0_cast=True)
     assert torch.equal(storage, before)
     for scale_a, scale_b, disable_cast in ((sfa, sfb, False), (packed_sa, packed_sb, True)):
         d.fill_(19)
-        deep_gemm.fp8_gemm_nt_skip_head_mid((a, scale_a), (b, scale_b), d, (128, 64, 128),
+        weave_moe.fp8_gemm_nt_skip_head_mid((a, scale_a), (b, scale_b), d, (128, 64, 128),
                                           recipe=(1, 1, 128), disable_ue8m0_cast=disable_cast)
         actual = d.cpu()
         torch.testing.assert_close(actual[:, :128], torch.full((1, 128), 512, dtype=dtype), rtol=0, atol=0)
@@ -284,11 +284,11 @@ def test_sm120_paged_mqa_metadata_graph(dim, heads, page):
     ctx = ctx_cpu.cuda()
     weights = torch.full((batch, heads), 0.125, device='cuda')
     def run():
-        schedule = deep_gemm.get_paged_mqa_logits_metadata(ctx, page, deep_gemm.get_num_sms(), indices=ids)
-        return deep_gemm.fp8_fp4_paged_mqa_logits((q, None), cache, weights, ctx, table, schedule, 2 * page, indices=ids)
-    old_pdl = deep_gemm.get_pdl()
+        schedule = weave_moe.get_paged_mqa_logits_metadata(ctx, page, weave_moe.get_num_sms(), indices=ids)
+        return weave_moe.fp8_fp4_paged_mqa_logits((q, None), cache, weights, ctx, table, schedule, 2 * page, indices=ids)
+    old_pdl = weave_moe.get_pdl()
     try:
-        deep_gemm.set_pdl(True)
+        weave_moe.set_pdl(True)
         for _ in range(3):
             run()
         stream = torch.cuda.Stream()
@@ -313,7 +313,7 @@ def test_sm120_paged_mqa_metadata_graph(dim, heads, page):
                 check_logits(output[row, :end].cpu(), expected[:end], torch.float32)
             assert torch.equal(backing, original_cache)
     finally:
-        deep_gemm.set_pdl(old_pdl)
+        weave_moe.set_pdl(old_pdl)
 
 
 @test_filter(lambda: get_arch_major() == 12)
@@ -325,7 +325,7 @@ def test_sm120_mqa_host_rejections():
     starts = torch.zeros(3, dtype=torch.int32, device='cuda')
     ends = torch.full((3,), 128, dtype=torch.int32, device='cuda')
     def call(qvalue=(None, None), kvvalue=None, w=None, **kwargs):
-        return deep_gemm.fp8_fp4_mqa_logits((q, None) if qvalue[0] is None else qvalue,
+        return weave_moe.fp8_fp4_mqa_logits((q, None) if qvalue[0] is None else qvalue,
                                            (kv, sf) if kvvalue is None else kvvalue,
                                            weights if w is None else w, starts, ends, **kwargs)
     for dtype in (torch.float16, torch.bfloat16):
@@ -344,7 +344,7 @@ def test_sm120_mqa_host_rejections():
     with pytest.raises(RuntimeError, match='clean_logits'):
         call(max_seqlen_k=128, clean_logits=True)
     with pytest.raises(RuntimeError, match='arch_major'):
-        deep_gemm.get_mqa_logits_metadata(starts, ends, 128, 16)
+        weave_moe.get_mqa_logits_metadata(starts, ends, 128, 16)
 
 
 @test_filter(lambda: get_arch_major() == 12)
@@ -382,20 +382,20 @@ def test_sm120_skip_head_stores(dtype, padded, pdl, shape, splits, sms, branch):
     untouched[physical] = False
     valid = torch.zeros_like(storage, dtype=torch.bool)
     valid.as_strided(d.shape, d.stride(), d.storage_offset()).fill_(True)
-    old_sms = deep_gemm.get_num_sms()
-    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
-    old_pdl = deep_gemm.get_pdl()
+    old_sms = weave_moe.get_num_sms()
+    old_alignment = weave_moe.get_mk_alignment_for_contiguous_layout()
+    old_pdl = weave_moe.get_pdl()
     try:
-        deep_gemm.set_pdl(pdl)
-        deep_gemm.set_num_sms(sms)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(128)
+        weave_moe.set_pdl(pdl)
+        weave_moe.set_num_sms(sms)
+        weave_moe.set_mk_alignment_for_contiguous_layout(128)
         prediction = predict_dense_fp8(m, n, k, sms, output_bytes=d.element_size())
         assert (prediction['split_k'] > 1) == (branch == 'split'), prediction
         if branch != 'split':
             assert (prediction['swizzle_cd'] > 0) == (branch == 'tma'), prediction
 
         def call():
-            deep_gemm.fp8_gemm_nt_skip_head_mid(a, b, d, splits, recipe=(1, 1, 128))
+            weave_moe.fp8_gemm_nt_skip_head_mid(a, b, d, splits, recipe=(1, 1, 128))
 
         def check():
             actual = d.cpu()
@@ -419,9 +419,9 @@ def test_sm120_skip_head_stores(dtype, padded, pdl, shape, splits, sms, branch):
             torch.cuda.synchronize()
             check()
     finally:
-        deep_gemm.set_pdl(old_pdl)
-        deep_gemm.set_num_sms(old_sms)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_pdl(old_pdl)
+        weave_moe.set_num_sms(old_sms)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
 
 
 def check_mqa_logits_chunked(actual, q, kv, weights, ks, ke, compressed):
@@ -474,7 +474,7 @@ def check_sm120_sparse_metadata(metadata, candidates, sizes, starts, block, fmt,
     assert flag == int(unaligned)
     capacity = (640 if fmt == 'mxfp4' else 512) // block
     split_bytes = 16 + capacity * 8
-    num_sms = deep_gemm.get_num_sms()
+    num_sms = weave_moe.get_num_sms()
     assert waves >= 1 and 16 + splits * split_bytes + waves * num_sms * 16 <= len(raw)
     expected = {}
     for row, size in enumerate(sizes):
@@ -631,12 +631,12 @@ def test_sm120_sparse_metadata():
                         kwargs = dict(context_lens=gpu_ends, block_table=table.cuda(),
                                       indices=torch.tensor(requests, dtype=torch.int32, device='cuda'), page_kv=page,
                                       sparse_kv_block_indices=gpu_candidates, qk_dtype=dtype, sparse_block_kv=block)
-                        build = lambda: deep_gemm.get_paged_sparse_mqa_logits_metadata(**kwargs)
+                        build = lambda: weave_moe.get_paged_sparse_mqa_logits_metadata(**kwargs)
                     else:
                         kwargs = dict(cu_seq_len_k_start=gpu_starts, cu_seq_len_k_end=gpu_ends,
                                       num_kv_tokens=max(ends), sparse_kv_block_indices=gpu_candidates,
                                       qk_dtype=dtype, sparse_block_kv=block, use_unaligned_ks=unaligned)
-                        build = lambda: deep_gemm.get_sparse_mqa_logits_metadata(**kwargs)
+                        build = lambda: weave_moe.get_sparse_mqa_logits_metadata(**kwargs)
                     def check(metadata, current_sizes):
                         check_sm120_sparse_metadata(metadata, candidates, current_sizes, starts, block, fmt,
                                                     page, table, requests, unaligned)
@@ -658,16 +658,16 @@ def test_sm120_sparse_metadata():
     for dtype in (torch.int8, torch.float8_e4m3fn):
         zeros = torch.zeros(3, dtype=torch.int32, device='cuda')
         candidates = torch.zeros((3, 4), dtype=torch.int32, device='cuda')
-        metadata = deep_gemm.get_sparse_mqa_logits_metadata(zeros, zeros, 0, candidates, dtype, 8)
+        metadata = weave_moe.get_sparse_mqa_logits_metadata(zeros, zeros, 0, candidates, dtype, 8)
         check_sm120_sparse_metadata(metadata, candidates.cpu(), [0] * 3, [0] * 3, 8,
                                     'mxfp4' if dtype == torch.int8 else 'mxfp8')
 
 
 @test_filter(lambda: get_arch_major() == 12)
 def test_sm120_sparse_metadata_wave_histogram_reuse():
-    original_num_sms = deep_gemm.get_num_sms()
+    original_num_sms = weave_moe.get_num_sms()
     try:
-        deep_gemm.set_num_sms(2)
+        weave_moe.set_num_sms(2)
         for fmt in ('mxfp4', 'mxfp8'):
             dtype = torch.int8 if fmt == 'mxfp4' else torch.float8_e4m3fn
             for block in (8, 16):
@@ -684,7 +684,7 @@ def test_sm120_sparse_metadata_wave_histogram_reuse():
                                   indices=torch.tensor(requests, dtype=torch.int32, device='cuda'), page_kv=page,
                                   sparse_kv_block_indices=candidates.cuda(), qk_dtype=dtype, sparse_block_kv=block)
                     def build():
-                        return deep_gemm.get_paged_sparse_mqa_logits_metadata(**kwargs)
+                        return weave_moe.get_paged_sparse_mqa_logits_metadata(**kwargs)
                     def check(metadata, empty=False):
                         check_sm120_sparse_metadata(metadata, candidates, [0 if empty else count] * rows,
                                                     starts, block, fmt, page, table, requests)
@@ -710,7 +710,7 @@ def test_sm120_sparse_metadata_wave_histogram_reuse():
                         torch.cuda.synchronize()
                         check(captured, empty)
     finally:
-        deep_gemm.set_num_sms(original_num_sms)
+        weave_moe.set_num_sms(original_num_sms)
 
 
 def check_sm120_sparse_entry_partition_mapping(split_headers, q_token_base):
@@ -822,8 +822,8 @@ def exercise_sm120_sparse_contract(fmt, block, count, page=0, unaligned=False, b
                                block_table=table.cuda(), indices=torch.tensor(requests, device='cuda', dtype=torch.int32),
                                page_kv=page, sparse_kv_block_indices=candidates.cuda(), qk_dtype=q[0].dtype,
                                sparse_block_kv=block)
-        build = lambda: deep_gemm.get_paged_sparse_mqa_logits_metadata(**metadata_kwargs)
-        compute = lambda metadata: deep_gemm.fp8_fp4_paged_sparse_mqa_logits(
+        build = lambda: weave_moe.get_paged_sparse_mqa_logits_metadata(**metadata_kwargs)
+        compute = lambda metadata: weave_moe.fp8_fp4_paged_sparse_mqa_logits(
             q=q, kv_cache=cache, weights=weights, metadata=metadata,
             num_max_sparse_blocks=count, sparse_block_kv=block)
     else:
@@ -839,11 +839,11 @@ def exercise_sm120_sparse_contract(fmt, block, count, page=0, unaligned=False, b
                                qk_dtype=q[0].dtype, sparse_block_kv=block)
         if unaligned:
             metadata_kwargs['use_unaligned_ks'] = True
-        build = lambda: deep_gemm.get_sparse_mqa_logits_metadata(**metadata_kwargs)
+        build = lambda: weave_moe.get_sparse_mqa_logits_metadata(**metadata_kwargs)
         compute_kwargs = dict(q=q, kv=kv, weights=weights, num_max_sparse_blocks=count, sparse_block_kv=block)
         if unaligned:
             compute_kwargs['use_unaligned_ks'] = True
-        compute = lambda metadata: deep_gemm.fp8_fp4_sparse_mqa_logits(metadata=metadata, **compute_kwargs)
+        compute = lambda metadata: weave_moe.fp8_fp4_sparse_mqa_logits(metadata=metadata, **compute_kwargs)
     expected, math_expected, mask = sm120_sparse_reference(
         q_ref.view(rows, 32, 128), kv_ref, weights_ref, candidates, sizes, starts, ends, block, page, table,
         output_unit_exponent=-12 if fractional else 0)
@@ -857,7 +857,7 @@ def exercise_sm120_sparse_contract(fmt, block, count, page=0, unaligned=False, b
         num_splits, num_waves, _ = struct.unpack_from('<III', raw)
         split_bytes = 16 + 80 * 8
         headers = [struct.unpack_from('<IIII', raw, 16 + split * split_bytes) for split in range(num_splits)]
-        for index in range(num_waves * deep_gemm.get_num_sms()):
+        for index in range(num_waves * weave_moe.get_num_sms()):
             begin, end, base, num_q = struct.unpack_from('<IIII', raw, 16 + num_splits * split_bytes + index * 16)
             if begin <= end <= num_splits and 1 <= num_q <= 2 and base + num_q <= rows:
                 check_sm120_sparse_entry_partition_mapping(headers[begin:end], base)
@@ -869,7 +869,7 @@ def exercise_sm120_sparse_contract(fmt, block, count, page=0, unaligned=False, b
         split_bytes = 16 + ((640 if fmt == 'mxfp4' else 512) // block) * 8
         headers = [struct.unpack_from('<IIII', raw, 16 + split * split_bytes) for split in range(num_splits)]
         progressed = False
-        for index in range(num_waves * deep_gemm.get_num_sms()):
+        for index in range(num_waves * weave_moe.get_num_sms()):
             begin, end, _, _ = struct.unpack_from('<IIII', raw, 16 + num_splits * split_bytes + index * 16)
             for split in range(begin, end - 1):
                 first, second = headers[split:split + 2]
@@ -911,7 +911,7 @@ def exercise_sm120_sparse_contract(fmt, block, count, page=0, unaligned=False, b
         if not empty:
             check(captured)
     print(f' > Sparse contract: {fmt=}, {rows=}, {block=}, {count=}, {page=}, {unaligned=}, {fractional=}, '
-          f'{physical_tail=}, num_sms={deep_gemm.get_num_sms()}; exact fixture + math tolerance + 30 repeats')
+          f'{physical_tail=}, num_sms={weave_moe.get_num_sms()}; exact fixture + math tolerance + 30 repeats')
 
 
 @test_filter(lambda: get_arch_major() == 12)
@@ -922,14 +922,14 @@ def test_sm120_sparse_contiguous():
                 for unaligned in (False, True):
                     exercise_sm120_sparse_contract(fmt, block, count, unaligned=unaligned)
             exercise_sm120_sparse_contract(fmt, block, 8, unaligned=True, fractional=True)
-    original_num_sms = deep_gemm.get_num_sms()
+    original_num_sms = weave_moe.get_num_sms()
     try:
-        deep_gemm.set_num_sms(1)
+        weave_moe.set_num_sms(1)
         for fmt in ('mxfp4', 'mxfp8'):
             for block in (8, 16):
                 exercise_sm120_sparse_contract(fmt, block, 4096, unaligned=True)
     finally:
-        deep_gemm.set_num_sms(original_num_sms)
+        weave_moe.set_num_sms(original_num_sms)
 
 
 @test_filter(lambda: get_arch_major() == 12)
@@ -939,69 +939,69 @@ def test_sm120_sparse_paged():
             for count, page in ((4, block), (8, 64), (68, 128)):
                 exercise_sm120_sparse_contract(fmt, block, count, page=page)
             exercise_sm120_sparse_contract(fmt, block, 8, page=64, fractional=True)
-    original_num_sms = deep_gemm.get_num_sms()
+    original_num_sms = weave_moe.get_num_sms()
     try:
-        deep_gemm.set_num_sms(1)
+        weave_moe.set_num_sms(1)
         for fmt in ('mxfp4', 'mxfp8'):
             exercise_sm120_sparse_contract(fmt, 8, 68, page=64, broadcast_cache=True)
             for block in (8, 16):
                 for rows in (1, 17):
                     exercise_sm120_sparse_contract(fmt, block, 68, page=64, paged_rows=rows)
     finally:
-        deep_gemm.set_num_sms(original_num_sms)
+        weave_moe.set_num_sms(original_num_sms)
 
 
 @test_filter(lambda: get_arch_major() == 12)
 def test_sm120_sparse_contiguous_pipeline_tails():
-    original_num_sms = deep_gemm.get_num_sms()
+    original_num_sms = weave_moe.get_num_sms()
     try:
         for num_sms in (1, 2):
-            deep_gemm.set_num_sms(num_sms)
+            weave_moe.set_num_sms(num_sms)
             for fmt in ('mxfp4', 'mxfp8'):
                 for block in (8, 16):
                     for physical_tail, count in ((137, 4), (137, 20), (641, 84), (1283, 164)):
                         exercise_sm120_sparse_contract(fmt, block, count, unaligned=True,
                                                         physical_tail=physical_tail)
     finally:
-        deep_gemm.set_num_sms(original_num_sms)
+        weave_moe.set_num_sms(original_num_sms)
 
 
 @test_filter(lambda: get_arch_major() == 12)
 def test_sm120_sparse_eligible_pipeline_tails():
-    original_num_sms = deep_gemm.get_num_sms()
+    original_num_sms = weave_moe.get_num_sms()
     try:
         for num_sms, physical_tail in ((1, 137), (2, 641), (1, 1283)):
-            deep_gemm.set_num_sms(num_sms)
+            weave_moe.set_num_sms(num_sms)
             exercise_sm120_sparse_contract('mxfp4', 8, 2048, unaligned=True, fractional=True,
                                             physical_tail=physical_tail,
                                             min_waves=2 if num_sms == 1 else 1,
                                             require_split_slot_progression=physical_tail == 1283)
         for start, tail in ((4, 137), (4, 138), (4, 139), (4, 135), (5, 143), (6, 141), (7, 141)):
-            deep_gemm.set_num_sms(1 if tail % 2 else 2)
+            weave_moe.set_num_sms(1 if tail % 2 else 2)
             exercise_sm120_sparse_contract('mxfp4', 8, 2048, unaligned=True, fractional=True,
                                             physical_tail=tail, physical_start=start)
     finally:
-        deep_gemm.set_num_sms(original_num_sms)
+        weave_moe.set_num_sms(original_num_sms)
 
 
 @test_filter(lambda: get_arch_major() == 12)
 def test_sm120_sparse_entry_balance_row_boundary():
-    original_num_sms = deep_gemm.get_num_sms()
+    original_num_sms = weave_moe.get_num_sms()
     try:
         for num_sms, rows, min_waves in ((1, 17, 8), (2, 33, 8), (2, 63, 16), (2, 64, 16), (2, 65, 16)):
-            deep_gemm.set_num_sms(num_sms)
+            weave_moe.set_num_sms(num_sms)
             exercise_sm120_sparse_contract('mxfp4', 8, 2048, unaligned=True, fractional=True,
                                             contiguous_rows=rows, min_waves=min_waves)
     finally:
-        deep_gemm.set_num_sms(original_num_sms)
+        weave_moe.set_num_sms(original_num_sms)
 
 
 @test_filter(lambda: get_arch_major() == 12)
 def test_sm120_sparse_concurrent_graphs():
-    original_num_sms = deep_gemm.get_num_sms()
+    original_num_sms = weave_moe.get_num_sms()
     streams, fixtures = [torch.cuda.Stream(), torch.cuda.Stream()], []
     try:
-        deep_gemm.set_num_sms(2)
+        weave_moe.set_num_sms(2)
         for index, stream in enumerate(streams):
             rows, count, block, num_kv = 3, 2048, 8, 1283
             starts = [5, 5, 1264] if index == 0 else [13, 13, 1256]
@@ -1021,19 +1021,19 @@ def test_sm120_sparse_concurrent_graphs():
                               cu_seq_len_k_end=torch.tensor(ends, device='cuda', dtype=torch.int32),
                               num_kv_tokens=num_kv, sparse_kv_block_indices=candidates.cuda(),
                               qk_dtype=q[0].dtype, sparse_block_kv=block, use_unaligned_ks=True)
-                metadata = deep_gemm.get_sparse_mqa_logits_metadata(**kwargs)
+                metadata = weave_moe.get_sparse_mqa_logits_metadata(**kwargs)
             stream.synchronize()
             check_sm120_sparse_metadata(metadata, candidates, sizes, starts, block, 'mxfp4', unaligned=True)
             with torch.cuda.stream(stream):
-                warm = deep_gemm.fp8_fp4_sparse_mqa_logits(q, kv, weights, metadata, count, block,
+                warm = weave_moe.fp8_fp4_sparse_mqa_logits(q, kv, weights, metadata, count, block,
                                                          use_unaligned_ks=True)
             stream.synchronize()
             assert_bitwise_equal(warm[mask], expected[mask], 'independent stream exact fractional warmup')
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=stream):
-                captured_metadata = deep_gemm.get_sparse_mqa_logits_metadata(**kwargs)
-                output = deep_gemm.fp8_fp4_sparse_mqa_logits(q, kv, weights, captured_metadata, count, block,
+                captured_metadata = weave_moe.get_sparse_mqa_logits_metadata(**kwargs)
+                output = weave_moe.fp8_fp4_sparse_mqa_logits(q, kv, weights, captured_metadata, count, block,
                                                            use_unaligned_ks=True)
             fixtures.append(dict(graph=graph, metadata=captured_metadata, output=output, expected=expected, mask=mask,
                                  kwargs=kwargs, q=q, kv=kv, weights=weights, candidates=candidates, sizes=sizes,
@@ -1059,7 +1059,7 @@ def test_sm120_sparse_concurrent_graphs():
     finally:
         for stream in streams:
             stream.synchronize()
-        deep_gemm.set_num_sms(original_num_sms)
+        weave_moe.set_num_sms(original_num_sms)
 
 
 if __name__ == '__main__':
@@ -1067,7 +1067,7 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     for fp4, dim in ((False, 32), (False, 64), (False, 128), (True, 128)):
         for heads in (16, 32, 64):

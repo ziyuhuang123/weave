@@ -39,15 +39,15 @@ public:
         // NOLINT(*-pro-type-member-init)
         const auto cuobjdump_path = cuda_home / "bin" / "cuobjdump";
         const auto cubin_path = dir_path / "kernel.cubin";
-        if (get_env<int>("DG_JIT_DEBUG"))
+        if (get_env<int>("WEAVE_JIT_DEBUG"))
             printf("Loading CUBIN: %s\n", cubin_path.c_str());
 
         // Record start time
         std::chrono::high_resolution_clock::time_point start_time;
-        if (get_env<int>("DG_JIT_DEBUG") or get_env<int>("DG_JIT_PRINT_LOAD_TIME"))
+        if (get_env<int>("WEAVE_JIT_DEBUG") or get_env<int>("WEAVE_JIT_PRINT_LOAD_TIME"))
             start_time = std::chrono::high_resolution_clock::now();
 
-#ifdef DG_JIT_USE_LIBRARY_ENUM_KERNELS
+#ifdef WEAVE_JIT_USE_LIBRARY_ENUM_KERNELS
         // Load from the library
         kernel = load_kernel(cubin_path, {}, &library);
 #else
@@ -68,7 +68,7 @@ public:
         }
 
         // Print symbols
-        if (symbol_names.size() != 1 or get_env<int>("DG_JIT_DEBUG")) {
+        if (symbol_names.size() != 1 or get_env<int>("WEAVE_JIT_DEBUG")) {
             printf("Symbols: ");
             printf(" > CUBIN: %s\n", cubin_path.c_str());
             printf(" > Raw symbols: %s\n", symbols.c_str());
@@ -83,7 +83,7 @@ public:
 #endif
 
         // Print load time
-        if (get_env<int>("DG_JIT_DEBUG") or get_env<int>("DG_JIT_PRINT_LOAD_TIME")) {
+        if (get_env<int>("WEAVE_JIT_DEBUG") or get_env<int>("WEAVE_JIT_PRINT_LOAD_TIME")) {
             std::chrono::duration<double, std::milli> load_time = std::chrono::high_resolution_clock::now() - start_time;
             printf("Load time (%s): %.2lf ms\n", dir_path.c_str(), load_time.count());
         }
@@ -130,7 +130,7 @@ public:
 
         // TODO: optimize string concat performance
         code = fmt::format("// Includes' hash value: {}\n{}", include_hash, code);
-        if (get_env<int>("DG_JIT_DEBUG"))
+        if (get_env<int>("WEAVE_JIT_DEBUG"))
             printf("Generated kernel code:\n%s\n", code.c_str());
         return code;
     }
@@ -153,7 +153,7 @@ public:
                                               grid_dim, block_dim, launch_args.cluster_dim, launch_args.enable_pdl);
 
         // Launch in the derived class
-        if (get_env<int>("DG_JIT_DEBUG")) {
+        if (get_env<int>("WEAVE_JIT_DEBUG")) {
             printf("Launch kernel with {%d, %d} x %d, shared memory: %d bytes, cluster: %d, pdl: %d, stream: %ld\n",
                    launch_args.grid_dim.first, launch_args.grid_dim.second, launch_args.num_threads,
                    launch_args.smem_size, launch_args.cluster_dim, launch_args.enable_pdl, stream.id());

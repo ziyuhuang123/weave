@@ -38,7 +38,7 @@ def main() -> None:
     if not runner:
         raise SystemExit(
             "No MI308X runner supplied. Build the standalone HIP driver under "
-            "deep_gemm/include/deep_gemm/impls/amd/ and pass --runner <path> "
+            "weave_moe/include/deep_gemm/impls/amd/ and pass --runner <path> "
             "or set WEAVE_MI308X_BENCH_RUNNER=<path>.")
     raise SystemExit(subprocess.call(cmd, cwd=Path(__file__).parents[1]))
 

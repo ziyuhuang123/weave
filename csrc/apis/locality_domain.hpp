@@ -1,5 +1,9 @@
 #pragma once
 
+#include <mutex>
+
+#include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <torch/python.h>
 
 #include "../runtime/runtime.hpp"
@@ -27,47 +31,64 @@ static bool is_localization_available() {
 // Canonical fallback used by upstream DeepGEMM when localization is unavailable:
 // even TPCs belong to domain 0, odd TPCs to domain 1, and both SMs of a TPC
 // share the domain. On 148 SMs this is exactly 37 TPCs / 74 SMs per die.
-static torch::Tensor get_even_sm_locality_domains() {
-    const auto num_sms = jit->device.get_num_sms();
-    DG_HOST_ASSERT(num_sms % (kNumSMsPerTPC * kNumDeviceLocalityDomains) == 0);
+// Constructed purely on GPU with zero host synchronization so first-use inside
+// CUDA graph capture never triggers `.item()` / `.nonzero()` D2H syncs.
+// Non-multiple-of-4 SM devices safely fall back to single-domain (all 0s).
+static torch::Tensor get_even_sm_locality_domains_for_device(const int device_id) {
+    int num_sms = 0;
+    DG_CUDA_RUNTIME_CHECK(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device_id));
+    DG_HOST_ASSERT(num_sms > 0);
+    const auto device = torch::Device(torch::kCUDA, device_id);
+    if (num_sms % (kNumSMsPerTPC * kNumDeviceLocalityDomains) != 0) {
+        return torch::zeros({num_sms}, torch::dtype(torch::kUInt8).device(device));
+    }
     const auto tpc_idx = torch::arange(
         num_sms / kNumSMsPerTPC,
-        torch::dtype(torch::kInt).device(torch::kCUDA));
+        torch::dtype(torch::kInt).device(device));
     return (tpc_idx % kNumDeviceLocalityDomains)
         .to(torch::kUInt8)
         .repeat_interleave(kNumSMsPerTPC);
 }
 
-// If the probed map is off by a few TPCs, move the surplus TPCs of the larger
-// domain to the smaller one so both counters see the same number of schedulers.
-static torch::Tensor balance_sm_locality_domains(const torch::Tensor& sm_domain) {
-    const auto tpcs = sm_domain.view({-1, kNumSMsPerTPC});
-    const auto tpc_domain = tpcs.select(1, 0);
-    DG_HOST_ASSERT(tpcs.size(0) % 2 == 0);
-
-    const int64_t num_tpcs = tpcs.size(0);
-    const int64_t num_domain_1 = tpc_domain.sum().item<int64_t>();
-    const uint8_t larger = num_domain_1 * 2 > num_tpcs;
-    // C++ slice(dim, start) defaults end to INT64_MAX: keep the tail surplus.
-    const auto surplus = (tpc_domain == larger).nonzero().flatten().slice(0, num_tpcs / 2);
-    const auto balanced = sm_domain.clone();
-    balanced.view({-1, kNumSMsPerTPC}).index_fill_(0, surplus, larger ^ 1);
-    return balanced;
-}
-
 static torch::Tensor get_sm_locality_domains() {
-    if (not runtime->sm_locality_domains.defined()) {
-        // Use the upstream even TPC-to-domain mapping by default; the scheduler
-        // contract is identical once a probed tensor is supplied.
-        runtime->sm_locality_domains = get_even_sm_locality_domains();
+    const int device_id = static_cast<int>(c10::cuda::current_device());
+    {
+        std::lock_guard<std::mutex> lock(runtime->locality_domain_mutex);
+        const auto it = runtime->sm_locality_domains_by_device.find(device_id);
+        if (it != runtime->sm_locality_domains_by_device.end() and it->second.defined())
+            return it->second;
     }
-    return runtime->sm_locality_domains;
+    auto domains = get_even_sm_locality_domains_for_device(device_id);
+    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
+        std::lock_guard<std::mutex> lock(runtime->locality_domain_mutex);
+        auto& slot = runtime->sm_locality_domains_by_device[device_id];
+        if (not slot.defined())
+            slot = domains;
+        return slot;
+    }
+    return domains;
 }
 
 static torch::Tensor get_balanced_sm_locality_domains() {
-    if (not runtime->balanced_sm_locality_domains.defined())
-        runtime->balanced_sm_locality_domains = balance_sm_locality_domains(get_sm_locality_domains());
-    return runtime->balanced_sm_locality_domains;
+    const int device_id = static_cast<int>(c10::cuda::current_device());
+    {
+        std::lock_guard<std::mutex> lock(runtime->locality_domain_mutex);
+        const auto it = runtime->balanced_sm_locality_domains_by_device.find(device_id);
+        if (it != runtime->balanced_sm_locality_domains_by_device.end() and it->second.defined())
+            return it->second;
+    }
+    // The default even-TPC mapping is already balanced across both domains
+    // (and single-domain fallback is trivially balanced), so no D2H `.item()`
+    // or `.nonzero()` pass is needed.
+    auto domains = get_even_sm_locality_domains_for_device(device_id);
+    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
+        std::lock_guard<std::mutex> lock(runtime->locality_domain_mutex);
+        auto& slot = runtime->balanced_sm_locality_domains_by_device[device_id];
+        if (not slot.defined())
+            slot = domains;
+        return slot;
+    }
+    return domains;
 }
 
 static void register_apis(pybind11::module_& m) {

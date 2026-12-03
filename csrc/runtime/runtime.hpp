@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include <ATen/cuda/CUDAContext.h>
@@ -12,6 +13,7 @@
 
 #include "../jit/compile_only.hpp"
 #include "../utils/exception.hpp"
+#include "../utils/process_exit.hpp"
 #include "jit.hpp"
 
 namespace deep_gemm {
@@ -20,9 +22,10 @@ class Runtime {
 public:
     int num_sms = 0, tc_util = 0;
 
-    // Cached SM -> locality-domain maps (see apis/locality_domain.hpp).
-    torch::Tensor sm_locality_domains;
-    torch::Tensor balanced_sm_locality_domains;
+    // Cached per-device SM -> locality-domain maps (see apis/locality_domain.hpp).
+    std::mutex locality_domain_mutex;
+    std::unordered_map<int, torch::Tensor> sm_locality_domains_by_device;
+    std::unordered_map<int, torch::Tensor> balanced_sm_locality_domains_by_device;
 
     // cuBLASLt utils
     // cuBLAS will select worse heuristics when workspace > 16 MiB with shape, e.g. m=128, n=7168, k=16384
@@ -39,18 +42,24 @@ public:
         // Whether to use PyTorch cuBLASLt
         // By default, we don't use it,
         // as `at::cuda::getCurrentCUDABlasLtHandle` has large CPU overhead with some PyTorch versions
-        use_pytorch_managed_cublaslt_handle = deep_jit::get_env<int>("DG_USE_PYTORCH_CUBLASLT_HANDLE", 0) > 0;
+        use_pytorch_managed_cublaslt_handle = deep_jit::get_env<int>("WEAVE_USE_PYTORCH_CUBLASLT_HANDLE", 0) > 0;
         // Whether to create workspace tensor on each call instead of holding one.
         // Enabled by compute-sanitizer tests, which trigger `cudaErrorCudartUnloading`
         // when the workspace tensor is destructed after CUDA driver shutdown.
-        use_temp_cublaslt_workspace = deep_jit::get_env<int>("DG_USE_TEMP_CUBLASLT_WORKSPACE", 0) > 0;
+        use_temp_cublaslt_workspace = deep_jit::get_env<int>("WEAVE_USE_TEMP_CUBLASLT_WORKSPACE", 0) > 0;
 
-        if (not use_pytorch_managed_cublaslt_handle)
+        if (not use_pytorch_managed_cublaslt_handle) {
             DG_CUBLASLT_CHECK(cublasLtCreate(&cublaslt_handle));
+            register_process_exit_flag();
+        }
     }
 
     ~Runtime() noexcept(false) {
-        if (not use_pytorch_managed_cublaslt_handle)
+        // Never destroy during process exit: this runs from __run_exit_handlers,
+        // where the library's own teardown may already have freed the context.
+        // Measured abort: cublasLtDestroy -> cublasLtShutdownCtx -> free ->
+        // "double free or corruption (!prev)". See process_exit.hpp.
+        if (not use_pytorch_managed_cublaslt_handle and not process_exiting())
             DG_CUBLASLT_CHECK(cublasLtDestroy(cublaslt_handle));
     }
 

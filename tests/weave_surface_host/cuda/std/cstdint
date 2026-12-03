@@ -2,7 +2,7 @@
 // CPU-only checkout (third-party/cutlass and third-party/deep_jit are empty
 // submodules).  It provides ONLY the macros / types that the host-side Weave
 // knob parsing chain references; no CUDA API is ever called by the test.
-// See tests/test_21_weave_knobs_surface.py for the include-order contract.
+// See tests/test_weave_knobs_surface.py for the include-order contract.
 #pragma once
 
 #include <cstdint>

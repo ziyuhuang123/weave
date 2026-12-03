@@ -15,6 +15,7 @@
 
 #include "../../utils/exception.hpp"
 #include "../../utils/system.hpp"
+#include "../../utils/weave_launch_config.hpp"
 
 #include <deep_jit/utils/env.hpp>
 #include <deep_gemm/common/types.cuh>
@@ -152,16 +153,21 @@ static Sm90MoeLoad get_sm90_moe_load(const Sm90MoeHeuristicInput& input) {
     return load;
 }
 
-struct AgySm90KnobSpec {
+struct WeaveSm90KnobSpec {
     bool enabled = false;
     // True only for the pure 21-knob path (kUnifiedWeaveSm90Skeleton*): its
     // global tile keys are the golden BLOCK_M=64 profile and must yield to an
     // explicit per-phase WEAVE_BLOCK_M_L1 / _L2 (see select_mega_moe_sm90).
     // Never part of raw / raw_hash, so it does not perturb the JIT cache tag.
     bool unified_skeleton = false;
+    bool explicit_comb_warps_zero = false;
     std::string raw;
     uint64_t raw_hash = 0;
     std::vector<std::pair<std::string, std::string>> kv;
+
+    static const char* lookup_env(const WeaveLaunchConfig* cfg, const char* name) {
+        return cfg != nullptr ? cfg->raw(name) : std::getenv(name);
+    }
 
     bool has(const char* k) const {
         for (const auto& p : kv)
@@ -263,8 +269,7 @@ struct AgySm90KnobSpec {
         // The public knob documents 0 as "off (tail-only Combine)"; an explicit
         // zero must win over the engine default even though the spec parser
         // drops zero-valued env knobs.
-        const char* raw = std::getenv("WEAVE_REDUCE_WARPS");
-        if (raw != nullptr and *raw != '\0' and std::strcmp(raw, "0") == 0)
+        if (explicit_comb_warps_zero)
             return 0;
         const bool smem_stream_engine = get_int("fused", 0) > 0 and
             resolved_scatter_owner() == 1 and resolved_scatter_staging() == 1;
@@ -285,7 +290,7 @@ struct AgySm90KnobSpec {
 //   unset, "auto", "0"  -> engine default of the fused kernel: the barrier-free
 //                          Lag-W task queue (interleave=7, see
 //                          resolve_sm90_fused_interleave_mode) with a shape-derived
-//                          lead W (taskq_lag, see get_agy_sm90_spec); there is no
+//                          lead W (taskq_lag, see get_weave_sm90_spec); there is no
 //                          interleave-off (all-L1 -> grid_sync -> all-L2) schedule
 //                          any more                               [schema: 0 = auto]
 //   "E"  (E >= 4)       -> interleave=5 (per-wave [L1(w), L2(w)]), epw=E
@@ -304,9 +309,9 @@ struct Sm90WaveSplitRequest {
     int epw = 0;
 };
 
-static Sm90WaveSplitRequest parse_sm90_cu_wave_split_env() {
+static Sm90WaveSplitRequest parse_sm90_cu_wave_split_env(const WeaveLaunchConfig* cfg = nullptr) {
     Sm90WaveSplitRequest req;
-    const char* raw = std::getenv("WEAVE_CU_WAVE_SPLIT");
+    const char* raw = WeaveSm90KnobSpec::lookup_env(cfg, "WEAVE_CU_WAVE_SPLIT");
     if (raw == nullptr or *raw == '\0' or std::strcmp(raw, "auto") == 0 or std::strcmp(raw, "0") == 0)
         return req;
     char* end = nullptr;
@@ -334,8 +339,12 @@ static Sm90WaveSplitRequest parse_sm90_cu_wave_split_env() {
     return req;
 }
 
-static AgySm90KnobSpec parse_agy_sm90_spec_string(const char* raw_str) {
-    AgySm90KnobSpec spec;
+static WeaveSm90KnobSpec parse_weave_sm90_spec_string(const char* raw_str,
+                                                      const WeaveLaunchConfig* cfg = nullptr) {
+    WeaveSm90KnobSpec spec;
+    if (const char* rw = WeaveSm90KnobSpec::lookup_env(cfg, "WEAVE_REDUCE_WARPS");
+        rw != nullptr and *rw != '\0' and std::strcmp(rw, "0") == 0)
+        spec.explicit_comb_warps_zero = true;
     std::string combined = (raw_str != nullptr) ? std::string(raw_str) : std::string();
     auto append_env_knob = [&](const char* key, const char* val) {
         if (val == nullptr or *val == '\0' or (val[0] == '0' and val[1] == '\0'))
@@ -350,52 +359,52 @@ static AgySm90KnobSpec parse_agy_sm90_spec_string(const char* raw_str) {
     auto append_weave_env = [&](const char* key, const char* primary,
                                   const char* legacy1 = nullptr,
                                   const char* legacy2 = nullptr) {
-        const char* val = std::getenv(primary);
+        const char* val = WeaveSm90KnobSpec::lookup_env(cfg, primary);
         if ((val == nullptr or *val == '\0') and legacy1 != nullptr)
-            val = std::getenv(legacy1);
+            val = WeaveSm90KnobSpec::lookup_env(cfg, legacy1);
         if ((val == nullptr or *val == '\0') and legacy2 != nullptr)
-            val = std::getenv(legacy2);
+            val = WeaveSm90KnobSpec::lookup_env(cfg, legacy2);
         append_env_knob(key, val);
     };
-    append_weave_env("meta_g", "WEAVE_READY_GROUP_SIZE", "AGY_META_GROUP_G");
-    append_weave_env("tile_sync", "AGY_TILE_SYNC_G", "AGY_TILE_SYNC_G");
-    append_weave_env("fine_comb_g", "AGY_FINE_COMB_G", "AGY_FINE_COMB_G");
-    append_weave_env("early_comb", "AGY_EARLY_COMB", "AGY_EARLY_COMB");
-    append_weave_env("comb_warps", "WEAVE_REDUCE_WARPS", "AGY_COMB_WARPS");
+    append_weave_env("meta_g", "WEAVE_READY_GROUP_SIZE", "SM90_MOE_META_GROUP_G");
+    append_weave_env("tile_sync", "SM90_MOE_TILE_SYNC_G");
+    append_weave_env("fine_comb_g", "SM90_MOE_FINE_COMB_G");
+    append_weave_env("early_comb", "SM90_MOE_EARLY_COMB");
+    append_weave_env("comb_warps", "WEAVE_REDUCE_WARPS", "SM90_MOE_COMB_WARPS");
     append_weave_env("v_head", "WEAVE_V_HEAD");
     append_weave_env("reg_balance", "WEAVE_REG_BALANCE");
     append_weave_env("scatter_warps", "WEAVE_SCATTER_WARPS");
 
-    // Public H20 knobs: WEAVE_* wins; archived AGY_* spellings are fallback.
-    append_weave_env("mcast", "WEAVE_MCAST", "AGY_MCAST");
-    append_weave_env("swizzle_tiles", "WEAVE_SWIZZLE_TILES", "AGY_SWIZZLE_TILES");
-    append_weave_env("dedup_disp", "WEAVE_DEDUP_MODE", "WEAVE_DEDUP_DISPATCH", "AGY_DEDUP_DISP");
-    append_weave_env("dedup_scat", "WEAVE_DEDUP_SCATTER", "AGY_DEDUP_SCAT");
-    append_weave_env("reg_comb", "WEAVE_REG_COMBINE", "AGY_REG_COMB");
-    append_weave_env("all_idle_comb", "WEAVE_ALL_IDLE_COMBINE", "AGY_ALL_IDLE_COMB");
-    append_weave_env("dyn", "WEAVE_DYN_SCHED", "AGY_DYN_SCHED");
-    append_weave_env("interleave_l1_l2", "WEAVE_INTERLEAVE_L1_L2", "AGY_INTERLEAVE_L1_L2");
-    append_weave_env("scatter_role", "WEAVE_SCATTER_ROLE_DISP", "AGY_SCATTER_ROLE_DISP");
-    append_weave_env("d_mask_mode", "WEAVE_HETERO_MASK_MODE", "AGY_D_MASK_MODE");
-    append_weave_env("pipe_wgmma", "WEAVE_PIPE_WGMMA", "AGY_PIPE_WGMMA");
-    append_weave_env("swap_pipe", "WEAVE_SWAP_PIPE", "AGY_SWAP_PIPE");
-    append_weave_env("fast_pull", "WEAVE_FAST_PULL", "AGY_FAST_PULL");
+    // Public H20 knobs: WEAVE_* wins; archived SM90_MOE_* spellings are fallback.
+    append_weave_env("mcast", "WEAVE_MCAST", "SM90_MOE_MCAST");
+    append_weave_env("swizzle_tiles", "WEAVE_SWIZZLE_TILES", "SM90_MOE_SWIZZLE_TILES");
+    append_weave_env("dedup_disp", "WEAVE_DEDUP_MODE", "WEAVE_DEDUP_DISPATCH", "SM90_MOE_DEDUP_DISP");
+    append_weave_env("dedup_scat", "WEAVE_DEDUP_SCATTER", "SM90_MOE_DEDUP_SCAT");
+    append_weave_env("reg_comb", "WEAVE_REG_COMBINE", "SM90_MOE_REG_COMB");
+    append_weave_env("all_idle_comb", "WEAVE_ALL_IDLE_COMBINE", "SM90_MOE_ALL_IDLE_COMB");
+    append_weave_env("dyn", "WEAVE_DYN_SCHED", "SM90_MOE_DYN_SCHED");
+    append_weave_env("interleave_l1_l2", "WEAVE_INTERLEAVE_L1_L2", "SM90_MOE_INTERLEAVE_L1_L2");
+    append_weave_env("scatter_role", "WEAVE_SCATTER_ROLE_DISP", "SM90_MOE_SCATTER_ROLE_DISP");
+    append_weave_env("d_mask_mode", "WEAVE_HETERO_MASK_MODE", "SM90_MOE_D_MASK_MODE");
+    append_weave_env("pipe_wgmma", "WEAVE_PIPE_WGMMA", "SM90_MOE_PIPE_WGMMA");
+    append_weave_env("swap_pipe", "WEAVE_SWAP_PIPE", "SM90_MOE_SWAP_PIPE");
+    append_weave_env("fast_pull", "WEAVE_FAST_PULL", "SM90_MOE_FAST_PULL");
     // v13: WEAVE_ADAPT_GEMM_CONFIG (legacy alias WEAVE_ADAPT_BM) is a HOST-only
     // whole-tuple GEMM1/GEMM2 config selector (select_weave_gemm_config_tuple);
     // the device-side per-expert BLOCK_M sub-tiling it used to switch on is now
     // reachable only through the internal spec key adapt_bm_dev.
-    append_weave_env("adapt_bm", "WEAVE_ADAPT_GEMM_CONFIG", "WEAVE_ADAPT_BM", "AGY_ADAPT_BM");
-    append_weave_env("hbm_scat", "WEAVE_HBM_SCATTER_QUEUE", "AGY_HBM_SCAT");
-    append_weave_env("scatter_sms", "WEAVE_SCATTER_ACTIVE_SMS", "AGY_SCATTER_ACTIVE_SMS");
-    append_weave_env("dispatch_warps", "WEAVE_DISPATCH_WARPS", "AGY_DISPATCH_WARPS");
-    append_weave_env("sm0_sched", "WEAVE_SM0_STREAM_SCHED", "AGY_SM0_STREAM_SCHED");
-    append_weave_env("l2_kblock_dep", "WEAVE_L2_KBLOCK_DEP", "AGY_L2_KBLOCK_DEP");
-    append_weave_env("ring_blocks", "WEAVE_RING_BLOCKS", "AGY_RING_BLOCKS");
-    append_weave_env("early_stream", "WEAVE_EARLY_STREAM_REDUCE", "AGY_EARLY_STREAM_REDUCE");
-    append_weave_env("head_pull_chunk", "WEAVE_HEAD_PULL_CHUNK", "AGY_HEAD_PULL_CHUNK");
+    append_weave_env("adapt_bm", "WEAVE_ADAPT_GEMM_CONFIG", "WEAVE_ADAPT_BM", "SM90_MOE_ADAPT_BM");
+    append_weave_env("hbm_scat", "WEAVE_HBM_SCATTER_QUEUE", "SM90_MOE_HBM_SCAT");
+    append_weave_env("scatter_sms", "WEAVE_SCATTER_ACTIVE_SMS", "SM90_MOE_SCATTER_ACTIVE_SMS");
+    append_weave_env("dispatch_warps", "WEAVE_DISPATCH_WARPS", "SM90_MOE_DISPATCH_WARPS");
+    append_weave_env("sm0_sched", "WEAVE_SM0_STREAM_SCHED", "SM90_MOE_SM0_STREAM_SCHED");
+    append_weave_env("l2_kblock_dep", "WEAVE_L2_KBLOCK_DEP", "SM90_MOE_L2_KBLOCK_DEP");
+    append_weave_env("ring_blocks", "WEAVE_RING_BLOCKS", "SM90_MOE_RING_BLOCKS");
+    append_weave_env("early_stream", "WEAVE_EARLY_STREAM_REDUCE", "SM90_MOE_EARLY_STREAM_REDUCE");
+    append_weave_env("head_pull_chunk", "WEAVE_HEAD_PULL_CHUNK", "SM90_MOE_HEAD_PULL_CHUNK");
     // v10 internal A/B alias (not one of the 21 public knobs): hot/cold expert order.
-    append_weave_env("hot_cold", "WEAVE_HOT_COLD", "AGY_HOT_COLD");
-    append_weave_env("local_dedup", "WEAVE_LOCAL_SCATTER_DEDUP", "AGY_LOCAL_SCATTER_DEDUP");
+    append_weave_env("hot_cold", "WEAVE_HOT_COLD", "SM90_MOE_HOT_COLD");
+    append_weave_env("local_dedup", "WEAVE_LOCAL_SCATTER_DEDUP", "SM90_MOE_LOCAL_SCATTER_DEDUP");
     append_weave_env("dispatch_sms", "WEAVE_DISPATCH_ACTIVE_SMS");
     append_weave_env("comb_sync_chunk", "WEAVE_COMBINE_SYNC_CHUNK");
     append_weave_env("epi_reg_stages", "WEAVE_EPI_REG_STAGES");
@@ -413,7 +422,7 @@ static AgySm90KnobSpec parse_agy_sm90_spec_string(const char* raw_str) {
     // formula), so it must be published instead of being treated as "unset".
     auto append_named_env = [&](const char* key, const char* primary,
                                 std::initializer_list<const char*> names) {
-        const char* val = std::getenv(primary);
+        const char* val = WeaveSm90KnobSpec::lookup_env(cfg, primary);
         if (val == nullptr or *val == '\0')
             return;
         int code = 0;
@@ -432,7 +441,7 @@ static AgySm90KnobSpec parse_agy_sm90_spec_string(const char* raw_str) {
         append_env_knob(key, val);
     };
     append_named_env("scatter_owner", "WEAVE_SCATTER_OWNER", {"epilogue_only", "comm_only"});
-    if (const char* st = std::getenv("WEAVE_SCATTER_STAGING"); st != nullptr and *st != '\0') {
+    if (const char* st = WeaveSm90KnobSpec::lookup_env(cfg, "WEAVE_SCATTER_STAGING"); st != nullptr and *st != '\0') {
         const auto emit_staging_code = [&](int code) {
             if (combined.find("scatter_staging=") == std::string::npos) {
                 if (not combined.empty())
@@ -453,45 +462,33 @@ static AgySm90KnobSpec parse_agy_sm90_spec_string(const char* raw_str) {
             append_env_knob("scatter_staging", st);
         }
     }
-    // Explicit code-0 choices are otherwise indistinguishable from "unset" because
-    // code 0 is never appended; record them so SCATTER_WARPS / REDUCE_WARPS defaults
-    // (comm_only + staged scatter) never override an explicit user choice.
-    if (const char* so = std::getenv("WEAVE_SCATTER_OWNER");
+    if (const char* so = WeaveSm90KnobSpec::lookup_env(cfg, "WEAVE_SCATTER_OWNER");
         so != nullptr and (std::strcmp(so, "0") == 0 or std::strcmp(so, "epilogue_only") == 0))
         append_env_knob("scatter_owner_epi", "1");
-    // WEAVE_REG_PULL_BYTES: explicit 0 = TMA SMEM staging pull for every token
-    // (fast register pull path off); 1024/2048/4096 = register-direct chunk bytes.
-    if (const char* rp = std::getenv("WEAVE_REG_PULL_BYTES"); rp != nullptr and *rp != '\0') {
+    if (const char* rp = WeaveSm90KnobSpec::lookup_env(cfg, "WEAVE_REG_PULL_BYTES"); rp != nullptr and *rp != '\0') {
         if (std::strcmp(rp, "0") == 0)
             append_env_knob("reg_pull_off", "1");
         else
             append_env_knob("reg_pull_bytes", rp);
     }
     append_named_env("ready_queue", "WEAVE_READY_QUEUE", {"formula", "sm0_fifo"});
-    // WEAVE_COMBINE_SYNC_CHUNK documents 0 as "global barrier".  append_env_knob
-    // drops zero values, and comb_sync_chunk defaults to 64 whenever Reduce warps
-    // are on, so an explicit 0 must be published to win over that default.
     const auto has_spec_key = [&](const char* key) {
         const std::string needle = std::string(key) + "=";
         return combined.rfind(needle, 0) == 0 or
                combined.find("," + needle) != std::string::npos;
     };
-    if (const char* cs = std::getenv("WEAVE_COMBINE_SYNC_CHUNK");
+    if (const char* cs = WeaveSm90KnobSpec::lookup_env(cfg, "WEAVE_COMBINE_SYNC_CHUNK");
         cs != nullptr and std::strcmp(cs, "0") == 0 and not has_spec_key("comb_sync_chunk")) {
         if (not combined.empty())
             combined += ",";
         combined += "comb_sync_chunk=0";
     }
-    // WEAVE_CU_WAVE_SPLIT -> interleave / epw (explicit zeros kept); like every
-    // other env knob it only fills keys the spec string did not pin.
-    if (const auto wave = parse_sm90_cu_wave_split_env(); wave.set) {
+    if (const auto wave = parse_sm90_cu_wave_split_env(cfg); wave.set) {
         if (not has_spec_key("interleave")) {
             if (not combined.empty())
                 combined += ",";
             combined += "interleave=" + std::to_string(wave.interleave);
         }
-        // Mode 7 has no expert waves: its E is the task-queue lag W, so the
-        // engine keeps epw = E_local and the lag rides its own internal key.
         const char* e_key = wave.interleave == 7 ? "taskq_lag" : "epw";
         if (not has_spec_key(e_key)) {
             if (not combined.empty())
@@ -499,7 +496,7 @@ static AgySm90KnobSpec parse_agy_sm90_spec_string(const char* raw_str) {
             combined += std::string(e_key) + "=" + std::to_string(wave.epw);
         }
     }
-    if (const char* rq = std::getenv("WEAVE_READY_QUEUE");
+    if (const char* rq = WeaveSm90KnobSpec::lookup_env(cfg, "WEAVE_READY_QUEUE");
         rq != nullptr and (std::strcmp(rq, "0") == 0 or std::strcmp(rq, "formula") == 0)) {
         append_env_knob("ready_queue_formula", "1");
     }
@@ -562,7 +559,9 @@ static AgySm90KnobSpec parse_agy_sm90_spec_string(const char* raw_str) {
         else if (key == "scatter_staging")
             one_of({0, 1, 2});
         else if (key == "l1_bm" or key == "l2_bm")
-            one_of({0, 16, 32, 64, 80, 96, 128, 192, 240, 256});
+            // Must stay inside `layout::nv_moe::kCandidateBlockM`: the SM90 pool
+            // padding and ring alignment are sized for that envelope only.
+            one_of({0, 8, 16, 32, 64, 96, 128, 192});
         else if (key == "meta_g" or key == "v_head" or
                  key == "dispatch_sms" or key == "scatter_sms")
             non_negative();
@@ -571,13 +570,13 @@ static AgySm90KnobSpec parse_agy_sm90_spec_string(const char* raw_str) {
 }
 
 // Single 1-line switch to enable __AUTO__ regime selection out-of-the-box when
-// both AGY_FORCE_OFFICIAL and AGY_SM90_CFG are unset.
-#ifndef AGY_ENABLE_AUTO_REGIME
-#define AGY_ENABLE_AUTO_REGIME 0
+// both WEAVE_FORCE_OFFICIAL and WEAVE_H20_CONFIG are unset.
+#ifndef SM90_MOE_ENABLE_AUTO_REGIME
+#define SM90_MOE_ENABLE_AUTO_REGIME 0
 #endif
 
-struct AgyAutoRegimeSelector {
-    static constexpr bool kEnableAutoDefault = (AGY_ENABLE_AUTO_REGIME != 0);
+struct WeaveSm90AutoRegimeSelector {
+    static constexpr bool kEnableAutoDefault = (SM90_MOE_ENABLE_AUTO_REGIME != 0);
 
     // R0: Ultra-sparse decode (routed_tokens <= local_experts or num_tokens <= 4)
     static constexpr const char* kDecodeHighDup =
@@ -623,10 +622,10 @@ struct AgyAutoRegimeSelector {
         "fast_host=1,fused=1,alias=1,bm=64,bn=128,bk=128,wgs=1,disp_warps=4,stages=0,pipe_wgmma=1,fast_pull=1,reg_comb=1";
 };
 
-static AgySm90KnobSpec make_agy_auto_sm90_spec(
+static WeaveSm90KnobSpec make_weave_sm90_auto_spec(
     const Sm90MoeHeuristicInput& input,
     const bool force_enable = false) {
-    if (not AgyAutoRegimeSelector::kEnableAutoDefault and not force_enable)
+    if (not WeaveSm90AutoRegimeSelector::kEnableAutoDefault and not force_enable)
         return {};
     if (input.launch_num_sms < 2 or input.num_ranks < 2 or
         input.num_experts_per_rank <= 0 or
@@ -639,7 +638,7 @@ static AgySm90KnobSpec make_agy_auto_sm90_spec(
     const bool can_bn256 =
         ((2 * input.intermediate_hidden) % 256 == 0) and (input.hidden % 256 == 0);
     if (not can_bn256)
-        return parse_agy_sm90_spec_string(AgyAutoRegimeSelector::kFallbackBn128);
+        return parse_weave_sm90_spec_string(WeaveSm90AutoRegimeSelector::kFallbackBn128);
 
     const int64_t routed_tokens =
         static_cast<int64_t>(input.num_tokens) * input.num_topk;
@@ -652,39 +651,39 @@ static AgySm90KnobSpec make_agy_auto_sm90_spec(
     const char* selected_cfg = nullptr;
     if (input.num_tokens <= 4 or routed_tokens <= local_experts) {
         selected_cfg = high_dup_topk
-            ? AgyAutoRegimeSelector::kDecodeHighDup
-            : AgyAutoRegimeSelector::kDecodeLowDup;
+            ? WeaveSm90AutoRegimeSelector::kDecodeHighDup
+            : WeaveSm90AutoRegimeSelector::kDecodeLowDup;
     } else if (routed_tokens <= 8 * local_experts) {
         if (not wide_expert) {
             selected_cfg = high_dup_topk
-                ? AgyAutoRegimeSelector::kSmallCompactHighDup
-                : AgyAutoRegimeSelector::kSmallCompactLowDup;
+                ? WeaveSm90AutoRegimeSelector::kSmallCompactHighDup
+                : WeaveSm90AutoRegimeSelector::kSmallCompactLowDup;
         } else {
             selected_cfg = high_dup_topk
-                ? AgyAutoRegimeSelector::kSmallWideHighDup
-                : AgyAutoRegimeSelector::kSmallWideLowDup;
+                ? WeaveSm90AutoRegimeSelector::kSmallWideHighDup
+                : WeaveSm90AutoRegimeSelector::kSmallWideLowDup;
         }
     } else if (routed_tokens <= 64 * local_experts) {
         if (shallow_k) {
-            selected_cfg = AgyAutoRegimeSelector::kMidShallowK;
+            selected_cfg = WeaveSm90AutoRegimeSelector::kMidShallowK;
         } else {
             selected_cfg = high_dup_topk
-                ? AgyAutoRegimeSelector::kMidSwapBm32HighDup
-                : AgyAutoRegimeSelector::kMidSwapBm32LowDup;
+                ? WeaveSm90AutoRegimeSelector::kMidSwapBm32HighDup
+                : WeaveSm90AutoRegimeSelector::kMidSwapBm32LowDup;
         }
     } else {
         if (shallow_k) {
-            selected_cfg = AgyAutoRegimeSelector::kLargeShallowKBm128;
+            selected_cfg = WeaveSm90AutoRegimeSelector::kLargeShallowKBm128;
         } else {
             selected_cfg = high_dup_topk
-                ? AgyAutoRegimeSelector::kLargeFusedBn256HighDup
-                : AgyAutoRegimeSelector::kLargeFusedBn256LowDup;
+                ? WeaveSm90AutoRegimeSelector::kLargeFusedBn256HighDup
+                : WeaveSm90AutoRegimeSelector::kLargeFusedBn256LowDup;
         }
     }
-    return parse_agy_sm90_spec_string(selected_cfg);
+    return parse_weave_sm90_spec_string(selected_cfg);
 }
 
-static bool has_any_public_weave_sm90_env() {
+static bool has_any_public_weave_sm90_env(const WeaveLaunchConfig* cfg = nullptr) {
     for (const char* name : {
             "WEAVE_DISPATCH_ACTIVE_SMS", "WEAVE_SCATTER_ACTIVE_SMS",
             "WEAVE_SM0_STREAM_SCHED", "WEAVE_DISPATCH_WARPS",
@@ -696,7 +695,7 @@ static bool has_any_public_weave_sm90_env() {
             "WEAVE_ADAPT_GEMM_CONFIG", "WEAVE_GEMM1_CONFIG", "WEAVE_GEMM2_CONFIG",
             "WEAVE_DEDUP_MODE", "WEAVE_SCATTER_STAGING", "WEAVE_LOCAL_SCATTER_DEDUP",
             "WEAVE_REG_PULL_BYTES"}) {
-        const char* v = std::getenv(name);
+        const char* v = WeaveSm90KnobSpec::lookup_env(cfg, name);
         if (v != nullptr and *v != '\0')
             return true;
     }
@@ -704,9 +703,10 @@ static bool has_any_public_weave_sm90_env() {
 }
 
 // First non-empty value among a new public name and its legacy aliases.
-static const char* weave_env_first(std::initializer_list<const char*> names) {
+static const char* weave_env_first(std::initializer_list<const char*> names,
+                                   const WeaveLaunchConfig* cfg = nullptr) {
     for (const char* name : names) {
-        const char* v = std::getenv(name);
+        const char* v = WeaveSm90KnobSpec::lookup_env(cfg, name);
         if (v != nullptr and *v != '\0')
             return v;
     }
@@ -742,13 +742,13 @@ struct WeaveGemmConfigPick {
     int l2_bm = 64;
 };
 
-static bool weave_fused_engine_required() {
-    if (parse_sm90_cu_wave_split_env().set)
+static bool weave_fused_engine_required(const WeaveLaunchConfig* cfg = nullptr) {
+    if (parse_sm90_cu_wave_split_env(cfg).set)
         return true;
-    const char* rw = std::getenv("WEAVE_REDUCE_WARPS");
+    const char* rw = WeaveSm90KnobSpec::lookup_env(cfg, "WEAVE_REDUCE_WARPS");
     if (rw != nullptr and *rw != '\0' and std::atoi(rw) > 0)
         return true;
-    const char* cs = std::getenv("WEAVE_COMBINE_SYNC_CHUNK");
+    const char* cs = WeaveSm90KnobSpec::lookup_env(cfg, "WEAVE_COMBINE_SYNC_CHUNK");
     if (cs != nullptr and *cs != '\0' and std::atoi(cs) > 0)
         return true;
     return false;
@@ -771,27 +771,24 @@ static WeaveGemmConfigPick select_weave_gemm_config_tuple(const Sm90MoeHeuristic
     return pick;
 }
 
-static AgySm90KnobSpec get_agy_sm90_spec(const Sm90MoeHeuristicInput* input = nullptr) {
-    const char* force_off = std::getenv("WEAVE_FORCE_OFFICIAL");
-    if (force_off == nullptr or *force_off == '\0')
-        force_off = std::getenv("AGY_FORCE_OFFICIAL");
+static WeaveSm90KnobSpec get_weave_sm90_spec(const Sm90MoeHeuristicInput* input = nullptr,
+                                             const WeaveLaunchConfig* cfg = nullptr) {
+    const char* force_off = WeaveSm90KnobSpec::lookup_env(cfg, "WEAVE_FORCE_OFFICIAL");
     if (force_off != nullptr and *force_off != '\0' and *force_off != '0')
         return {};
-    const char* env_val = std::getenv("WEAVE_H20_CONFIG");
-    if (env_val == nullptr or *env_val == '\0')
-        env_val = std::getenv("AGY_SM90_CFG");
+    const char* env_val = WeaveSm90KnobSpec::lookup_env(cfg, "WEAVE_H20_CONFIG");
     if (env_val != nullptr and *env_val != '\0') {
         if (std::strcmp(env_val, "auto=1") == 0 or std::strcmp(env_val, "AUTO") == 0)
-            return input != nullptr ? make_agy_auto_sm90_spec(*input, true) : AgySm90KnobSpec{};
-        return parse_agy_sm90_spec_string(env_val);
+            return input != nullptr ? make_weave_sm90_auto_spec(*input, true) : WeaveSm90KnobSpec{};
+        return parse_weave_sm90_spec_string(env_val, cfg);
     }
-    if (has_any_public_weave_sm90_env()) {
+    if (has_any_public_weave_sm90_env(cfg)) {
         // Pure unified WEAVE_* tuning path: start from the SM90 fused MegaMoE
         // skeleton and apply the explicit WEAVE_* environment variables directly.
         //
         // kUnifiedWeaveSm90Skeleton is the H20 Swap-AB engine measured on 4xH20
-        // EP4 Qwen3.8-Max (results/h20_ep4_prior_verified.json): S=1024 2177.5 us
-        // (1.489x) and S=4096 5248.7 us (1.183x) versus the official kernel.
+        // EP4 Qwen3.8-Max: S=1024 2177.5 us (1.489x) and S=4096 5248.7 us
+        // (1.183x) versus the official kernel.
         // It only applies where BN=256 divides the phase N (can_bn256); every
         // other shape keeps the previous neutral BN=128-capable skeleton.
         //
@@ -803,12 +800,12 @@ static AgySm90KnobSpec get_agy_sm90_spec(const Sm90MoeHeuristicInput* input = nu
         // be re-enabled per shape with swizzle=N in an internal spec.
         // The L1/L2 wave interleave (interleave / epw) is NOT baked in.  With
         // it off the resolved epw equals E_local (kNumExpertWaves == 1, "all
-        // L1, then all L2"), which is the measured V8 schedule.  The 276-arm
-        // 4xH20 EP4 ABBA on ebd2f8d measured interleave=5,epw=8 at +9.9%
-        // (S=1024, 2440.7 vs 2221.6 us) and +10.2% (S=4096, 5785.8 vs
-        // 5249.7 us) over interleave off, so the wave split is opt-in through
+        // L1, then all L2"), which is the fastest measured schedule.  A 276-arm
+        // 4xH20 EP4 ABBA measured interleave=5,epw=8 at +9.9% (S=1024,
+        // 2440.7 vs 2221.6 us) and +10.2% (S=4096, 5785.8 vs 5249.7 us) over
+        // interleave off, so the wave split is opt-in through
         // WEAVE_CU_WAVE_SPLIT (E -> interleave=5,epw=E; M-E -> interleave=M,
-        // epw=E), which parse_agy_sm90_spec_string appends below.
+        // epw=E), which parse_weave_sm90_spec_string appends below.
         static constexpr const char* kUnifiedWeaveSm90Skeleton =
             "fast_host=1,fused=1,compact=1,dyn=1,alias=1,"
             "bm=64,adapt_bm=1,bf16_acc=0,bn=256,bk=128,wgs=4,swap=1,"
@@ -844,33 +841,29 @@ static AgySm90KnobSpec get_agy_sm90_spec(const Sm90MoeHeuristicInput* input = nu
         // they are set explicitly -- including an explicit 0, which the env
         // appender would otherwise drop:
         //   * WEAVE_CU_WAVE_SPLIT -> interleave / epw (L1/L2 expert-wave split)
-        //     is appended by parse_agy_sm90_spec_string, since the skeleton no
+        //     is appended by parse_weave_sm90_spec_string, since the skeleton no
         //     longer pins either key;
         //   * WEAVE_ADAPT_BM=0 / WEAVE_DEDUP_MODE=0 turn the baked adapt_bm /
         //     dedup_disp off;
         //   * a decoupled WEAVE_BLOCK_M_L1 != WEAVE_BLOCK_M_L2 is a split L1/L2
         //     launch, where the fused BLOCK_M=64 adapt-BM table does not exist,
         //     so the baked adapt_bm=1 yields unless WEAVE_ADAPT_BM=1 is explicit
-        //     (that mix stays fail-closed in get_agy_sm90_jit_defines).
-        const auto env_is = [](const char* name, const char* value) {
-            const char* v = std::getenv(name);
+        //     (that mix stays fail-closed in get_weave_sm90_jit_defines).
+        const auto env_is = [&](const char* name, const char* value) {
+            const char* v = WeaveSm90KnobSpec::lookup_env(cfg, name);
             return v != nullptr and std::strcmp(v, value) == 0;
         };
-        const auto env_set = [](const char* name) {
-            const char* v = std::getenv(name);
+        const auto env_set = [&](const char* name) {
+            const char* v = WeaveSm90KnobSpec::lookup_env(cfg, name);
             return v != nullptr and *v != '\0';
         };
-        const char* g1_env = weave_env_first({"WEAVE_GEMM1_CONFIG", "WEAVE_BLOCK_M_L1"});
-        const char* g2_env = weave_env_first({"WEAVE_GEMM2_CONFIG", "WEAVE_BLOCK_M_L2"});
-        const char* adapt_env = weave_env_first({"WEAVE_ADAPT_GEMM_CONFIG", "WEAVE_ADAPT_BM"});
+        const char* g1_env = weave_env_first({"WEAVE_GEMM1_CONFIG", "WEAVE_BLOCK_M_L1"}, cfg);
+        const char* g2_env = weave_env_first({"WEAVE_GEMM2_CONFIG", "WEAVE_BLOCK_M_L2"}, cfg);
+        const char* adapt_env = weave_env_first({"WEAVE_ADAPT_GEMM_CONFIG", "WEAVE_ADAPT_BM"}, cfg);
         const int req_l1_bm = g1_env != nullptr ? std::atoi(g1_env) : 0;
         const int req_l2_bm = g2_env != nullptr ? std::atoi(g2_env) : 0;
         const bool decoupled_bm = req_l1_bm > 0 and req_l2_bm > 0 and req_l1_bm != req_l2_bm;
         (void)env_set;
-        // The split (non-fused) sm90_fp8_mega_moe_l1_impl at BLOCK_M=64 on the
-        // 4-WG Swap-AB tile spills (sm_90a ptxas: 96 registers, 12 B spill
-        // stores / 4 B spill loads), violating the 0-spill 4-WG contract;
-        // BLOCK_M_L1 = 16/32 compile 0-spill.  Fail closed instead of emitting it.
         DG_HOST_ASSERT(not (can_bn256 and decoupled_bm and req_l1_bm == 64) and
                        "decoupled WEAVE_BLOCK_M_L1=64 split L1 kernel spills at the 4-WG cap; "
                        "use WEAVE_BLOCK_M_L1 16/32, or equal L1/L2 BLOCK_M (fused)");
@@ -878,26 +871,12 @@ static AgySm90KnobSpec get_agy_sm90_spec(const Sm90MoeHeuristicInput* input = nu
         if (skeleton.find("adapt_bm=1") != std::string::npos and
             (adapt_off or (decoupled_bm and adapt_env == nullptr)))
             replace_item("adapt_bm=1", "");
-        // v13 WEAVE_ADAPT_GEMM_CONFIG (default 1): with neither GEMM phase pinned,
-        // pick the whole matched GEMM1/GEMM2 tuple on the host.  The canonical
-        // 64/64 pick adds nothing (the skeleton already IS that tuple), so its
-        // nvcc input stays byte-identical to the fixed config (ADAPT=0).
         if (input != nullptr and can_bn256 and not adapt_off and req_l1_bm == 0 and req_l2_bm == 0) {
-            const auto pick = select_weave_gemm_config_tuple(*input, weave_fused_engine_required());
+            const auto pick = select_weave_gemm_config_tuple(*input, weave_fused_engine_required(cfg));
             if (pick.l1_bm != 64 or pick.l2_bm != 64)
                 skeleton += std::format(",l1_bm={},l2_bm={}", pick.l1_bm, pick.l2_bm);
         }
-        // Zero-grid_sync fused engine, WEAVE_CU_WAVE_SPLIT unset / auto: the
-        // Lag-W task queue (interleave=7) with a shape-derived lead W.  Measured
-        // on 4xH20 EP4 (warm palindromic ABBA, S=16384 / Max S=4096):
-        //   Qwen3.5-35B  (I=512,  E_local=64):  W=16/24/32/64 -> 1163/1148/1161/1222 us
-        //   Qwen3.5-122B (I=1024, E_local=64):  W=16/32/64    -> 3155/2872/2849 us
-        //   Qwen3.8-Max  (I=2048, E_local=128): W=16/128 (DW4) -> 5330/5109 us
-        // A shallow expert (I <= 512) has short L1 tiles, so a 3/8 E_local lead
-        // already keeps the L2 readiness waits off the critical path; deeper
-        // experts are fastest with all L1 tasks queued first (W = E_local).
-        // An explicit WEAVE_CU_WAVE_SPLIT always wins (it pins taskq_lag/epw).
-        if (input != nullptr and not parse_sm90_cu_wave_split_env().set and
+        if (input != nullptr and not parse_sm90_cu_wave_split_env(cfg).set and
             input->num_experts_per_rank > 0) {
             const int e_local = input->num_experts_per_rank;
             const int lag = input->intermediate_hidden <= 512
@@ -906,30 +885,37 @@ static AgySm90KnobSpec get_agy_sm90_spec(const Sm90MoeHeuristicInput* input = nu
         }
         if (skeleton.find("dedup_disp=1") != std::string::npos and env_is("WEAVE_DEDUP_MODE", "0"))
             replace_item("dedup_disp=1", "");
-        auto spec = parse_agy_sm90_spec_string(skeleton.c_str());
+        auto spec = parse_weave_sm90_spec_string(skeleton.c_str(), cfg);
         spec.unified_skeleton = spec.enabled;
         return spec;
     }
     if (input != nullptr)
-        return make_agy_auto_sm90_spec(*input, false);
+        return make_weave_sm90_auto_spec(*input, false);
     return {};
 }
 
-static AgySm90KnobSpec get_agy_sm90_spec(const Sm90MoeHeuristicInput& input) {
-    return get_agy_sm90_spec(&input);
+static WeaveSm90KnobSpec get_weave_sm90_spec(const Sm90MoeHeuristicInput& input) {
+    return get_weave_sm90_spec(&input);
 }
 
-static std::string get_agy_sm90_tag_suffix(const AgySm90KnobSpec& spec) {
+static WeaveSm90KnobSpec get_weave_sm90_spec(const Sm90MoeHeuristicInput& input,
+                                             const WeaveLaunchConfig& cfg) {
+    return get_weave_sm90_spec(&input, &cfg);
+}
+
+static std::string get_weave_sm90_tag_suffix(const WeaveSm90KnobSpec& spec,
+                                             const WeaveLaunchConfig* cfg = nullptr) {
+    const WeaveLaunchConfig& resolved = cfg != nullptr ? *cfg : WeaveLaunchConfig::startup_env();
     std::string out;
     if (spec.enabled)
-        out += std::format("_agy_{:016x}", spec.raw_hash);
-    if (weave_knobs::cta0_profile_has_env())
-        out += std::format("_cta0_{:016x}", weave_knobs::cta0_profile_env_hash());
+        out += std::format("_weave_sm90_{:016x}", spec.raw_hash);
+    if (weave_knobs::cta0_profile_has_cfg(resolved))
+        out += std::format("_cta0_{:016x}", weave_knobs::cta0_profile_cfg_hash(resolved));
     return out;
 }
 
-static std::string get_agy_sm90_tag_suffix() {
-    return get_agy_sm90_tag_suffix(get_agy_sm90_spec());
+static std::string get_weave_sm90_tag_suffix() {
+    return get_weave_sm90_tag_suffix(get_weave_sm90_spec());
 }
 
 // Zero-grid_sync fused engine: the fused single-kernel SM90 MegaMoE has exactly
@@ -940,7 +926,7 @@ static std::string get_agy_sm90_tag_suffix() {
 // to the default Lag-W task queue (mode 7).  This single resolver feeds the JIT
 // defines AND both host SMEM mirrors, so host and device layouts cannot diverge.
 static constexpr int kSm90FusedDefaultInterleave = 7;
-static int resolve_sm90_fused_interleave_mode(const AgySm90KnobSpec& spec) {
+static int resolve_sm90_fused_interleave_mode(const WeaveSm90KnobSpec& spec) {
     if (not spec.enabled or spec.get_int("fused", 0) == 0)
         return 0;
     int mode = spec.get_int("interleave", spec.get_int("interleave_l1_l2", 0));
@@ -953,19 +939,21 @@ static int resolve_sm90_fused_interleave_mode(const AgySm90KnobSpec& spec) {
     return mode;
 }
 
-static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
+static std::string get_weave_sm90_jit_defines(const WeaveSm90KnobSpec& spec,
+                                              const WeaveLaunchConfig* cfg = nullptr) {
+    const WeaveLaunchConfig& resolved = cfg != nullptr ? *cfg : WeaveLaunchConfig::startup_env();
     std::ostringstream cta0_oss;
     cta0_oss << "#define WEAVE_PRECISION_MODE 2u\n";
-    weave_knobs::emit_cta0_profile_macros(cta0_oss);
+    weave_knobs::emit_cta0_profile_macros(cta0_oss, resolved);
     if (not spec.enabled) return cta0_oss.str();
     const bool is_fused = spec.get_int("fused", 0) > 0;
     std::string defs = cta0_oss.str();
     if (spec.get_int("alias", 0) > 0)
-        defs += "#define AGY_ALIAS_DISPATCH_SMEM 1\n";
+        defs += "#define SM90_MOE_ALIAS_DISPATCH_SMEM 1\n";
     if (spec.get_int("l2_nodisp", 0) > 0 and not is_fused)
-        defs += "#define AGY_L2_OMIT_DISPATCH_SMEM 1\n";
+        defs += "#define SM90_MOE_L2_OMIT_DISPATCH_SMEM 1\n";
     if (spec.get_int("full_nswap", 0) > 0)
-        defs += "#define AGY_FULL_NSWAP 1\n";
+        defs += "#define SM90_MOE_FULL_NSWAP 1\n";
     const bool hbm_scat = spec.get_int("hbm_scat", spec.get_int("hbm_scatter_queue", 0)) > 0;
     const int scatter_sms = spec.get_int(
         "scatter_sms", spec.get_int("scatter_active_sms", 0));
@@ -1032,12 +1020,12 @@ static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
     if (spec.get_int("adapt_bm_dev", 0) > 0) {
         defs += "#define WEAVE_ADAPT_BM 1\n";
         if (spec.get_int("full_nswap", 0) == 0)
-            defs += "#define AGY_FULL_NSWAP 1\n";
+            defs += "#define SM90_MOE_FULL_NSWAP 1\n";
     }
     if (is_fused)
-        defs += "#define AGY_FUSED_1KERNEL 1\n";
+        defs += "#define SM90_MOE_FUSED_1KERNEL 1\n";
     if (spec.get_int("compact", 0) > 0)
-        defs += "#define AGY_COMPACT_NOTIFY 1\n";
+        defs += "#define SM90_MOE_COMPACT_NOTIFY 1\n";
     const bool force_formula = spec.get_int("ready_queue_formula", 0) > 0;
     if ((not force_formula) and
         (spec.get_int("dyn", 0) > 0 or spec.get_int("ready_queue", 0) > 0 or spec.get_int("adapt_bm_dev", 0) > 0))
@@ -1077,14 +1065,14 @@ static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
     if (spec.get_int("dedup_scat", 0) > 0 or use_hbm_dedup or scatter_sms > 0)
         defs += "#define WEAVE_DEDUP_SCATTER 1\n";
     if (spec.get_int("fast_comb", 0) > 0)
-        defs += "#define AGY_FAST_COMB 1\n";
+        defs += "#define SM90_MOE_FAST_COMB 1\n";
     const int reg_comb = spec.get_int("reg_comb", 0);
     if (reg_comb > 0)
         defs += std::format("#define WEAVE_REG_COMBINE {}\n", reg_comb);
     if (spec.get_int("fast_swap_epi", 0) > 0 or spec.get_int("swap_epi", 0) > 0)
-        defs += "#define AGY_FAST_SWAP_EPI 1\n";
+        defs += "#define SM90_MOE_FAST_SWAP_EPI 1\n";
     if (spec.get_int("fast_swap_l2", 0) > 0)
-        defs += "#define AGY_FAST_SWAP_L2 1\n";
+        defs += "#define SM90_MOE_FAST_SWAP_L2 1\n";
     const int swizzle_val = spec.get_int("swizzle", spec.get_int("swizzle_tiles", 0));
     const int group_m_val = spec.get_int(
         "group_m", swizzle_val > 1 ? swizzle_val : (swizzle_val > 0 ? 4 : 0));
@@ -1092,16 +1080,16 @@ static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
     const int l2_group_m = spec.get_int("l2_group_m", group_m_val);
     if (swizzle_val > 0 or l1_group_m > 0 or l2_group_m > 0) {
         defs += "#define WEAVE_SWIZZLE_TILES 1\n";
-        defs += std::format("#define AGY_GROUP_M {}\n", group_m_val > 0 ? group_m_val : 4);
-        defs += std::format("#define AGY_L1_GROUP_M {}\n", l1_group_m);
-        defs += std::format("#define AGY_L2_GROUP_M {}\n", l2_group_m);
+        defs += std::format("#define SM90_MOE_GROUP_M {}\n", group_m_val > 0 ? group_m_val : 4);
+        defs += std::format("#define SM90_MOE_L1_GROUP_M {}\n", l1_group_m);
+        defs += std::format("#define SM90_MOE_L2_GROUP_M {}\n", l2_group_m);
     }
     if (spec.get_int("rank_cache", 0) > 0 or spec.get_int("cache_rank_counts", 0) > 0)
-        defs += "#define AGY_CACHE_RANK_COUNTS 1\n";
+        defs += "#define SM90_MOE_CACHE_RANK_COUNTS 1\n";
     if (spec.get_int("fast_clean", 0) > 0)
-        defs += "#define AGY_FAST_CLEAN 1\n";
+        defs += "#define SM90_MOE_FAST_CLEAN 1\n";
     if (spec.get_int("static_stride", 0) > 0)
-        defs += "#define AGY_STATIC_STRIDE 1\n";
+        defs += "#define SM90_MOE_STATIC_STRIDE 1\n";
     const int mcast_val = spec.get_int("mcast", 1);
     if (mcast_val == 2 and is_fused) {
         defs += "#define WEAVE_MCAST 2\n";
@@ -1113,13 +1101,13 @@ static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
     const int meta_g = spec.get_int("meta_g", 0);
     if (meta_g > 0) {
         DG_HOST_ASSERT(meta_g == 1 or meta_g == 2 or meta_g == 4 or meta_g == 8 or meta_g == 16);
-        defs += std::format("#define AGY_META_GROUP_G {}\n", meta_g);
+        defs += std::format("#define SM90_MOE_META_GROUP_G {}\n", meta_g);
         defs += std::format("#define WEAVE_READY_GROUP_SIZE {}u\n", meta_g);
     }
     const int tile_sync = spec.get_int("tile_sync", 0);
     if (tile_sync > 0) {
         DG_HOST_ASSERT(tile_sync == 1 or tile_sync == 2 or tile_sync == 4 or tile_sync == 8 or tile_sync == 16);
-        defs += std::format("#define AGY_TILE_SYNC_G {}\n", tile_sync);
+        defs += std::format("#define SM90_MOE_TILE_SYNC_G {}\n", tile_sync);
     }
 
     // MD P2: d_mask_mode + register reconfig
@@ -1133,13 +1121,13 @@ static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
         defs += "#define WEAVE_REG_BALANCE 1u\n";
     const int front_regs = spec.get_int("front_regs", reg_bal > 0 ? 40 : 0);
     if (front_regs > 0)
-        defs += std::format("#define AGY_FRONT_REGS {}\n", front_regs);
+        defs += std::format("#define SM90_MOE_FRONT_REGS {}\n", front_regs);
     const int non_epi_regs = spec.get_int("non_epi_regs", reg_bal > 0 ? 40 : 0);
     if (non_epi_regs > 0)
-        defs += std::format("#define AGY_NON_EPI_REGS {}\n", non_epi_regs);
+        defs += std::format("#define SM90_MOE_NON_EPI_REGS {}\n", non_epi_regs);
     const int math_regs = spec.get_int("math_regs", 0);
     if (math_regs > 0)
-        defs += std::format("#define AGY_MATH_REGS {}\n", math_regs);
+        defs += std::format("#define SM90_MOE_MATH_REGS {}\n", math_regs);
 
     // MD P4: hot_cold + swizzle_l1/l2
     const int hc_base = spec.get_int("hot_cold", 0);
@@ -1154,15 +1142,15 @@ static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
     const int swz_l1 = spec.get_int("l1_swizzle", swz_base);
     const int swz_l2 = spec.get_int("l2_swizzle", swz_base);
     if (swz_l1 > 1)
-        defs += std::format("#define AGY_SWIZZLE_L1 {}\n", swz_l1);
+        defs += std::format("#define SM90_MOE_SWIZZLE_L1 {}\n", swz_l1);
     if (swz_l2 > 1)
-        defs += std::format("#define AGY_SWIZZLE_L2 {}\n", swz_l2);
+        defs += std::format("#define SM90_MOE_SWIZZLE_L2 {}\n", swz_l2);
 
     // MD P5: dedup_tier + dedup_stats
     if (spec.get_int("dedup_tier", 0) > 0)
-        defs += "#define AGY_DEDUP_TIER 1\n";
+        defs += "#define SM90_MOE_DEDUP_TIER 1\n";
     if (spec.get_int("dedup_stats", 0) > 0)
-        defs += "#define AGY_DEDUP_STATS 1\n";
+        defs += "#define SM90_MOE_DEDUP_STATS 1\n";
 
     // MD P6: fine_comb_g + early_comb + comb_warps + all_idle_comb
     int fine_comb_g = spec.get_int("fine_comb_g", spec.get_int("comb_g", 0));
@@ -1176,13 +1164,13 @@ static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
     if (fine_comb_g > 0) {
         DG_HOST_ASSERT(fine_comb_g == 1 or fine_comb_g == 2 or fine_comb_g == 4 or
                        fine_comb_g == 8 or fine_comb_g == 16);
-        defs += std::format("#define AGY_FINE_COMB_G {}\n", fine_comb_g);
+        defs += std::format("#define SM90_MOE_FINE_COMB_G {}\n", fine_comb_g);
     }
     if (early_comb > 0)
-        defs += "#define AGY_EARLY_COMB 1\n";
+        defs += "#define SM90_MOE_EARLY_COMB 1\n";
     DG_HOST_ASSERT(comb_warps >= 0 and comb_warps <= 8);
     if (comb_warps > 0) {
-        defs += std::format("#define AGY_COMB_WARPS {}\n", comb_warps);
+        defs += std::format("#define SM90_MOE_COMB_WARPS {}\n", comb_warps);
         defs += std::format("#define WEAVE_REDUCE_WARPS {}u\n", comb_warps);
     }
     if (all_idle_comb > 0)
@@ -1205,11 +1193,11 @@ static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
     if (spec.is_scatter_role_disp())
         defs += "#define WEAVE_SCATTER_ROLE_DISP 1\n";
 
-    // Unified single-header kernel: NO AGY_ISO_Px multi-header split!
+    // Unified single-header kernel: NO SM90_MOE_ISO_Px multi-header split!
     // v10 internal bisection hook (never set by any public arm): WEAVE_DBG_DEFINES=
     // "A=1;B=0" appends #undef/#define overrides of kernel feature macros, so an A/B
     // arm is the public configuration plus exactly the listed macro changes.
-    if (const char* dbg = std::getenv("WEAVE_DBG_DEFINES"); dbg != nullptr and dbg[0] != 0) {
+    if (const char* dbg = WeaveSm90KnobSpec::lookup_env(cfg, "WEAVE_DBG_DEFINES"); dbg != nullptr and dbg[0] != 0) {
         std::string rest(dbg);
         while (not rest.empty()) {
             const auto semi = rest.find(';');
@@ -1224,15 +1212,15 @@ static std::string get_agy_sm90_jit_defines(const AgySm90KnobSpec& spec) {
     return defs;
 }
 
-static std::string get_agy_sm90_jit_defines() {
-    return get_agy_sm90_jit_defines(get_agy_sm90_spec());
+static std::string get_weave_sm90_jit_defines() {
+    return get_weave_sm90_jit_defines(get_weave_sm90_spec());
 }
 
 static Sm90MoeShapeFamily classify_sm90_moe_shape(
     const int hidden, const int intermediate_hidden,
-    const AgySm90KnobSpec* agy_opt = nullptr) {
-    const auto agy = agy_opt != nullptr ? *agy_opt : get_agy_sm90_spec();
-    if (agy.enabled and agy.get_int("tune", 0) > 0) {
+    const WeaveSm90KnobSpec* weave_opt = nullptr) {
+    const auto weave = weave_opt != nullptr ? *weave_opt : get_weave_sm90_spec();
+    if (weave.enabled and weave.get_int("tune", 0) > 0) {
         if (hidden >= 5120 and hidden <= 8192 and
             intermediate_hidden >= 1536 and intermediate_hidden <= 4096)
             return Sm90MoeShapeFamily::Wide;
@@ -1250,20 +1238,20 @@ static Sm90MoeShapeFamily classify_sm90_moe_shape(
 }
 
 static int get_sm90_moe_weave_int_env(const char* primary, const char* legacy,
-                                             const int default_value) {
-    const int value = get_weave_env<int>(primary, legacy, nullptr, default_value);
+                                             const int default_value,
+                                             const WeaveLaunchConfig* cfg = nullptr) {
+    const WeaveLaunchConfig& active = cfg != nullptr ? *cfg : WeaveLaunchConfig::startup_env();
+    const int value = active.get<int>(primary, legacy, nullptr, default_value);
     DG_HOST_ASSERT(value >= 0 and value <= 1000000);
     return value;
 }
 
-static int get_sm90_moe_int_env(const char* name, const int default_value) {
-    const char* value = std::getenv(name);
-    if (value == nullptr or *value == '\0')
-        return default_value;
-    char* end = nullptr;
-    const long parsed = std::strtol(value, &end, 10);
-    DG_HOST_ASSERT(end != value and *end == '\0' and parsed >= 0 and parsed <= 1000000);
-    return static_cast<int>(parsed);
+static int get_sm90_moe_int_env(const char* name, const int default_value,
+                                const WeaveLaunchConfig* cfg = nullptr) {
+    const WeaveLaunchConfig& active = cfg != nullptr ? *cfg : WeaveLaunchConfig::startup_env();
+    const int value = active.get_single<int>(name, default_value);
+    DG_HOST_ASSERT(value >= 0 and value <= 1000000);
+    return value;
 }
 
 // Padding-waste criterion for swap-AB.  swap_ab moves the token dimension from
@@ -1439,22 +1427,22 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_sm90(
     const bool& require_exact_default_stages = false,
     const bool& is_linear2_phase = false,
     const int& num_ranks = 8,
-    const AgySm90KnobSpec* agy_opt = nullptr) {
+    const WeaveSm90KnobSpec* weave_opt = nullptr) {
     constexpr int kSmemAlignment = 1024;
 
-    // Dispatch region (same as SM100, or unioned / omitted in split L2 when AGY_SM90_CFG requests)
+    // Dispatch region (same as SM100, or unioned / omitted in split L2 when WEAVE_H20_CONFIG requests)
     const int smem_expert_count_size = align(
         num_experts * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
     const int smem_send_buffers_size = align(
         static_cast<int>(layout::Buffer(layout::Data(hidden), num_dispatch_warps, 1).get_num_bytes()),
         kSmemAlignment);
-    const auto agy = agy_opt != nullptr ? *agy_opt : get_agy_sm90_spec();
-    const bool is_fused = agy.enabled and agy.get_int("fused", 0) > 0;
+    const auto weave = weave_opt != nullptr ? *weave_opt : get_weave_sm90_spec();
+    const bool is_fused = weave.enabled and weave.get_int("fused", 0) > 0;
     int smem_dispatch_size = smem_expert_count_size + smem_send_buffers_size;
-    if (agy.enabled) {
-        if (agy.get_int("l2_nodisp", 0) > 0 and not is_fused) {
+    if (weave.enabled) {
+        if (weave.get_int("l2_nodisp", 0) > 0 and not is_fused) {
             smem_dispatch_size = is_linear2_phase ? 0 : std::max(smem_expert_count_size, smem_send_buffers_size);
-        } else if (agy.get_int("alias", 0) > 0) {
+        } else if (weave.get_int("alias", 0) > 0) {
             smem_dispatch_size = std::max(smem_expert_count_size, smem_send_buffers_size);
         }
     }
@@ -1467,13 +1455,13 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_sm90(
     const int wg_block_m = static_cast<int>(wg_layout.block_m);
     const int wg_block_n = static_cast<int>(wg_layout.block_n);
     const int smem_cd_l1 = num_epilogue_warpgroups * wg_block_m * (wg_block_n / 2);  // 1 byte/elem (FP8)
-    const int interleave_pipe = resolve_sm90_fused_interleave_mode(agy);
-    const int hc_pipe = agy.enabled ? agy.get_int("l1_hot_cold", agy.get_int("hot_cold", 0)) : 0;
-    const bool use_scat_disp = agy.enabled and agy.is_scatter_role_disp();
-    const bool use_hbm_scat = agy.enabled and agy.resolved_scatter_staging() == 2;
+    const int interleave_pipe = resolve_sm90_fused_interleave_mode(weave);
+    const int hc_pipe = weave.enabled ? weave.get_int("l1_hot_cold", weave.get_int("hot_cold", 0)) : 0;
+    const bool use_scat_disp = weave.enabled and weave.is_scatter_role_disp();
+    const bool use_hbm_scat = weave.enabled and weave.resolved_scatter_staging() == 2;
     const bool direct_l2_scatter =
         direct_l2_scatter_enabled and not use_scat_disp and not swap_ab and wg_block_n == 128;
-    const bool use_fast_swap_l2 = agy.enabled and agy.get_int("fast_swap_l2", 0) > 0;
+    const bool use_fast_swap_l2 = weave.enabled and weave.get_int("fast_swap_l2", 0) > 0;
     const int l2_smem_stride_n =
         (use_fast_swap_l2 and swap_ab and wg_block_n == 64) ? (wg_block_n + 8) : wg_block_n;
     const int raw_cd_l2 = direct_l2_scatter ? 0 :
@@ -1496,8 +1484,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_sm90(
         ? block_m * (block_n / 2) *
               (static_cast<int>(sizeof(float)) + static_cast<int>(sizeof(uint8_t)))
         : 0;
-    const int eff_cd_l1 = (agy.enabled and not is_fused and is_linear2_phase) ? 0 : smem_cd_l1;
-    const int eff_cd_l2 = (agy.enabled and not is_fused and not is_linear2_phase) ? 0 : smem_cd_l2;
+    const int eff_cd_l1 = (weave.enabled and not is_fused and is_linear2_phase) ? 0 : smem_cd_l1;
+    const int eff_cd_l2 = (weave.enabled and not is_fused and not is_linear2_phase) ? 0 : smem_cd_l2;
     const int smem_cd = align(
         std::max(std::max(eff_cd_l1, eff_cd_l2), smem_cd_swap_l1),
         kSmemAlignment);
@@ -1518,13 +1506,13 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_sm90(
     //   * dispatch: num_dispatch_warps
     //   * GEMM full + empty: 2 * num_stages
     //   * combine: 2 * num_epilogue_warps
-    const bool use_dyn_sched = agy.enabled and (agy.get_int("dyn", 0) > 0 or agy.get_int("adapt_bm_dev", 0) > 0 or agy.get_int("mcast", 1) == 2 or agy.get_int("static_stride", 0) > 0 or interleave_pipe > 0 or hc_pipe > 0);
-    const bool use_rank_cache = agy.enabled and
-        (agy.get_int("rank_cache", 0) > 0 or agy.get_int("cache_rank_counts", 0) > 0) and
+    const bool use_dyn_sched = weave.enabled and (weave.get_int("dyn", 0) > 0 or weave.get_int("adapt_bm_dev", 0) > 0 or weave.get_int("mcast", 1) == 2 or weave.get_int("static_stride", 0) > 0 or interleave_pipe > 0 or hc_pipe > 0);
+    const bool use_rank_cache = weave.enabled and
+        (weave.get_int("rank_cache", 0) > 0 or weave.get_int("cache_rank_counts", 0) > 0) and
         (not is_linear2_phase or is_fused);
-    const bool use_expert_cache = agy.enabled and
-        (agy.get_int("compact", 0) > 0 or use_dyn_sched or use_rank_cache);
-    const bool use_dedup_disp = agy.enabled and agy.get_int("dedup_disp", 0) > 0 and
+    const bool use_expert_cache = weave.enabled and
+        (weave.get_int("compact", 0) > 0 or use_dyn_sched or use_rank_cache);
+    const bool use_dedup_disp = weave.enabled and weave.get_int("dedup_disp", 0) > 0 and
                                 (not is_linear2_phase or is_fused);
     const int num_experts_per_rank = std::max(1, num_experts / std::max(1, num_ranks));
     const int expert_cache_base_bytes =
@@ -1537,10 +1525,10 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_sm90(
         : 0;
     const int smem_dedup_fifo_size = use_dedup_disp ? (num_dispatch_warps * 16 * 32) : 0;
 
-    const bool use_meta_ring = agy.enabled and agy.get_int("meta_g", 0) > 0 and
+    const bool use_meta_ring = weave.enabled and weave.get_int("meta_g", 0) > 0 and
                                (not is_linear2_phase or is_fused);
-    const bool use_tsync_state = agy.enabled and is_fused and
-                                 (agy.get_int("tile_sync", 0) > 0) and (not use_meta_ring);
+    const bool use_tsync_state = weave.enabled and is_fused and
+                                 (weave.get_int("tile_sync", 0) > 0) and (not use_meta_ring);
     const bool use_scat_disp_bars = use_scat_disp and (is_linear2_phase or is_fused);
     const int smem_barriers_fixed =
         (num_dispatch_warps + 2 * num_epilogue_warps +
@@ -1588,16 +1576,16 @@ static uint32_t get_sm90_moe_pre_barrier_smem_size_for_combine(
         static_cast<int>(layout::Buffer(
             layout::Data(input.hidden), num_dispatch_warps, 1).get_num_bytes()),
         kSmemAlignment);
-    const auto agy = get_agy_sm90_spec(input);
-    const bool is_fused = agy.enabled and agy.get_int("fused", 0) > 0;
-    const bool use_scat_disp = agy.enabled and agy.is_scatter_role_disp();
-    const bool use_hbm_scat = agy.enabled and agy.resolved_scatter_staging() == 2;
-    const bool use_fast_swap_l2 = agy.enabled and agy.get_int("fast_swap_l2", 0) > 0;
+    const auto weave = get_weave_sm90_spec(input);
+    const bool is_fused = weave.enabled and weave.get_int("fused", 0) > 0;
+    const bool use_scat_disp = weave.enabled and weave.is_scatter_role_disp();
+    const bool use_hbm_scat = weave.enabled and weave.resolved_scatter_staging() == 2;
+    const bool use_fast_swap_l2 = weave.enabled and weave.get_int("fast_swap_l2", 0) > 0;
     int smem_disp = smem_expert_count + smem_send_buffers;
-    if (agy.enabled) {
-        if (agy.get_int("l2_nodisp", 0) > 0 and not is_fused) {
+    if (weave.enabled) {
+        if (weave.get_int("l2_nodisp", 0) > 0 and not is_fused) {
             smem_disp = 0;
-        } else if (agy.get_int("alias", 0) > 0) {
+        } else if (weave.get_int("alias", 0) > 0) {
             smem_disp = std::max(smem_expert_count, smem_send_buffers);
         }
     }
@@ -1632,11 +1620,11 @@ static uint32_t get_sm90_moe_pre_barrier_smem_size_for_combine(
 
 static bool supports_sm90_moe_bf16_scaled_accum(
     const MegaMoESM90Config& config,
-    const bool agy_enabled_hint = false) {
+    const bool weave_enabled_hint = false) {
     const int num_epilogue_warpgroups = config.num_epilogue_threads / 128;
-    const bool agy_enabled = agy_enabled_hint or get_agy_sm90_spec().enabled;
+    const bool weave_enabled = weave_enabled_hint or get_weave_sm90_spec().enabled;
     if (config.swap_ab) {
-        if (agy_enabled) {
+        if (weave_enabled) {
             return (config.block_m == 16 or config.block_m == 32 or config.block_m == 64) and
                    (config.block_n / num_epilogue_warpgroups == 64) and
                    (config.block_k == 128 or config.block_k == 256) and
@@ -1649,7 +1637,7 @@ static bool supports_sm90_moe_bf16_scaled_accum(
         config.block_m, config.block_n, num_epilogue_warpgroups);
     const int wg_block_m = static_cast<int>(wg_layout.block_m);
     const int wg_block_n = static_cast<int>(wg_layout.block_n);
-    return (agy_enabled ? (wg_block_m == 64) : (config.block_m == 64)) and
+    return (weave_enabled ? (wg_block_m == 64) : (config.block_m == 64)) and
            (wg_block_n == 128 or wg_block_n == 256) and
            (config.block_k == 128 or config.block_k == 256);
 }
@@ -1660,11 +1648,11 @@ static bool is_sm90_moe_phase_config_legal(
     const int phase_n,
     const bool require_exact_pipeline,
     const bool is_linear2_phase = false,
-    const AgySm90KnobSpec* agy_opt = nullptr) {
-    const auto agy = agy_opt != nullptr ? *agy_opt : get_agy_sm90_spec(input);
-    const bool agy_enabled = agy.enabled;
+    const WeaveSm90KnobSpec* weave_opt = nullptr) {
+    const auto weave = weave_opt != nullptr ? *weave_opt : get_weave_sm90_spec(input);
+    const bool weave_enabled = weave.enabled;
     const bool legal_bm = (config.block_m == 64 or config.block_m == 128) or
-                          (agy_enabled and config.swap_ab and (config.block_m == 32 or config.block_m == 16));
+                          (weave_enabled and config.swap_ab and (config.block_m == 32 or config.block_m == 16));
     if ((not legal_bm) or
         (config.block_n != 128 and config.block_n != 256 and config.block_n != 512) or
         (config.block_k != 128 and config.block_k != 256))
@@ -1705,7 +1693,7 @@ static bool is_sm90_moe_phase_config_legal(
     const int wg_block_m = static_cast<int>(wg_layout.block_m);
     const int wg_block_n = static_cast<int>(wg_layout.block_n);
     const bool legal_wg_bm = (wg_block_m == 64) or
-                             (agy_enabled and config.swap_ab and (wg_block_m == 32 or wg_block_m == 16));
+                             (weave_enabled and config.swap_ab and (wg_block_m == 32 or wg_block_m == 16));
     if ((not legal_wg_bm) or
         (wg_block_n != 64 and wg_block_n != 128 and wg_block_n != 256))
         return false;
@@ -1713,7 +1701,7 @@ static bool is_sm90_moe_phase_config_legal(
     if (wg_block_n == 64 and not config.swap_ab)
         return false;
     const int epi_wg_knob = get_sm90_moe_weave_int_env("WEAVE_SWAPAB_EPI_WG", "DG_MOE_SWAPAB_EPI_WG", 4);
-    const bool swap_ab_wide = config.swap_ab and (agy_enabled or epi_wg_knob == 4) and
+    const bool swap_ab_wide = config.swap_ab and (weave_enabled or epi_wg_knob == 4) and
                               config.block_n == 256 and
                               num_epilogue_warpgroups == 4;
     if (config.block_m == 64 and config.block_n == 256 and
@@ -1722,7 +1710,7 @@ static bool is_sm90_moe_phase_config_legal(
     const int bk_knob = get_sm90_moe_weave_int_env("WEAVE_BLOCK_K", "DG_MOE_BLOCK_K", 128);
     const bool bk_ok = config.block_k == 128 or config.block_k == bk_knob;
     if (config.swap_ab) {
-        if (agy_enabled) {
+        if (weave_enabled) {
             if (not ((config.block_m == 16 or config.block_m == 32 or config.block_m == 64) and
                      wg_block_n == 64 and
                      (config.block_k == 128 or config.block_k == 256) and
@@ -1754,7 +1742,7 @@ static bool is_sm90_moe_phase_config_legal(
         true,
         is_linear2_phase,
         input.num_ranks,
-        &agy);
+        &weave);
     return num_stages == config.num_stages and smem_size == config.smem_size;
 }
 
@@ -1762,8 +1750,8 @@ static bool is_sm90_moe_launch_config_legal(
     const Sm90MoeHeuristicInput& input,
     const Sm90MoeLaunchConfig& config,
     const bool require_exact_pipeline = true,
-    const AgySm90KnobSpec* agy_opt = nullptr) {
-    const auto agy = agy_opt != nullptr ? *agy_opt : get_agy_sm90_spec(input);
+    const WeaveSm90KnobSpec* weave_opt = nullptr) {
+    const auto weave = weave_opt != nullptr ? *weave_opt : get_weave_sm90_spec(input);
     if (config.l1.num_sms != input.launch_num_sms or
         config.l2.num_sms != input.launch_num_sms)
         return false;
@@ -1792,9 +1780,9 @@ static bool is_sm90_moe_launch_config_legal(
     }
     if (not is_sm90_moe_phase_config_legal(
             input, config.l1, 2 * input.intermediate_hidden,
-            require_exact_pipeline, false, &agy) or
+            require_exact_pipeline, false, &weave) or
         not is_sm90_moe_phase_config_legal(
-            input, config.l2, input.hidden, require_exact_pipeline, true, &agy))
+            input, config.l2, input.hidden, require_exact_pipeline, true, &weave))
         return false;
     // The four-math-warpgroup BN512 L1 path relies on packed BF16 partial
     // accumulation to stay within the CTA register budget.
@@ -1802,14 +1790,14 @@ static bool is_sm90_moe_launch_config_legal(
         not config.numerical.bf16_scaled_accum)
         return false;
     return not config.numerical.bf16_scaled_accum or
-           (supports_sm90_moe_bf16_scaled_accum(config.l1, agy.enabled) and
-            supports_sm90_moe_bf16_scaled_accum(config.l2, agy.enabled));
+           (supports_sm90_moe_bf16_scaled_accum(config.l1, weave.enabled) and
+            supports_sm90_moe_bf16_scaled_accum(config.l2, weave.enabled));
 }
 
 static MegaMoESM90Config make_generic_mega_moe_config_sm90(
     const Sm90MoeHeuristicInput& input,
     const bool conservative = false,
-    const AgySm90KnobSpec* agy_opt = nullptr) {
+    const WeaveSm90KnobSpec* weave_opt = nullptr) {
     const int block_m = 64;
     const int num_max_pool_tokens = layout::nv_moe::get_num_max_pool_tokens(
         input.num_ranks, input.num_max_tokens_per_rank,
@@ -1817,7 +1805,7 @@ static MegaMoESM90Config make_generic_mega_moe_config_sm90(
     const int block_k = 128;
     const auto load = get_sm90_moe_load(input);
     const auto shape_family = classify_sm90_moe_shape(
-        input.hidden, input.intermediate_hidden, agy_opt);
+        input.hidden, input.intermediate_hidden, weave_opt);
 
     const bool prefer_swap_ab_block =
         not conservative and
@@ -1891,7 +1879,7 @@ static MegaMoESM90Config make_generic_mega_moe_config_sm90(
         false,
         false,
         input.num_ranks,
-        agy_opt);
+        weave_opt);
     DG_HOST_ASSERT(num_stages >= 2 and smem_size > 0);
     const int sf_pool_stride_tokens =
         layout::nv_moe::get_num_sf_ring_tokens(num_max_pool_tokens, block_m);
@@ -2191,7 +2179,7 @@ static bool try_materialize_sm90_moe_phase_tuning(
     MegaMoESM90Config& config,
     const Sm90MoePhaseTuning& tuning,
     const bool is_linear2_phase = false,
-    const AgySm90KnobSpec* agy_opt = nullptr) {
+    const WeaveSm90KnobSpec* weave_opt = nullptr) {
     config.block_m = tuning.block_m;
     config.block_n = tuning.block_n;
     config.block_k = tuning.block_k;
@@ -2207,8 +2195,8 @@ static bool try_materialize_sm90_moe_phase_tuning(
     config.sf_pool_stride_tokens = layout::nv_moe::get_num_sf_ring_tokens(
         config.num_max_pool_tokens, std::max(config.block_m, 64));
 
-    const auto agy = agy_opt != nullptr ? *agy_opt : get_agy_sm90_spec(input);
-    const bool strict_stages = not agy.enabled;
+    const auto weave = weave_opt != nullptr ? *weave_opt : get_weave_sm90_spec(input);
+    const bool strict_stages = not weave.enabled;
     const auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe_sm90(
         SM90ArchSpec::smem_capacity,
         input.num_experts, input.hidden,
@@ -2220,7 +2208,7 @@ static bool try_materialize_sm90_moe_phase_tuning(
         strict_stages,
         is_linear2_phase,
         input.num_ranks,
-        &agy);
+        &weave);
     if (num_stages == 0 or smem_size == 0)
         return false;
     config.num_stages = num_stages;
@@ -2232,23 +2220,24 @@ static bool try_apply_sm90_moe_tuning(
     const Sm90MoeHeuristicInput& input,
     Sm90MoeScheduleTuning tuning,
     Sm90MoeLaunchConfig& config,
-    const AgySm90KnobSpec* agy_opt = nullptr) {
+    const WeaveSm90KnobSpec* weave_opt = nullptr) {
     if (not tuning.selected)
         return true;
-    return try_materialize_sm90_moe_phase_tuning(input, config.l1, tuning.l1, false, agy_opt) and
-           try_materialize_sm90_moe_phase_tuning(input, config.l2, tuning.l2, true, agy_opt);
+    return try_materialize_sm90_moe_phase_tuning(input, config.l1, tuning.l1, false, weave_opt) and
+           try_materialize_sm90_moe_phase_tuning(input, config.l2, tuning.l2, true, weave_opt);
 }
 
 static Sm90MoeLaunchConfig select_mega_moe_sm90(
-    const Sm90MoeHeuristicInput& input) {
-    const auto agy = get_agy_sm90_spec(input);
-    const AgySm90KnobSpec official_agy{};
+    const Sm90MoeHeuristicInput& input,
+    const WeaveLaunchConfig* cfg = nullptr) {
+    const auto weave = get_weave_sm90_spec(&input, cfg);
+    const WeaveSm90KnobSpec official_spec{};
     const auto hardware_profile = classify_sm90_moe_hardware(input.launch_num_sms);
     const auto shape_family = classify_sm90_moe_shape(
-        input.hidden, input.intermediate_hidden, &agy);
+        input.hidden, input.intermediate_hidden, &weave);
     const auto load = get_sm90_moe_load(input);
 
-    auto generic = make_generic_mega_moe_config_sm90(input, false, &official_agy);
+    auto generic = make_generic_mega_moe_config_sm90(input, false, &official_spec);
     Sm90MoeLaunchConfig result {
         generic, generic,
         {}
@@ -2257,12 +2246,12 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
 
     // Shapes that cannot use the BN256 frontend fall back to the conservative
     // BN128 route before hardware-specific range tuning is applied.
-    if (not is_sm90_moe_launch_config_legal(input, result, false, &official_agy)) {
-        generic = make_generic_mega_moe_config_sm90(input, true, &official_agy);
+    if (not is_sm90_moe_launch_config_legal(input, result, false, &official_spec)) {
+        generic = make_generic_mega_moe_config_sm90(input, true, &official_spec);
         result.l1 = result.l2 = generic;
         result.l1.nmajor_schedule = false;
     }
-    DG_HOST_ASSERT(is_sm90_moe_launch_config_legal(input, result, false, &official_agy));
+    DG_HOST_ASSERT(is_sm90_moe_launch_config_legal(input, result, false, &official_spec));
 
     auto candidate = result;
     candidate.numerical.bf16_scaled_accum =
@@ -2270,21 +2259,21 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
         select_sm90_moe_high_sm_bf16_scaled_accum(shape_family, load);
     const auto tuning = select_sm90_moe_tuning(
         input, hardware_profile, shape_family, load, result);
-    if (try_apply_sm90_moe_tuning(input, tuning, candidate, &official_agy) and
-        is_sm90_moe_launch_config_legal(input, candidate, tuning.selected, &official_agy)) {
+    if (try_apply_sm90_moe_tuning(input, tuning, candidate, &official_spec) and
+        is_sm90_moe_launch_config_legal(input, candidate, tuning.selected, &official_spec)) {
         result = candidate;
     }
 
-    if (agy.enabled) {
-        const int req_l1_bm = agy.get_int("l1_bm", 0);
-        const int req_l2_bm = agy.get_int("l2_bm", 0);
+    if (weave.enabled) {
+        const int req_l1_bm = weave.get_int("l1_bm", 0);
+        const int req_l2_bm = weave.get_int("l2_bm", 0);
         const bool decoupled_bm = (req_l1_bm > 0 and req_l2_bm > 0 and req_l1_bm != req_l2_bm);
-        const bool is_fused = (agy.get_int("fused", 0) > 0) and not decoupled_bm;
+        const bool is_fused = (weave.get_int("fused", 0) > 0) and not decoupled_bm;
         result.fused_single_kernel = is_fused;
         auto apply_phase = [&](MegaMoESM90Config& cfg, bool is_l2) {
-            if (agy.get_int("adapt_bm_dev", 0) > 0) {
-                if (not agy.has("bm")) cfg.block_m = 64;
-                if (not agy.has("swap")) cfg.swap_ab = true;
+            if (weave.get_int("adapt_bm_dev", 0) > 0) {
+                if (not weave.has("bm")) cfg.block_m = 64;
+                if (not weave.has("swap")) cfg.swap_ab = true;
             }
             const char* pfx_bm = is_l2 ? "l2_bm" : "l1_bm";
             // A fused single-kernel launch shares one BLOCK_M between GEMM1 and GEMM2:
@@ -2294,9 +2283,9 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
             // because the fused pipeline depth below is min(L1 stages, L2 stages): an
             // L2 depth sized for the default BLOCK_M would starve the pre-barrier SMEM
             // that the Combine alias reuses.
-            if (not is_l2 and is_fused and not agy.has("l1_bm") and agy.has("l2_bm"))
+            if (not is_l2 and is_fused and not weave.has("l1_bm") and weave.has("l2_bm"))
                 pfx_bm = "l2_bm";
-            if (is_l2 and is_fused and agy.has("l1_bm") and not agy.has("l2_bm"))
+            if (is_l2 and is_fused and weave.has("l1_bm") and not weave.has("l2_bm"))
                 pfx_bm = "l1_bm";
             const char* pfx_bn = is_l2 ? "l2_bn" : "l1_bn";
             const char* pfx_bk = is_l2 ? "l2_bk" : "l1_bk";
@@ -2305,7 +2294,7 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
             const char* pfx_epw = is_l2 ? "l2_epw" : "l1_epw";
             const char* pfx_swap = is_l2 ? "l2_swap" : "l1_swap";
 
-            if (agy.has("bm")) cfg.block_m = agy.get_int("bm", cfg.block_m);
+            if (weave.has("bm")) cfg.block_m = weave.get_int("bm", cfg.block_m);
             // Pure 21-knob relock: the unified skeleton's global tile keys
             // (bn / bk / swap / wgs) are the golden BLOCK_M=64 profile, not an
             // explicit user override.  When a public WEAVE_BLOCK_M_L1 / _L2 asks
@@ -2314,13 +2303,13 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
             // BLOCK_M=128 phase keeps the BM=64 Swap-AB BN=256 4-WG tile and the
             // launch is illegal.  An explicit WEAVE_H20_CONFIG never sets
             // unified_skeleton, so its keys stay authoritative.
-            const bool p21_relock = agy.unified_skeleton and agy.has(pfx_bm) and
-                                    agy.get_int(pfx_bm, 0) != agy.get_int("bm", 64);
+            const bool p21_relock = weave.unified_skeleton and weave.has(pfx_bm) and
+                                    weave.get_int(pfx_bm, 0) != weave.get_int("bm", 64);
             const auto has_tile = [&](const char* key) {
-                return agy.has(key) and not p21_relock;
+                return weave.has(key) and not p21_relock;
             };
-            if (agy.has(pfx_bm)) {
-                cfg.block_m = agy.get_int(pfx_bm, cfg.block_m);
+            if (weave.has(pfx_bm)) {
+                cfg.block_m = weave.get_int(pfx_bm, cfg.block_m);
                 // Synchronous M -> blockM profile lock when bn/swap/wgs are not
                 // overridden.  BN is decided per phase from that phase's own (N, K)
                 // (merged from 7e33e16): GEMM1 (N = 2I, K = H) and GEMM2 (N = H,
@@ -2330,24 +2319,24 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
                 // BK stays at the machine-verified 128 unless pinned via l1_bk/l2_bk.
                 const int phase_n = is_l2 ? input.hidden : 2 * input.intermediate_hidden;
                 const bool can_phase_bn256 = (phase_n % 256 == 0);
-                if (not has_tile("swap") and not agy.has(pfx_swap))
+                if (not has_tile("swap") and not weave.has(pfx_swap))
                     cfg.swap_ab = (cfg.block_m <= 32);
-                if (not has_tile("bn") and not agy.has(pfx_bn))
+                if (not has_tile("bn") and not weave.has(pfx_bn))
                     cfg.block_n = (cfg.block_m >= 128 or not can_phase_bn256) ? 128 : 256;
-                if (not has_tile("bk") and not agy.has(pfx_bk))
+                if (not has_tile("bk") and not weave.has(pfx_bk))
                     cfg.block_k = 128;
             }
-            if (has_tile("bn")) cfg.block_n = agy.get_int("bn", cfg.block_n);
-            if (agy.has(pfx_bn)) cfg.block_n = agy.get_int(pfx_bn, cfg.block_n);
-            if (has_tile("bk")) cfg.block_k = agy.get_int("bk", cfg.block_k);
-            if (agy.has(pfx_bk)) cfg.block_k = agy.get_int(pfx_bk, cfg.block_k);
+            if (has_tile("bn")) cfg.block_n = weave.get_int("bn", cfg.block_n);
+            if (weave.has(pfx_bn)) cfg.block_n = weave.get_int(pfx_bn, cfg.block_n);
+            if (has_tile("bk")) cfg.block_k = weave.get_int("bk", cfg.block_k);
+            if (weave.has(pfx_bk)) cfg.block_k = weave.get_int(pfx_bk, cfg.block_k);
 
-            if (has_tile("swap")) cfg.swap_ab = agy.get_int("swap", cfg.swap_ab ? 1 : 0) > 0;
-            if (agy.has(pfx_swap)) cfg.swap_ab = agy.get_int(pfx_swap, cfg.swap_ab ? 1 : 0) > 0;
+            if (has_tile("swap")) cfg.swap_ab = weave.get_int("swap", cfg.swap_ab ? 1 : 0) > 0;
+            if (weave.has(pfx_swap)) cfg.swap_ab = weave.get_int(pfx_swap, cfg.swap_ab ? 1 : 0) > 0;
 
             int wgs = cfg.num_epilogue_threads / 128;
-            if (has_tile("wgs")) wgs = agy.get_int("wgs", wgs);
-            if (agy.has(pfx_wgs)) wgs = agy.get_int(pfx_wgs, wgs);
+            if (has_tile("wgs")) wgs = weave.get_int("wgs", wgs);
+            if (weave.has(pfx_wgs)) wgs = weave.get_int(pfx_wgs, wgs);
             else if (not has_tile("wgs")) {
                 if (cfg.swap_ab and (cfg.block_n / 64 == 2 or cfg.block_n / 64 == 4))
                     wgs = cfg.block_n / 64;
@@ -2356,32 +2345,32 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
                 else if (not cfg.swap_ab and cfg.block_m == 128 and cfg.block_n == 128)
                     wgs = 2;
             }
-            if (not cfg.swap_ab and cfg.block_m == 64 and cfg.block_n == 512 and not agy.has(pfx_wgs))
+            if (not cfg.swap_ab and cfg.block_m == 64 and cfg.block_n == 512 and not weave.has(pfx_wgs))
                 wgs = 4;
             cfg.num_epilogue_threads = wgs * 128;
-            if (agy.has("epi_warps")) {
-                const int ew = agy.get_int("epi_warps", wgs * 4);
+            if (weave.has("epi_warps")) {
+                const int ew = weave.get_int("epi_warps", wgs * 4);
                 DG_HOST_ASSERT(ew > 0 and (ew % 4) == 0);
                 wgs = ew / 4;
                 cfg.num_epilogue_threads = wgs * 128;
             }
 
             const char* pfx_disp = is_l2 ? "l2_disp_warps" : "l1_disp_warps";
-            const int req_d_mask = agy.get_int("d_mask_mode", 0);
+            const int req_d_mask = weave.get_int("d_mask_mode", 0);
             const bool compact_fe = cfg.block_n >= 256 or cfg.swap_ab or wgs == 4;
             int disp_warps = compact_fe ? 2 : 4;
             if (req_d_mask > 0 and (not is_l2 or is_fused) and
-                not agy.has("disp_warps") and not agy.has(pfx_disp)) {
+                not weave.has("disp_warps") and not weave.has(pfx_disp)) {
                 disp_warps = 6;
             }
-            if (agy.has("dispatch_warps")) {
-                disp_warps = agy.get_int("dispatch_warps", disp_warps);
+            if (weave.has("dispatch_warps")) {
+                disp_warps = weave.get_int("dispatch_warps", disp_warps);
             } else {
                 // WEAVE_SCATTER_WARPS / WEAVE_REDUCE_WARPS size the CTA communication
                 // warp group when WEAVE_DISPATCH_WARPS is unset: the scatter warps and
                 // the (last) reduce warps must both fit into it.
-                const int req_scat = (is_l2 or is_fused) ? agy.get_int("scatter_warps", 0) : 0;
-                const int req_red = is_fused ? agy.resolved_comb_warps() : 0;
+                const int req_scat = (is_l2 or is_fused) ? weave.get_int("scatter_warps", 0) : 0;
+                const int req_red = is_fused ? weave.resolved_comb_warps() : 0;
                 int need = std::max(disp_warps, req_scat);
                 if (req_red > 0) {
                     // The comm_owned SMEM engine only needs one scatter warp beside
@@ -2390,8 +2379,8 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
                     // send-buffer scratch grows with the dispatch warp count.  The
                     // HBM queue path keeps its wider floor: its Reduce warps also
                     // drain the queue.
-                    const bool smem_stream = is_fused and agy.resolved_scatter_owner() == 1 and
-                        agy.resolved_scatter_staging() == 1;
+                    const bool smem_stream = is_fused and weave.resolved_scatter_owner() == 1 and
+                        weave.resolved_scatter_staging() == 1;
                     // v11: with WEAVE_SCATTER_WARPS unset every comm warp scatters and
                     // the Reduce warps are a subset of them (device kStreamGapReduce:
                     // they reduce in the scatter gaps), so R = 1 or 2 reuses W0/W1 of
@@ -2405,10 +2394,10 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
                 if (need > disp_warps)
                     disp_warps = need <= 4 ? 4 : 8;
             }
-            if (agy.has("disp_warps"))
-                disp_warps = agy.get_int("disp_warps", disp_warps);
-            if (agy.has(pfx_disp))
-                disp_warps = agy.get_int(pfx_disp, disp_warps);
+            if (weave.has("disp_warps"))
+                disp_warps = weave.get_int("disp_warps", disp_warps);
+            if (weave.has(pfx_disp))
+                disp_warps = weave.get_int(pfx_disp, disp_warps);
             if (wgs == 4 and disp_warps > 2) {
                 // Keep ALL four compute warpgroups whenever Hopper's quantized CTA
                 // register grant can host them next to the requested comm warp group.
@@ -2416,10 +2405,10 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
                 // / kNumNonEpilogueRegisters / kNumEpilogueRegisters vs
                 // kLaunchRegisterGrantUpperBound); dropping to 2 WGs also halves BN under
                 // swap-AB, so it is the last resort, not the default.
-                const int reg_bal = agy.get_int("reg_balance", 0);
-                const int front_regs = agy.get_int("front_regs", reg_bal > 0 ? 40 : 0);
-                const int non_epi_regs_ovr = agy.get_int("non_epi_regs", reg_bal > 0 ? 40 : 0);
-                const int math_regs = agy.get_int("math_regs", 0);
+                const int reg_bal = weave.get_int("reg_balance", 0);
+                const int front_regs = weave.get_int("front_regs", reg_bal > 0 ? 40 : 0);
+                const int non_epi_regs_ovr = weave.get_int("non_epi_regs", reg_bal > 0 ? 40 : 0);
+                const int math_regs = weave.get_int("math_regs", 0);
                 auto four_wg_regs_fit = [&](const int disp_try) {
                     const int disp_threads = disp_try * 32;
                     const int non_epi_warps_try = ((disp_try % 4) == 2) ? 2 : 4;
@@ -2443,13 +2432,13 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
                 // with the launched thread layout.  Without it, R=4 could fall to
                 // a 4-warp group with zero scatter warps left.
                 int floor_w = 2;
-                if (agy.has("dispatch_warps"))
-                    floor_w = std::max(floor_w, agy.get_int("dispatch_warps", floor_w));
-                if (is_fused and agy.resolved_comb_warps() > 0) {
-                    const int req_red_f = agy.resolved_comb_warps();
-                    const int req_scat_f = agy.get_int("scatter_warps", 0);
-                    const bool smem_stream_f = agy.resolved_scatter_owner() == 1 and
-                        agy.resolved_scatter_staging() == 1;
+                if (weave.has("dispatch_warps"))
+                    floor_w = std::max(floor_w, weave.get_int("dispatch_warps", floor_w));
+                if (is_fused and weave.resolved_comb_warps() > 0) {
+                    const int req_red_f = weave.resolved_comb_warps();
+                    const int req_scat_f = weave.get_int("scatter_warps", 0);
+                    const bool smem_stream_f = weave.resolved_scatter_owner() == 1 and
+                        weave.resolved_scatter_staging() == 1;
                     const int need_f = smem_stream_f
                         ? (req_scat_f == 0 ? std::max(2, req_red_f) : req_red_f + std::max(1, req_scat_f))
                         : (req_red_f <= 2 ? 4 : 8);
@@ -2461,8 +2450,8 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
                 }
                 if (keep_disp > 0) {
                     disp_warps = keep_disp;
-                } else if (agy.has("dispatch_warps") or agy.has("scatter_warps") or agy.has("disp_warps") or
-                           agy.has("comb_warps")) {
+                } else if (weave.has("dispatch_warps") or weave.has("scatter_warps") or weave.has("disp_warps") or
+                           weave.has("comb_warps")) {
                     wgs = 2;
                     cfg.num_epilogue_threads = wgs * 128;
                 } else {
@@ -2473,53 +2462,53 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
             // keep BLOCK_N == 64 * wgs unless BLOCK_N was given explicitly
             // (e.g. ADAPT_BM's BN256 profile once wgs is forced to 2 -> BN128).
             if (cfg.swap_ab and cfg.block_n != 64 * wgs and
-                not has_tile("bn") and not agy.has(pfx_bn) and (wgs == 2 or wgs == 4))
+                not has_tile("bn") and not weave.has(pfx_bn) and (wgs == 2 or wgs == 4))
                 cfg.block_n = 64 * wgs;
 
             int non_epi_warps = ((disp_warps % 4) == 2) ? 2 : 4;
-            if (agy.has("non_epi_warps"))
-                non_epi_warps = agy.get_int("non_epi_warps", non_epi_warps);
+            if (weave.has("non_epi_warps"))
+                non_epi_warps = weave.get_int("non_epi_warps", non_epi_warps);
 
             cfg.num_dispatch_threads = disp_warps * 32;
             cfg.num_non_epilogue_threads = non_epi_warps * 32;
 
-            if (agy.has("direct_l2"))
-                cfg.direct_l2_scatter = agy.get_int("direct_l2", 0) > 0;
-            const int ilv_req = resolve_sm90_fused_interleave_mode(agy);
-            if ((agy.get_int("dedup_scat", 0) > 0 and ilv_req == 0) or agy.is_scatter_role_disp())
+            if (weave.has("direct_l2"))
+                cfg.direct_l2_scatter = weave.get_int("direct_l2", 0) > 0;
+            const int ilv_req = resolve_sm90_fused_interleave_mode(weave);
+            if ((weave.get_int("dedup_scat", 0) > 0 and ilv_req == 0) or weave.is_scatter_role_disp())
                 cfg.direct_l2_scatter = false;
             if (cfg.swap_ab or (cfg.block_n / wgs) != 128)
                 cfg.direct_l2_scatter = false;
 
-            if (not is_l2 and agy.has("l1_nmajor"))
-                cfg.nmajor_schedule = agy.get_int("l1_nmajor", 0) > 0;
-            if (is_l2 and agy.has("l2_nmajor"))
-                cfg.nmajor_schedule = agy.get_int("l2_nmajor", 0) > 0;
-            if (agy.has("cleanup"))
-                cfg.one_warp_cleanup = agy.get_int("cleanup", 0) > 0;
+            if (not is_l2 and weave.has("l1_nmajor"))
+                cfg.nmajor_schedule = weave.get_int("l1_nmajor", 0) > 0;
+            if (is_l2 and weave.has("l2_nmajor"))
+                cfg.nmajor_schedule = weave.get_int("l2_nmajor", 0) > 0;
+            if (weave.has("cleanup"))
+                cfg.one_warp_cleanup = weave.get_int("cleanup", 0) > 0;
 
-            if (agy.has("epw"))
+            if (weave.has("epw"))
                 cfg.num_experts_per_wave = normalize_num_experts_per_wave_for_mega_moe_sm90(
                     input.num_experts_per_rank,
-                    std::clamp(agy.get_int("epw", cfg.num_experts_per_wave), 1, input.num_experts_per_rank));
-            if (agy.has(pfx_epw))
+                    std::clamp(weave.get_int("epw", cfg.num_experts_per_wave), 1, input.num_experts_per_rank));
+            if (weave.has(pfx_epw))
                 cfg.num_experts_per_wave = normalize_num_experts_per_wave_for_mega_moe_sm90(
                     input.num_experts_per_rank,
-                    std::clamp(agy.get_int(pfx_epw, cfg.num_experts_per_wave), 1, input.num_experts_per_rank));
+                    std::clamp(weave.get_int(pfx_epw, cfg.num_experts_per_wave), 1, input.num_experts_per_rank));
 
             cfg.sf_pool_stride_tokens = layout::nv_moe::get_num_sf_ring_tokens(
                 cfg.num_max_pool_tokens, std::max(cfg.block_m, 64));
 
-            bool explicit_stages = agy.has("stages") or agy.has(pfx_st);
+            bool explicit_stages = weave.has("stages") or weave.has(pfx_st);
             int req_stages = cfg.num_stages;
-            if (agy.has("stages")) req_stages = agy.get_int("stages", req_stages);
-            if (agy.has(pfx_st)) req_stages = agy.get_int(pfx_st, req_stages);
+            if (weave.has("stages")) req_stages = weave.get_int("stages", req_stages);
+            if (weave.has(pfx_st)) req_stages = weave.get_int(pfx_st, req_stages);
             if (explicit_stages and req_stages == 0) {
                 const int phase_k = is_fused
                     ? std::max(input.hidden, input.intermediate_hidden)
                     : (is_l2 ? input.intermediate_hidden : input.hidden);
                 const int k_tiles = std::max(2, phase_k / cfg.block_k);
-                const int max_auto_st = agy.get_int("max_st", 6);
+                const int max_auto_st = weave.get_int("max_st", 6);
                 const int target_st = std::min(k_tiles, max_auto_st);
                 const auto [max_st, max_smem] = get_pipeline_config_for_mega_moe_sm90(
                     SM90ArchSpec::smem_capacity,
@@ -2532,7 +2521,7 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
                     false,
                     is_l2,
                     input.num_ranks,
-                    &agy);
+                    &weave);
                 DG_HOST_ASSERT(max_st >= 2 and max_smem > 0);
                 cfg.num_stages = max_st;
                 cfg.smem_size = max_smem;
@@ -2548,7 +2537,7 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
                     false,
                     is_l2,
                     input.num_ranks,
-                    &agy);
+                    &weave);
                 DG_HOST_ASSERT(st >= 2 and smem > 0);
                 cfg.num_stages = st;
                 cfg.smem_size = smem;
@@ -2585,36 +2574,36 @@ static Sm90MoeLaunchConfig select_mega_moe_sm90(
                 false,
                 false,
                 input.num_ranks,
-                &agy);
+                &weave);
             DG_HOST_ASSERT(f_st >= 2 and f_smem > 0);
             result.l1.num_stages = result.l2.num_stages = f_st;
             result.l1.smem_size = result.l2.smem_size = f_smem;
         }
-        if (agy.get_int("adapt_bm_dev", 0) > 0 and not agy.has("bf16_acc"))
+        if (weave.get_int("adapt_bm_dev", 0) > 0 and not weave.has("bf16_acc"))
             result.numerical.bf16_scaled_accum = true;
-        if (agy.has("bf16_acc"))
-            result.numerical.bf16_scaled_accum = agy.get_int("bf16_acc", 0) > 0;
-        if (not is_sm90_moe_launch_config_legal(input, result, true, &agy)) {
-            std::cerr << "[AGY_ILLEGAL_CFG] agy=" << agy.raw
+        if (weave.has("bf16_acc"))
+            result.numerical.bf16_scaled_accum = weave.get_int("bf16_acc", 0) > 0;
+        if (not is_sm90_moe_launch_config_legal(input, result, true, &weave)) {
+            std::cerr << "[SM90_MOE_ILLEGAL_CFG] weave=" << weave.raw
                       << " fused=" << result.fused_single_kernel
-                      << " l1_legal=" << is_sm90_moe_phase_config_legal(input, result.l1, 2 * input.intermediate_hidden, true, false, &agy)
-                      << " l2_legal=" << is_sm90_moe_phase_config_legal(input, result.l2, input.hidden, true, true, &agy)
+                      << " l1_legal=" << is_sm90_moe_phase_config_legal(input, result.l1, 2 * input.intermediate_hidden, true, false, &weave)
+                      << " l2_legal=" << is_sm90_moe_phase_config_legal(input, result.l2, input.hidden, true, true, &weave)
                       << " padded_sf=" << input.num_padded_sf_pool_tokens
                       << " l1=" << result.l1
                       << " l2=" << result.l2
                       << " bf16_acc=" << result.numerical.bf16_scaled_accum
                       << std::endl;
         }
-        DG_HOST_ASSERT(is_sm90_moe_launch_config_legal(input, result, true, &agy) and
-                       "AGY_SM90_CFG produced an illegal launch configuration");
+        DG_HOST_ASSERT(is_sm90_moe_launch_config_legal(input, result, true, &weave) and
+                       "WEAVE_H20_CONFIG produced an illegal launch configuration");
     }
 
-    if (deep_jit::get_env<int>("DG_JIT_DEBUG", 0) or deep_jit::get_env<int>("DG_PRINT_CONFIGS", 0)) {
+    if (deep_jit::get_env<int>("WEAVE_JIT_DEBUG", 0) or deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS", 0)) {
         const auto key = std::format(
-            "Sm90MoeLaunchConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, num_topk={}, agy={})",
+            "Sm90MoeLaunchConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, num_topk={}, weave={})",
             input.num_ranks, input.num_experts, input.hidden,
             input.intermediate_hidden, input.num_max_tokens_per_rank,
-            input.num_tokens, input.num_topk, agy.raw);
+            input.num_tokens, input.num_topk, weave.raw);
         static std::unordered_set<std::string> printed;
         if (printed.count(key) == 0) {
             std::cout << key << ": profile=" << static_cast<int>(hardware_profile)

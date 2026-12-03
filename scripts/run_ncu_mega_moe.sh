@@ -45,7 +45,7 @@ echo "Num Processes: $num_processes"
 echo "Output Dir: $output_dir"
 mkdir -p $output_dir
 
-export DG_JIT_WITH_LINEINFO=1 # for source counters
+export WEAVE_JIT_WITH_LINEINFO=1 # for source counters
 
 echo "Warm up JIT cache"
 python tests/test_mega_moe.py --ncu-profile-only "${python_args[@]}"

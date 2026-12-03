@@ -5,9 +5,9 @@ This document specifies the scaling factor (SF) tensor contract for DeepGEMM's F
 - `csrc/apis/layout.hpp` — SF transform dispatch (`transform_sf_into_required_layout`, `transform_k_grouped_sf_into_required_layout`)
 - `csrc/utils/layout.hpp` — SF layout validation (`check_sf_layout`)
 - `csrc/apis/gemm.hpp` — GEMM argument checks
-- `csrc/apis/attention.hpp`, `csrc/apis/mega_moe.hpp`, `csrc/apis/sm90_mega.hpp`, `csrc/apis/nvfp4_mega_moe.hpp`, `deep_gemm/mega/__init__.py` — attention / Mega MoE SF requirements (Section 6)
+- `csrc/apis/attention.hpp`, `csrc/apis/mega_moe.hpp`, `csrc/apis/sm90_mega.hpp`, `csrc/apis/nvfp4_mega_moe.hpp`, `weave_moe/mega/__init__.py` — attention / Mega MoE SF requirements (Section 6)
 - `csrc/jit_kernels/impls/smxx_layout.hpp` — host-side transform launchers
-- `deep_gemm/include/deep_gemm/impls/smxx_layout.cuh` — transform kernels
+- `weave_moe/include/deep_gemm/impls/smxx_layout.cuh` — transform kernels
 - `tests/test_layout.py`, `tests/test_fp8_fp4.py`, `tests/generators.py` — working usage examples
 
 ## 1. Definitions
@@ -65,7 +65,7 @@ Note the tensor is **MN-major**: the MN dimension is the contiguous one, so the 
 ## 4. The Transform: `transform_sf_into_required_layout`
 
 ```python
-deep_gemm.transform_sf_into_required_layout(
+weave_moe.transform_sf_into_required_layout(
     sf,                        # torch.Tensor, float32 or int32
     mn,                        # int: M (if is_sfa) or N
     k,                         # int
@@ -98,11 +98,11 @@ On SM120, `psum_layout` and `num_groups` cannot both be supplied. The public tra
 ### Example: transform weight SFs once and cache
 
 ```python
-import deep_gemm
+import weave_moe
 
 # Weights for fp8_einsum 'bhr,hdr->bhd': B operand = [h, d, r], so N=d, K=r, batch=h.
 # Untransformed SFB: [h, ceil_div(d, 128), ceil_div(r, 128)], float32
-sfw = deep_gemm.transform_sf_into_required_layout(
+sfw = weave_moe.transform_sf_into_required_layout(
     sf=scale_factor,
     mn=d, k=r,
     recipe=(1, 128, 128),  # (gran_m, gran_n, gran_k) of the ORIGINAL quantization
@@ -111,7 +111,7 @@ sfw = deep_gemm.transform_sf_into_required_layout(
 )
 # sfw: [h, d, ceil_div(r, 128 * 4)], int32, MN-major, TMA-aligned. Cache and reuse.
 
-deep_gemm.fp8_einsum(
+weave_moe.fp8_einsum(
     'bhr,hdr->bhd',
     (x_fp8, sfx),
     (w_fp8, sfw),          # pre-transformed: no transform kernel launched for SFB
@@ -140,7 +140,7 @@ a_fp8, sfa = per_token_cast(
 # a_fp8: [num_tokens, hidden], float8_e4m3fn
 # sfa:   [num_tokens, ceil_div(hidden, 128 * 4)], int32, satisfies Section 3
 
-deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+weave_moe.m_grouped_fp8_fp4_gemm_nt_contiguous(
     a=(a_fp8, sfa),        # int32 SF: validated, not transformed
     b=(b_fp4, sfb),
     d=output,
@@ -158,7 +158,7 @@ deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
 # B: [num_groups, n, k] FP4, quantized at 32x32; SFB: [num_groups, ceil_div(n, 32), ceil_div(k, 32)], float32
 # grouped_layout: [num_groups], int32, PSUM row boundaries:
 #   group i occupies A rows [align(layout[i-1], alignment), layout[i])
-deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+weave_moe.m_grouped_fp8_fp4_gemm_nt_contiguous(
     a=(a_fp8, sfa),
     b=(b_fp4, sfb),
     d=output,
@@ -177,7 +177,7 @@ K-grouped GEMM concatenates groups along K. The SM100/SM120 FP8 TN API uses logi
 SM120 supports K-grouped BF16 and FP8, but **not K-grouped FP4 NT**. Its FP8 TN path accepts PSUM layouts and optionally omits `c`, with BF16 or FP32 output; the legacy FP8 NT path requires non-PSUM layouts and nonempty `ks_cpu`. SM120 TN accepts a global MK alignment divisible by 32, subject to the selected kernel's per-group alignment checks; NT requires 128-aligned group sizes. The SM100 accumulation example below is not an additional SM120 restriction. APIs:
 
 ```python
-deep_gemm.k_grouped_fp8_gemm_tn_contiguous(   # SM100; SM90 uses k_grouped_fp8_gemm_nt_contiguous
+weave_moe.k_grouped_fp8_gemm_tn_contiguous(   # SM100; SM90 uses k_grouped_fp8_gemm_nt_contiguous
     a,                       # (tensor, sf) pair
     b,                       # (tensor, sf) pair
     d,
@@ -194,13 +194,13 @@ deep_gemm.k_grouped_fp8_gemm_tn_contiguous(   # SM100; SM90 uses k_grouped_fp8_g
     use_psum_layout=False,
 )
 
-deep_gemm.k_grouped_fp4_gemm_nt_contiguous(   # SM100 only; same arguments
+weave_moe.k_grouped_fp4_gemm_nt_contiguous(   # SM100 only; same arguments
     a, b, d, ks_cpu, grouped_layout, c,
     recipe=(1, 1, 32), compiled_dims="mn", use_psum_layout=False,
 )
 ```
 
-`k_alignment` below is the global MK alignment for contiguous layouts, set via `deep_gemm.set_mk_alignment_for_contiguous_layout(value)`. It must be a multiple of the kernel's `BLOCK_K`: 128 for FP8 on SM100 (SM90: exactly 128) and 256 for FP4. Every aligned K range must have zero A/B padding and valid corresponding SF padding.
+`k_alignment` below is the global MK alignment for contiguous layouts, set via `weave_moe.set_mk_alignment_for_contiguous_layout(value)`. It must be a multiple of the kernel's `BLOCK_K`: 128 for FP8 on SM100 (SM90: exactly 128) and 256 for FP4. Every aligned K range must have zero A/B padding and valid corresponding SF padding.
 
 ### 5.1 `grouped_layout` and `ks_cpu` semantics
 
@@ -240,7 +240,7 @@ Note the k-grouped packed SF is plain contiguous `[packed_sf_k, mn]` — unlike 
 import torch, deep_gemm
 
 gran_k, k_alignment = 32, 128
-deep_gemm.set_mk_alignment_for_contiguous_layout(k_alignment)
+weave_moe.set_mk_alignment_for_contiguous_layout(k_alignment)
 
 ks = [2048, 4096, 1024]                    # each a multiple of k_alignment (and gran_k)
 sum_k = sum(ks)
@@ -250,7 +250,7 @@ grouped_layout = torch.tensor(ks, device='cuda', dtype=torch.int32)  # per-group
 # b_fp8: [sum_k, n] float8_e4m3fn;  sfb: [sum_k // gran_k, n] float32, contiguous
 # m and n must be multiples of 4 (SF packing precondition, Section 5.2)
 d = torch.zeros((num_groups, m, n), device='cuda', dtype=torch.float)
-deep_gemm.k_grouped_fp8_gemm_tn_contiguous(
+weave_moe.k_grouped_fp8_gemm_tn_contiguous(
     a=(a_fp8, sfa), b=(b_fp8, sfb), d=d,
     ks_cpu=ks, grouped_layout=grouped_layout,
     c=d,                     # same tensor as d: in-place accumulation, no extra copy
@@ -262,7 +262,7 @@ deep_gemm.k_grouped_fp8_gemm_tn_contiguous(
 
 ```python
 # Pack once with the dedicated helper (or produce packed SFs from your cast kernel):
-sfa_packed = deep_gemm.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(
+sfa_packed = weave_moe.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(
     sfa,                     # [sum_sf_k, mn] float32, contiguous
     grouped_layout,          # semantics per Section 5.1
     ks_cpu=ks,               # or None/[] with use_psum_layout=True
@@ -272,7 +272,7 @@ sfa_packed = deep_gemm.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(
 )
 # sfa_packed: [sum(ceil_div(k_i, 32*4)), mn], int32
 
-deep_gemm.k_grouped_fp8_gemm_tn_contiguous(
+weave_moe.k_grouped_fp8_gemm_tn_contiguous(
     a=(a_fp8, sfa_packed), b=(b_fp8, sfb_packed), d=d,
     ks_cpu=ks, grouped_layout=grouped_layout, c=d,
     recipe=(1, 1, 32),       # gran_k stays 32; layout is validated, no transform kernel runs
@@ -295,7 +295,7 @@ real_ks = [1000, 4096, 900]
 grouped_layout = torch.tensor(build_psum_layout(real_ks, k_alignment), device='cuda', dtype=torch.int32)
 aligned_ks = [(k + k_alignment - 1) // k_alignment * k_alignment for k in real_ks]
 
-deep_gemm.k_grouped_fp8_gemm_tn_contiguous(
+weave_moe.k_grouped_fp8_gemm_tn_contiguous(
     a=(a_fp8, sfa), b=(b_fp8, sfb), d=d,
     ks_cpu=aligned_ks,       # pass ALIGNED sizes; or None if only known on device
     grouped_layout=grouped_layout,
@@ -313,7 +313,7 @@ Several non-GEMM APIs take SF tensors with **hardcoded** requirements that bypas
 Sources: `csrc/apis/attention.hpp` (host checks), `tests/test_attention.py` (SF construction).
 
 ```python
-deep_gemm.fp8_fp4_mqa_logits(
+weave_moe.fp8_fp4_mqa_logits(
     q,                       # (q_fp, q_sf or None): q_fp [seq_len, num_heads, head_dim]
     kv,                      # (kv_fp, kv_sf):       kv_fp [seq_len_kv, head_dim]
     weights,                 # [seq_len, num_heads]; FP32, or SM100 BF16/FP16 (restrictions below)
@@ -334,7 +334,7 @@ SM100 dense **FP16 weights** select a non-MX FP8-only path: `q_sf=None`, contigu
 
 SM120 dense/paged MQA supports 16, 32 or 64 heads, with FP8 head dimensions 32, 64 or 128 and MXFP4 head dimension 128. Weights must be FP32; logits may be BF16 or FP32. Dense `schedule_meta` and `get_mqa_logits_metadata` remain SM100-only. SM120 paged MQA uses `get_paged_mqa_logits_metadata`; supported page sizes are 64/128/256 for FP8 and 32/64/128/256 for MXFP4. Paged cleaning is unsupported; non-paged cleaning uses a separate pass and requires `max_seqlen_k=0`.
 
-SM90 paged MQA accepts physical page sizes `block_kv=32/64`, `next_n=1/2/4`, 32 or 64 heads, and head dimension 32/64/128. It uses FP8 Q/KV with `q_sf=None`, FP32 weights and plain FP32 cache SFs; neither `indices` nor paged cleaning is supported. `context_lens` is contiguous int32 `[batch_size, next_n]`. For `next_n=4`, the runtime SM count must be even and the metadata helper's `num_sms` argument must be `deep_gemm.get_num_sms() // 2`; for `next_n=1/2`, pass the full runtime count. `get_paged_mqa_logits_metadata(context_lens, block_kv, num_sms)` takes scheduler slots and returns int32 `[num_sms + 1, 2]`. The `next_n=4` path schedules two CTAs per work item with independent KV copies; it does not promise literal KV multicast.
+SM90 paged MQA accepts physical page sizes `block_kv=32/64`, `next_n=1/2/4`, 32 or 64 heads, and head dimension 32/64/128. It uses FP8 Q/KV with `q_sf=None`, FP32 weights and plain FP32 cache SFs; neither `indices` nor paged cleaning is supported. `context_lens` is contiguous int32 `[batch_size, next_n]`. For `next_n=4`, the runtime SM count must be even and the metadata helper's `num_sms` argument must be `weave_moe.get_num_sms() // 2`; for `next_n=1/2`, pass the full runtime count. `get_paged_mqa_logits_metadata(context_lens, block_kv, num_sms)` takes scheduler slots and returns int32 `[num_sms + 1, 2]`. The `next_n=4` path schedules two CTAs per work item with independent KV copies; it does not promise literal KV multicast.
 
 Additional rules:
 
@@ -345,19 +345,19 @@ Additional rules:
 - Paged variant: the KV SF is **fused into the byte cache**, not a separate tensor. `kv_cache` is `uint8` of shape `[num_kv_blocks, block_kv, 1, kv_head_dim + 4]`, where `kv_head_dim` is `head_dim` for FP8 or `head_dim/2` for FP4. Within each page, all `block_kv * kv_head_dim` value bytes come first, followed by `block_kv` scales interpreted as `int32` (MX) or `float32` (non-MX). Despite the tensor shape, values and scales are not interleaved token by token; see the cache views in `csrc/apis/attention.hpp`.
 
 ```python
-from deep_gemm.utils import per_token_cast_to_fp8, per_custom_dims_cast_to_fp8
+from weave_moe.utils import per_token_cast_to_fp8, per_custom_dims_cast_to_fp8
 
 # MX mode (SM100): per-token 1x32 quantization, packed UE8M0 for BOTH SFs
 q_fp8_2d, q_sf = per_token_cast_to_fp8(q.view(-1, head_dim), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
 kv_fp8, kv_sf = per_token_cast_to_fp8(kv, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
-logits = deep_gemm.fp8_fp4_mqa_logits(
+logits = weave_moe.fp8_fp4_mqa_logits(
     q=(q_fp8_2d.view(seq_len, num_heads, head_dim), q_sf.view(seq_len, num_heads)),  # int32
     kv=(kv_fp8, kv_sf.view(seq_len_kv)),                                             # int32
     weights=weights, cu_seq_len_k_start=ks, cu_seq_len_k_end=ke)
 
 # non-MX mode: q_sf=None forces kv_sf to be plain float32 per-token
 kv_fp8, kv_sf = per_custom_dims_cast_to_fp8(kv, (0,), False)   # kv_sf: [seq_len_kv], float32
-logits = deep_gemm.fp8_fp4_mqa_logits(
+logits = weave_moe.fp8_fp4_mqa_logits(
     q=(q.to(torch.float8_e4m3fn), None),
     kv=(kv_fp8, kv_sf),
     weights=weights, cu_seq_len_k_start=ks, cu_seq_len_k_end=ke)
@@ -382,38 +382,38 @@ Consequences for pre-transformed (`int32`) SFs — the Section 3 stride contract
 
 ```python
 # WRONG: 2-D transform + reshape breaks the MN-major strides
-sfx_2d = deep_gemm.transform_sf_into_required_layout(sfx_f32.view(b * h, -1), mn=b * h, k=r, recipe=(1, 128))
+sfx_2d = weave_moe.transform_sf_into_required_layout(sfx_f32.view(b * h, -1), mn=b * h, k=r, recipe=(1, 128))
 sfx_int32 = sfx_2d.reshape(b, h, -1)   # silently copies to contiguous strides;
                                        # stride(-2) != 1 after the internal permute -> DG_HOST_ASSERT fails
 
 # CORRECT for 'bhr,hdr->bhd' SFA: fp8_einsum permutes SFA with (1, 0, 2), so the internal
 # batched GEMM sees [h, b, packed_sf_k]. Transform with num_groups=h, mn=b, then permute back:
-sfx_grouped = deep_gemm.transform_sf_into_required_layout(
+sfx_grouped = weave_moe.transform_sf_into_required_layout(
     sfx_f32.permute(1, 0, 2).contiguous(),   # [h, b, ceil_div(r, 128)], float32
     mn=b, k=r, recipe=(1, 128), num_groups=h,
 )                                            # [h, b, packed_sf_k], int32, Section 3 layout
 sfx_int32 = sfx_grouped.permute(1, 0, 2)     # [b, h, packed_sf_k] view; einsum permutes it back
-deep_gemm.fp8_einsum('bhr,hdr->bhd', (x_fp8, sfx_int32), (w_fp8, sfw), out, recipe=(1, 1, 128))
+weave_moe.fp8_einsum('bhr,hdr->bhd', (x_fp8, sfx_int32), (w_fp8, sfw), out, recipe=(1, 1, 128))
 ```
 
 Untransformed `float32` SFs need no special care — the internal transform handles the permuted layout.
 
 ### 6.3 Mega MoE: `fp8_fp4_mega_moe`
 
-Sources: `csrc/apis/mega_moe.hpp` (host checks), `deep_gemm/mega/__init__.py` (Python wrapper + weight transform), `tests/test_mega_moe.py` (SF construction). This is the SM100 FP8-dispatch path with FP4 or FP8 routed weights; the SM90 and NVFP4 contracts below are different. These `nv_dev` integrations use the current public APIs and DeepJIT.
+Sources: `csrc/apis/mega_moe.hpp` (host checks), `weave_moe/mega/__init__.py` (Python wrapper + weight transform), `tests/test_mega_moe.py` (SF construction). This is the SM100 FP8-dispatch path with FP4 or FP8 routed weights; the SM90 and NVFP4 contracts below are different. These `nv_dev` integrations use the current public APIs and DeepJIT.
 
 - **Recipe is pinned to `(1, 1, 32)`**.
 - **Weight SFs must already be packed UE8M0 `int32`** — unlike the GEMM APIs, there is no FP32 fallback or auto-transform. Before the Mega MoE shuffle, they use the Section 3 contract with `gran_k = 32`:
   - Routed L1 SF: `[num_experts_per_rank, 2*intermediate_hidden, hidden // 128]`; routed L2 SF: `[num_experts_per_rank, hidden, intermediate_hidden // 128]`. Both are MN-major, TMA-aligned `int32`. The divisor 128 is `gran_k * 4`.
   - Optional shared weights are FP8; their SFs use the same contract without the group dimension, with shared intermediate width `intermediate_hidden * num_shared_experts`.
-- **An extra Mega-MoE-only layout step is mandatory**: pass weights + SFs through `deep_gemm.transform_weights_for_mega_moe` before the call. It interleaves gate/up rows of L1 weights **and SFs** at 8-row granularity and applies a UTCCP intra-128-row transpose to both L1 and L2 SFs (`reshape(-1, 4, 32, packed_sf_k).transpose(2, 3)`; requires `mn % 128 == 0`). Section 3 layout alone is not directly consumable by the kernel. Transform optional shared weights too.
+- **An extra Mega-MoE-only layout step is mandatory**: pass weights + SFs through `weave_moe.transform_weights_for_mega_moe` before the call. It interleaves gate/up rows of L1 weights **and SFs** at 8-row granularity and applies a UTCCP intra-128-row transpose to both L1 and L2 SFs (`reshape(-1, 4, 32, packed_sf_k).transpose(2, 3)`; requires `mn % 128 == 0`). Section 3 layout alone is not directly consumable by the kernel. Transform optional shared weights too.
 - **Input activation SFs are caller-produced**, even though they are passed through buffer views rather than separate call arguments. Populate FP8 `buffer.x` and K-major `buffer.x_sf` (`[num_max_tokens_per_rank, hidden // 128]`, packed UE8M0 `int32`) before execution. For FP8 shared experts, `shared_l1_acts` aliases `x`, but the caller must also populate `shared_l1_acts_sf` in its padded MN-major shared-input layout; see `_to_shared_mega_moe_sf_layout` in `tests/test_mega_moe.py`. Routed pool scales and post-activation routed/shared L2 scales are generated internally. These different scale layouts are not interchangeable.
 - **SiTU keeps this SF contract**: use `mma_type='fp8xfp4'` with FP4 routed weights, FP8 dispatch, and `activation='situ'` for buffer construction, weight transformation and execution. Both `situ_beta` and `situ_linear_beta` must be supplied, finite and strictly positive; `activation_clamp` must be `None`. The unified L1 epilogue applies SiTU to both routed and optional FP8 shared experts, not routed experts alone. FP8 routed weights, BF16 Mega MoE, SM90 and NVFP4 do not accept SiTU; SwiGLU does not accept SiTU beta arguments.
 
-A world-size-one process group uses local CUDA storage; multiple ranks use symmetric-memory rendezvous. `DG_COMM_KERNEL_DEBUG=1` clears the entire symmetric buffer **after** the call, so caller-produced routed and shared inputs must be refilled before the next call.
+A world-size-one process group uses local CUDA storage; multiple ranks use symmetric-memory rendezvous. `WEAVE_COMM_KERNEL_DEBUG=1` clears the entire symmetric buffer **after** the call, so caller-produced routed and shared inputs must be refilled before the next call.
 
 ```python
-from deep_gemm.utils import per_token_cast_to_fp4
+from weave_moe.utils import per_token_cast_to_fp4
 
 # Routed expert weights: [g, n, k] bf16 -> FP4 (1x32) + float32 SF [g, n, k/32]
 w = torch.empty((g, n, k // 2), device='cuda', dtype=torch.int8)
@@ -422,10 +422,10 @@ for i in range(g):
     w[i], w_sf[i] = per_token_cast_to_fp4(w_bf16[i], use_ue8m0=True, gran_k=32)
 
 # Step 1: pack to the Section 3 int32 layout (mandatory; float32 SFs are rejected)
-w_sf = deep_gemm.transform_sf_into_required_layout(w_sf, n, k, (1, 32), num_groups=g)
+w_sf = weave_moe.transform_sf_into_required_layout(w_sf, n, k, (1, 32), num_groups=g)
 
 # Step 2: mega-MoE weight/SF shuffle (gate-up interleave + UTCCP SF transpose; mandatory)
-(l1_w, l1_sf), (l2_w, l2_sf) = deep_gemm.transform_weights_for_mega_moe((l1_w, l1_sf), (l2_w, l2_sf))
+(l1_w, l1_sf), (l2_w, l2_sf) = weave_moe.transform_weights_for_mega_moe((l1_w, l1_sf), (l2_w, l2_sf))
 ```
 
 ### 6.4 Sparse MQA (SM100 / SM120)
@@ -436,7 +436,7 @@ Use the corresponding `get_sparse_mqa_logits_metadata` or `get_paged_sparse_mqa_
 
 ### 6.5 SM90 FP8 Mega MoE
 
-Sources: `csrc/apis/sm90_mega.hpp`, `csrc/jit_kernels/impls/sm90_fp8_mega_moe.hpp`, `deep_gemm/mega/__init__.py`.
+Sources: `csrc/apis/sm90_mega.hpp`, `csrc/jit_kernels/impls/sm90_fp8_mega_moe.hpp`, `weave_moe/mega/__init__.py`.
 
 Use `SM90SymmBuffer` or `get_symm_buffer_for_sm90_mega_moe`, prepare weights with `transform_weights_for_mega_moe_sm90`, then call `fp8_mega_moe`. This path launches separate L1 and L2 kernels. It requires FP8 dispatch, `activation='swiglu'` and `recipe=(128, 128, 128)`; shared experts and SiTU are unsupported.
 
@@ -454,7 +454,7 @@ Weight SFs represent natural 128-by-128 blocks, with ordinary contiguous strides
 
 ### 6.6 SM100 NVFP4 Mega MoE
 
-Sources: `csrc/apis/nvfp4_mega_moe.hpp`, `deep_gemm/mega/__init__.py`, `tests/test_nvfp4_mega_moe.py`.
+Sources: `csrc/apis/nvfp4_mega_moe.hpp`, `weave_moe/mega/__init__.py`, `tests/test_nvfp4_mega_moe.py`.
 
 Call `fp4_fp4_mega_moe` with `SymmBuffer(..., mma_type='fp4xfp4')`, `recipe=(1, 1, 16)` and `activation='swiglu'`. **NVFP4 is not MXFP4:** values are packed E2M1, but each 16-element K block has an E4M3 scale. Four E4M3 bytes are stored in an `int32`; they are not UE8M0 exponents. Do not run these scales through the UE8M0 transform from Section 4, which does not support this granularity or encoding.
 

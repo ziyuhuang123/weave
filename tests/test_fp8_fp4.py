@@ -1,9 +1,9 @@
 import random
 import torch
 
-import deep_gemm
-from deep_gemm.utils import align, pack_ue8m0_to_int
-from deep_gemm.testing import (
+import weave_moe
+from weave_moe.utils import align, pack_ue8m0_to_int
+from weave_moe.testing import (
     assert_bitwise_equal,
     bench_kineto,
     calc_diff, count_bytes,
@@ -57,7 +57,7 @@ def test_gemm() -> None:
         a, b, c, d, ref_d = generate_normal(m, n, k, major_a, major_b, accumulate, out_dtype, kernel_type, use_ue8m0=use_ue8m0, quant_config=quant_config)
         initial_d = d.clone()
         def test_func(a_=a, b_=b, d_=d):
-            deep_gemm.fp8_fp4_gemm_nt(a_, b_, d_, c=d_ if accumulate else None,
+            weave_moe.fp8_fp4_gemm_nt(a_, b_, d_, c=d_ if accumulate else None,
                                        disable_ue8m0_cast=disable_ue8m0_cast,
                                        recipe=recipe, recipe_a=recipe_a, recipe_b=recipe_b)
         equivalent_d = d.clone()
@@ -98,8 +98,8 @@ def test_m_grouped_gemm_contiguous() -> None:
         recipe, recipe_a, recipe_b = quant_config.get_recipes()
 
         # Select best alignment
-        alignment = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout()
-        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+        alignment = weave_moe.get_theoretical_mk_alignment_for_contiguous_layout()
+        weave_moe.set_mk_alignment_for_contiguous_layout(alignment)
 
         for test_alias in (False, True):
             m, a, b, grouped_layout, d, ref_d, valid_mask = generate_m_grouped_contiguous(num_groups, expected_m_per_group, n, k, major_a, major_b,
@@ -137,7 +137,7 @@ def test_m_grouped_gemm_contiguous() -> None:
 
         # noinspection PyShadowingNames
         def test_func():
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(a, b, d, grouped_layout, disable_ue8m0_cast=disable_ue8m0_cast, use_psum_layout=use_psum_layout,
+            weave_moe.m_grouped_fp8_fp4_gemm_nt_contiguous(a, b, d, grouped_layout, disable_ue8m0_cast=disable_ue8m0_cast, use_psum_layout=use_psum_layout,
                                                            ensure_zero_padding=ensure_zero_padding,
                                                            recipe=recipe, recipe_a=recipe_a, recipe_b=recipe_b)
 
@@ -166,8 +166,8 @@ def test_m_grouped_gemm_masked() -> None:
         expected_m = int(expected_m_per_group * 1.2)
 
         # Select best alignment
-        alignment = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout(expected_m)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+        alignment = weave_moe.get_theoretical_mk_alignment_for_contiguous_layout(expected_m)
+        weave_moe.set_mk_alignment_for_contiguous_layout(alignment)
 
         for i in range(num_tests):
             a, b, grouped_layout, d, ref_d, valid_mask = generate_m_grouped_masked(num_groups, max_m, expected_m_per_group, n, k,
@@ -176,10 +176,10 @@ def test_m_grouped_gemm_masked() -> None:
             def test_func(a_=a, b_=b, d_=d):
                 common = dict(disable_ue8m0_cast=disable_ue8m0_cast, recipe=recipe, recipe_a=recipe_a, recipe_b=recipe_b)
                 if use_psum_layout:
-                    deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(a_, b_, d_, grouped_layout,
+                    weave_moe.m_grouped_fp8_fp4_gemm_nt_contiguous(a_, b_, d_, grouped_layout,
                                                                    use_psum_layout=True, expected_m_for_psum_layout=expected_m, **common)
                 else:
-                    deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked(a_, b_, d_, grouped_layout, expected_m, **common)
+                    weave_moe.m_grouped_fp8_fp4_gemm_nt_masked(a_, b_, d_, grouped_layout, expected_m, **common)
 
             equivalent_d = d.clone()
             test_func(d_=equivalent_d)
@@ -218,11 +218,11 @@ def test_k_grouped_gemm_contiguous() -> None:
 
     arch_major = get_arch_major()
     test_options = [(torch.float8_e4m3fn, QuantConfig(),
-                     deep_gemm.k_grouped_fp8_gemm_nt_contiguous if arch_major == 9 else
-                     deep_gemm.k_grouped_fp8_gemm_tn_contiguous)]
+                     weave_moe.k_grouped_fp8_gemm_nt_contiguous if arch_major == 9 else
+                     weave_moe.k_grouped_fp8_gemm_tn_contiguous)]
     if arch_major == 10:
         test_options.append((torch.float4_e2m1fn_x2, QuantConfig((32, 32, True, True)),
-                             deep_gemm.k_grouped_fp4_gemm_nt_contiguous))
+                             weave_moe.k_grouped_fp4_gemm_nt_contiguous))
     use_ue8m0 = get_ue8m0_usage(KernelType.Kernel1D1D)
     for dtype, quant_config, gemm in test_options:
         is_fp4 = dtype == torch.float4_e2m1fn_x2
@@ -251,7 +251,7 @@ def test_k_grouped_gemm_contiguous() -> None:
                     fp8_a = (fp8_a[0].T.contiguous(), fp8_a[1])
                     fp8_b = (fp8_b[0].T.contiguous(), fp8_b[1])
                     equivalent_fp8_d = initial_d.clone()
-                    deep_gemm.k_grouped_fp8_gemm_tn_contiguous(
+                    weave_moe.k_grouped_fp8_gemm_tn_contiguous(
                         fp8_a, fp8_b, equivalent_fp8_d, host_ks_cpu, grouped_layout, equivalent_fp8_d if accumulate else None,
                         recipe=recipe, use_psum_layout=use_psum_layout)
                     mismatch_message = (f'FP4/FP8 mismatch: {m=}, {n=}, {total_k=}, '
@@ -302,10 +302,10 @@ def test_k_grouped_gemm_contiguous() -> None:
                         for group_sf, sf_k in zip(b[1].split(sf_ks), sf_ks) if sf_k > 0
                     ])
                     packed_a = (
-                        a[0], deep_gemm.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(
+                        a[0], weave_moe.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(
                             a[1], grouped_layout, host_ks_cpu, gran_k, k_alignment, use_psum_layout))
                     packed_b = (
-                        b[0], deep_gemm.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(
+                        b[0], weave_moe.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(
                             b[1], grouped_layout, host_ks_cpu, gran_k, k_alignment, use_psum_layout))
                     assert torch.equal(packed_a[1], ref_packed_a)
                     assert torch.equal(packed_b[1], ref_packed_b)
@@ -358,7 +358,7 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     test_gemm()
     test_m_grouped_gemm_contiguous()

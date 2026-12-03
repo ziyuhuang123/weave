@@ -13,6 +13,8 @@
 #include "../runtime/runtime.hpp"
 #include "../jit_kernels/impls/sm90_fp8_mega_moe.hpp"
 #include "../utils/layout.hpp"
+#include "mega_moe_buffer_view.hpp"
+#include "mega_moe_validation.hpp"
 
 namespace deep_gemm::mega {
 
@@ -103,51 +105,54 @@ get_symm_buffer_size_for_sm90_mega_moe(
         l2_sf_buffer.get_end_ptr());
 
     // `x_sf` is K-major; pool scale factors are M-major.
+    const auto total_bytes = reinterpret_cast<int64_t>(combine_token_buffer.get_end_ptr());
     auto slice_input_buffers = [=](const torch::Tensor& buffer) {
-        auto x = torch::from_blob(
-            math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(input_token_buffer.base)),
+        DG_HOST_ASSERT(buffer.is_contiguous());
+        DG_HOST_ASSERT(buffer.nbytes() >= static_cast<size_t>(total_bytes));
+        auto x = make_buffer_view(
+            buffer, reinterpret_cast<int64_t>(input_token_buffer.base),
             {num_max_tokens_per_rank, hidden},
             torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(buffer.device()));
-        auto x_sf = torch::from_blob(
-            math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(input_sf_buffer.base)),
+        auto x_sf = make_buffer_view(
+            buffer, reinterpret_cast<int64_t>(input_sf_buffer.base),
             {num_max_tokens_per_rank, hidden / 128},
             torch::TensorOptions().dtype(torch::kFloat32).device(buffer.device()));
-        auto topk_idx = torch::from_blob(
-            math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(input_topk_idx_buffer.base)),
+        auto topk_idx = make_buffer_view(
+            buffer, reinterpret_cast<int64_t>(input_topk_idx_buffer.base),
             {num_max_tokens_per_rank, num_topk},
             torch::TensorOptions().dtype(torch::kInt64).device(buffer.device()));
-        auto topk_weights = torch::from_blob(
-            math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(input_topk_weights_buffer.base)),
+        auto topk_weights = make_buffer_view(
+            buffer, reinterpret_cast<int64_t>(input_topk_weights_buffer.base),
             {num_max_tokens_per_rank, num_topk},
             torch::TensorOptions().dtype(torch::kFloat32).device(buffer.device()));
-        auto l1_acts = torch::from_blob(
-            math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(l1_token_buffer.base)),
+        auto l1_acts = make_buffer_view(
+            buffer, reinterpret_cast<int64_t>(l1_token_buffer.base),
             {num_max_pool_tokens, hidden},
             torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(buffer.device()));
-        auto l1_acts_sf = torch::from_blob(
-            math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(l1_sf_buffer.base)),
+        auto l1_acts_sf = make_buffer_view(
+            buffer, reinterpret_cast<int64_t>(l1_sf_buffer.base),
             {num_max_padded_sf_pool_tokens, hidden / 128},
             {1, num_max_padded_sf_pool_tokens},
             torch::TensorOptions().dtype(torch::kFloat32).device(buffer.device()));
-        auto l2_acts = torch::from_blob(
-            math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(l2_token_buffer.base)),
+        auto l2_acts = make_buffer_view(
+            buffer, reinterpret_cast<int64_t>(l2_token_buffer.base),
             {num_max_pool_tokens, intermediate_hidden},
             torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(buffer.device()));
-        auto l2_acts_sf = torch::from_blob(
-            math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(l2_sf_buffer.base)),
+        auto l2_acts_sf = make_buffer_view(
+            buffer, reinterpret_cast<int64_t>(l2_sf_buffer.base),
             {num_max_padded_sf_pool_tokens, intermediate_hidden / 64},
             {1, num_max_padded_sf_pool_tokens},
             torch::TensorOptions().dtype(torch::kFloat32).device(buffer.device()));
         return std::make_tuple(x, x_sf, topk_idx, topk_weights, l1_acts, l1_acts_sf, l2_acts, l2_acts_sf);
     };
-    return {reinterpret_cast<int64_t>(combine_token_buffer.get_end_ptr()), slice_input_buffers};
+    return {total_bytes, slice_input_buffers};
 }
 
 // SM90 (Hopper) FP8 MegaMoE entry point.
 //
 // Mirrors `fp8_fp4_mega_moe` but expects FP8 (e4m3) weights with per-128 channel
 // float scale factors. Top-level routing (which entry to call) is the caller's
-// responsibility (see `deep_gemm/mega/__init__.py`).
+// responsibility (see `weave_moe/mega/__init__.py`).
 static void fp8_mega_moe(
     const torch::Tensor& y,
     const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
@@ -160,28 +165,11 @@ static void fp8_mega_moe(
     const std::tuple<int, int, int>& recipe,
     const std::string& activation,
     const std::optional<float>& activation_clamp_opt,
-    const bool& fast_math
+    const bool& fast_math,
+    const std::optional<WeaveLaunchConfig>& launch_config = std::nullopt
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
-
-    DG_HOST_ASSERT(y.dim() == 2);
-    DG_HOST_ASSERT(y.is_cuda() and y.scalar_type() == torch::kBFloat16 and y.is_contiguous());
-    DG_HOST_ASSERT(y.get_device() == c10::cuda::current_device());
-    DG_HOST_ASSERT(l1_weights.dim() == 3);
-    DG_HOST_ASSERT(y.size(1) == l1_weights.size(2));
-    const auto output_device = y.device();
-    const auto is_local_cuda_tensor = [&output_device](const torch::Tensor& tensor) {
-        return tensor.is_cuda() and tensor.device() == output_device;
-    };
-    DG_HOST_ASSERT(is_local_cuda_tensor(l1_weights) and is_local_cuda_tensor(l2_weights));
-    DG_HOST_ASSERT(is_local_cuda_tensor(l1_weights_sf) and is_local_cuda_tensor(l2_weights_sf));
-    DG_HOST_ASSERT(is_local_cuda_tensor(sym_buffer) and sym_buffer.is_contiguous());
-    if (cumulative_local_expert_recv_stats.has_value())
-        DG_HOST_ASSERT(is_local_cuda_tensor(cumulative_local_expert_recv_stats.value()));
-    DG_HOST_ASSERT(sym_buffer_ptrs.size() <= layout::kNumMaxRanks);
-    DG_HOST_ASSERT(rank_idx >= 0 and static_cast<size_t>(rank_idx) < sym_buffer_ptrs.size());
-    DG_HOST_ASSERT(sym_buffer_ptrs[rank_idx] == reinterpret_cast<int64_t>(sym_buffer.data_ptr()));
 
     // Architecture check
     const auto arch_major = jit->device.get_arch_major();
@@ -190,6 +178,7 @@ static void fp8_mega_moe(
 
     // Config checks: SM90 uses block (128, 128) float SF for weights,
     // per-token per-128-K float SF for activations.
+    DG_HOST_ASSERT(y.dim() == 2);
     const auto num_tokens = static_cast<int>(y.size(0));
     const auto [rm, rn, rk] = recipe;
     if (rm != 128 or rn != 128 or rk != 128)
@@ -203,17 +192,36 @@ static void fp8_mega_moe(
     DG_HOST_ASSERT(activation_clamp >= 0);
 
     // Tensor checks: SM90 weights must be FP8 e4m3, K-major
+    DG_HOST_ASSERT(l1_weights.dim() == 3 and l2_weights.dim() == 3);
     DG_HOST_ASSERT(get_major_type_ab(l1_weights) == cute::UMMA::Major::K);
     DG_HOST_ASSERT(get_major_type_ab(l2_weights) == cute::UMMA::Major::K);
     DG_HOST_ASSERT(l1_weights.scalar_type() == torch::kFloat8_e4m3fn);
     DG_HOST_ASSERT(l2_weights.scalar_type() == torch::kFloat8_e4m3fn);
     const auto [num_experts_per_rank, intermediate_hidden_2, hidden] = get_shape<3>(l1_weights);
     const auto [num_experts_per_rank_, hidden_, intermediate_hidden] = get_shape<3>(l2_weights);
-    DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
     DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
     DG_HOST_ASSERT(hidden == hidden_);
     DG_HOST_ASSERT(intermediate_hidden_2 == 2 * intermediate_hidden);
-    DG_HOST_ASSERT(l1_weights.is_contiguous() and l2_weights.is_contiguous());
+
+    // Shared common NVIDIA MegaMoE argument validation
+    validate_mega_moe_common_args(MegaMoECommonArgsView{
+        .y = y,
+        .l1_weights = l1_weights,
+        .l2_weights = l2_weights,
+        .l1_weights_sf = l1_weights_sf,
+        .l2_weights_sf = l2_weights_sf,
+        .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats,
+        .sym_buffer = sym_buffer,
+        .sym_buffer_ptrs = sym_buffer_ptrs,
+        .rank_idx = rank_idx,
+        .num_max_tokens_per_rank = num_max_tokens_per_rank,
+        .num_experts = num_experts,
+        .num_experts_per_rank = num_experts_per_rank,
+        .num_topk = num_topk,
+        .hidden = hidden,
+        .intermediate_hidden = intermediate_hidden,
+        .exact_stats_numel = true,
+    });
 
     // The combine warp consumes eight values per lane, so hidden must satisfy
     // at least its base 256-element vector width. The selected launch config is
@@ -233,14 +241,6 @@ static void fp8_mega_moe(
         DG_HOST_UNREACHABLE(
             "SM90 FP8 MegaMoE weight scale factors must use contiguous natural layouts");
 
-    // Check stats counter
-    if (cumulative_local_expert_recv_stats.has_value()) {
-        DG_HOST_ASSERT(cumulative_local_expert_recv_stats->scalar_type() == torch::kInt);
-        DG_HOST_ASSERT(cumulative_local_expert_recv_stats->numel() ==
-                       num_experts_per_rank);
-        DG_HOST_ASSERT(cumulative_local_expert_recv_stats->is_contiguous());
-    }
-
     // Check buffer bytes
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts_ = num_experts_per_rank * num_ranks;
@@ -252,14 +252,12 @@ static void fp8_mega_moe(
     DG_HOST_ASSERT(sym_buffer.nbytes() >= static_cast<size_t>(num_required_bytes));
     DG_HOST_ASSERT(num_experts == num_experts_);
 
-    // Already registered tensors
-    const auto [x, x_sf, topk_idx, topk_weights, l1_acts, l1_acts_sf, l2_acts, l2_acts_sf] = slice(sym_buffer);
-
-    const int agy_prof_mode = agy_prof::get_mode();
-    uint64_t* const agy_prof_dev_ptr = (agy_prof_mode > 0 and y.is_cuda())
-        ? agy_prof::begin_invocation(y.get_device(), agy_prof_mode)
+    const int sm90_weave_prof_mode = sm90_weave_prof::get_mode();
+    uint64_t* const sm90_weave_prof_dev_ptr = (sm90_weave_prof_mode > 0 and y.is_cuda())
+        ? sm90_weave_prof::begin_invocation(y.get_device(), sm90_weave_prof_mode)
         : nullptr;
 
+    static const bool kCommDebug = deep_jit::get_env<int>("WEAVE_COMM_KERNEL_DEBUG", 0) != 0;
     const auto fast_num_max_pool_tokens = layout::nv_moe::get_num_max_pool_tokens(
         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
     const auto fast_padded_sf_tokens =
@@ -271,10 +269,12 @@ static void fp8_mega_moe(
         hidden, intermediate_hidden,
         fast_padded_sf_tokens
     };
-    const auto agy_spec = get_agy_sm90_spec(fast_heur_input);
-    if (agy_spec.enabled and agy_spec.get_int("fast_host", 0) > 0) {
-        if (try_launch_agy_sm90_fast_plan(
-                agy_spec, y, l1_weights, l2_weights,
+    const WeaveLaunchConfig& cfg = launch_config.has_value()
+        ? *launch_config : WeaveLaunchConfig::startup_env();
+    const auto weave_spec = get_weave_sm90_spec(&fast_heur_input, &cfg);
+    if (weave_spec.enabled and weave_spec.get_int("fast_host", 0) > 0) {
+        if (try_launch_weave_sm90_sm90_fast_plan(
+                weave_spec, y, l1_weights, l2_weights,
                 l1_weights_sf, l2_weights_sf,
                 cumulative_local_expert_recv_stats,
                 sym_buffer, sym_buffer_ptrs,
@@ -282,15 +282,17 @@ static void fp8_mega_moe(
                 num_experts_per_rank, num_tokens, num_topk,
                 hidden, intermediate_hidden,
                 activation_clamp, fast_math,
-                agy_prof_mode, agy_prof_dev_ptr)) {
-            static const bool kCommDebug = deep_jit::get_env<int>("DG_COMM_KERNEL_DEBUG", 0) != 0;
+                sm90_weave_prof_mode, sm90_weave_prof_dev_ptr, cfg.key_hash())) {
             if (kCommDebug)
                 sym_buffer.zero_();
-            if (agy_prof_mode > 0)
-                agy_prof::maybe_auto_dump(y.get_device(), agy_prof_mode);
+            if (sm90_weave_prof_mode > 0)
+                sm90_weave_prof::maybe_auto_dump(y.get_device(), sm90_weave_prof_mode);
             return;
         }
     }
+
+    // Slice views only on fast-plan miss (avoids 8 shared_ptr view allocations per fast launch).
+    const auto [x, x_sf, topk_idx, topk_weights, l1_acts, l1_acts_sf, l2_acts, l2_acts_sf] = slice(sym_buffer);
 
     sm90_fp8_mega_moe(y,
                      l1_acts, l1_acts_sf,
@@ -305,13 +307,14 @@ static void fp8_mega_moe(
                      hidden, intermediate_hidden,
                      activation_clamp, fast_math,
                      &sym_buffer,
-                     agy_prof_mode,
-                     agy_prof_dev_ptr);
+                     sm90_weave_prof_mode,
+                     sm90_weave_prof_dev_ptr,
+                     cfg);
 
-    if (deep_jit::get_env<int>("DG_COMM_KERNEL_DEBUG", 0))
+    if (kCommDebug)
         sym_buffer.zero_();
-    if (agy_prof_mode > 0)
-        agy_prof::maybe_auto_dump(y.get_device(), agy_prof_mode);
+    if (sm90_weave_prof_mode > 0)
+        sm90_weave_prof::maybe_auto_dump(y.get_device(), sm90_weave_prof_mode);
 }
 
 
@@ -319,13 +322,16 @@ static void fp8_mega_moe_compile_only(
     const int& num_ranks, const int& num_experts,
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
-    const int& num_tokens, const float& activation_clamp, const bool& fast_math
+    const int& num_tokens, const float& activation_clamp, const bool& fast_math,
+    const std::optional<WeaveLaunchConfig>& launch_config_opt = std::nullopt
 ) {
     DG_HOST_ASSERT(num_ranks > 0 and num_experts % num_ranks == 0);
     DG_HOST_ASSERT(num_max_tokens_per_rank > 0 and
                    num_max_tokens_per_rank % kSM90MegaMoETokenAlignment == 0);
     DG_HOST_ASSERT(hidden > 0 and hidden % 256 == 0);
     DG_HOST_ASSERT(intermediate_hidden > 0 and intermediate_hidden % 128 == 0);
+    const WeaveLaunchConfig& cfg = launch_config_opt.has_value()
+        ? *launch_config_opt : WeaveLaunchConfig::startup_env();
     const auto num_experts_per_rank = num_experts / num_ranks;
     const auto num_max_pool_tokens = layout::nv_moe::get_num_max_pool_tokens(
         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
@@ -338,7 +344,7 @@ static void fp8_mega_moe_compile_only(
         hidden, intermediate_hidden,
         num_padded_sf_pool_tokens
     };
-    const auto launch_config = select_mega_moe_sm90(heuristic_input);
+    const auto launch_config = select_mega_moe_sm90(heuristic_input, &cfg);
     const auto make_args = [&](const SM90FP8MegaMoERuntime::KernelPhase phase) {
         SM90FP8MegaMoERuntime::Args args{};
         args.num_max_tokens_per_rank = num_max_tokens_per_rank;
@@ -354,7 +360,8 @@ static void fp8_mega_moe_compile_only(
         args.kernel_phase = phase;
         args.config = phase == SM90FP8MegaMoERuntime::KernelPhase::Linear1 ? launch_config.l1 : launch_config.l2;
         args.num_tokens = num_tokens;
-        args.agy_prof_mode = agy_prof::get_env_mode();
+        args.sm90_weave_prof_mode = sm90_weave_prof::get_env_mode();
+        args.launch_config = cfg;
         return args;
     };
     if (launch_config.fused_single_kernel) {
@@ -371,13 +378,25 @@ static void fp8_mega_moe_compile_only(
 static void register_sm90_apis(pybind11::module_& m) {
     m.def("get_token_alignment_for_sm90_mega_moe", &get_token_alignment_for_sm90_mega_moe);
     m.def("get_symm_buffer_size_for_sm90_mega_moe", &get_symm_buffer_size_for_sm90_mega_moe);
-    m.def("fp8_mega_moe", &fp8_mega_moe);
-    m.def("fp8_mega_moe_compile_only", &fp8_mega_moe_compile_only);
-    m.def("agy_prof_set_mode", &agy_prof::set_mode_override);
-    m.def("agy_prof_get_mode", &agy_prof::get_mode);
-    m.def("agy_prof_reset", &agy_prof::reset_current_device);
-    m.def("agy_prof_snapshot_bytes", &agy_prof::snapshot_bytes);
-    m.def("agy_prof_last_host_meta_json", &agy_prof::last_host_meta_json);
+    m.def("fp8_mega_moe", &fp8_mega_moe,
+          pybind11::arg("y"), pybind11::arg("l1_weights"), pybind11::arg("l2_weights"),
+          pybind11::arg("cumulative_local_expert_recv_stats"),
+          pybind11::arg("sym_buffer"), pybind11::arg("sym_buffer_ptrs"), pybind11::arg("rank_idx"),
+          pybind11::arg("num_max_tokens_per_rank"), pybind11::arg("num_experts"), pybind11::arg("num_topk"),
+          pybind11::arg("recipe"), pybind11::arg("activation"), pybind11::arg("activation_clamp"),
+          pybind11::arg("fast_math"),
+          pybind11::arg("config") = std::nullopt);
+    m.def("fp8_mega_moe_compile_only", &fp8_mega_moe_compile_only,
+          pybind11::arg("num_ranks"), pybind11::arg("num_experts"),
+          pybind11::arg("num_max_tokens_per_rank"), pybind11::arg("num_topk"),
+          pybind11::arg("hidden"), pybind11::arg("intermediate_hidden"),
+          pybind11::arg("num_tokens"), pybind11::arg("activation_clamp"), pybind11::arg("fast_math"),
+          pybind11::arg("config") = std::nullopt);
+    m.def("sm90_weave_prof_set_mode", &sm90_weave_prof::set_mode_override);
+    m.def("sm90_weave_prof_get_mode", &sm90_weave_prof::get_mode);
+    m.def("sm90_weave_prof_reset", &sm90_weave_prof::reset_current_device);
+    m.def("sm90_weave_prof_snapshot_bytes", &sm90_weave_prof::snapshot_bytes);
+    m.def("sm90_weave_prof_last_host_meta_json", &sm90_weave_prof::last_host_meta_json);
 }
 
 

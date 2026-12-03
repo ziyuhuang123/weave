@@ -10,11 +10,12 @@ RUN_ROOT="${WEAVE_RUN_ROOT:-$HOME/weave_example_runs/mi308x_ep8_s1024}"
 PROFILE_LEVEL="${PROFILE_LEVEL:-0}"
 BUILD_NAME="${EP8_BUILD_NAME:-P}"
 
-WEAVE_AITER_SITE="${WEAVE_AITER_SITE:-/opt/conda/envs/python3.10.13/lib/python3.10/site-packages/aiter_meta}"
-WEAVE_PY_SITE="${WEAVE_PY_SITE:-/opt/conda/envs/python3.10.13/lib/python3.10/site-packages}"
-WEAVE_CLANG="${WEAVE_CLANG:-/opt/rocm-7.2.0/lib/llvm/bin/clang}"
-WEAVE_LLD="${WEAVE_LLD:-/opt/rocm-7.2.0/lib/llvm/bin/ld.lld}"
-WEAVE_PY="${WEAVE_PY:-/opt/conda/envs/python3.10.13/bin/python}"
+ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
+WEAVE_PY="${WEAVE_PY:-$(command -v python3 || command -v python)}"
+WEAVE_PY_SITE="${WEAVE_PY_SITE:-$("$WEAVE_PY" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')}"
+WEAVE_AITER_SITE="${WEAVE_AITER_SITE:-$WEAVE_PY_SITE/aiter_meta}"
+WEAVE_CLANG="${WEAVE_CLANG:-$ROCM_PATH/lib/llvm/bin/clang}"
+WEAVE_LLD="${WEAVE_LLD:-$ROCM_PATH/lib/llvm/bin/ld.lld}"
 WEAVE_TORCHRUN="${WEAVE_TORCHRUN:-torchrun}"
 
 fail() {
@@ -23,23 +24,23 @@ fail() {
 }
 
 [[ -d "$SRC_ROOT" ]] || fail "WEAVE_UNIFIED_ROOT is not a directory: $SRC_ROOT"
-[[ -f "$SRC_ROOT/deep_gemm/include/deep_gemm/impls/amd/ep8/build_one.sh" ]] || fail "missing EP8 build helper under $SRC_ROOT"
+[[ -f "$SRC_ROOT/weave_moe/include/deep_gemm/impls/amd/ep8/build_one.sh" ]] || fail "missing EP8 build helper under $SRC_ROOT"
 [[ -n "$RUN_ROOT" && "$RUN_ROOT" != "/" ]] || fail "WEAVE_RUN_ROOT must be a non-root, non-empty path"
 [[ "$PROFILE_LEVEL" == "0" || "$PROFILE_LEVEL" == "2" ]] || fail "PROFILE_LEVEL must be 0 or 2"
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OVERLAY="$RUN_ROOT/overlay-$STAMP"
-mkdir -p "$OVERLAY/deep_gemm" "$RUN_ROOT/tmp" "$RUN_ROOT/cache/hip" "$RUN_ROOT/cache/comgr" "$RUN_ROOT/results"
-cp -a "$SRC_ROOT/deep_gemm/include" "$OVERLAY/deep_gemm/include"
+mkdir -p "$OVERLAY/weave_moe" "$RUN_ROOT/tmp" "$RUN_ROOT/cache/hip" "$RUN_ROOT/cache/comgr" "$RUN_ROOT/results"
+cp -a "$SRC_ROOT/weave_moe/include" "$OVERLAY/weave_moe/include"
 
-EP8_DIR="$OVERLAY/deep_gemm/include/deep_gemm/impls/amd/ep8"
+EP8_DIR="$OVERLAY/weave_moe/include/deep_gemm/impls/amd/ep8"
 
 export TMPDIR="$RUN_ROOT/tmp" TMP="$RUN_ROOT/tmp" TEMP="$RUN_ROOT/tmp"
 export HIP_CACHE_DIR="$RUN_ROOT/cache/hip" AMD_COMGR_CACHE_DIR="$RUN_ROOT/cache/comgr"
 export PYTHONDONTWRITEBYTECODE=1
 
 ROUTES="${WEAVE_EP8_ROUTES:-$RUN_ROOT/routes}"
-"$WEAVE_PY" "$SRC_ROOT/deep_gemm/include/deep_gemm/impls/amd/ep8/make_route.py" \
+"$WEAVE_PY" "$SRC_ROOT/weave_moe/include/deep_gemm/impls/amd/ep8/make_route.py" \
     --model qwen38max --rows 1024 --out-dir "$ROUTES" --force
 
 # ---- Spatial ----------------------------------------------------------------
@@ -72,7 +73,7 @@ CO="$EP8_DIR/$BUILD_NAME/P.co"
 
 cd "$SRC_ROOT"
 "$WEAVE_TORCHRUN" --standalone --nnodes=1 --nproc-per-node=8 --max-restarts=0 \
-    "$SRC_ROOT/deep_gemm/include/deep_gemm/impls/amd/ep8/bench_ep8.py" \
+    "$SRC_ROOT/weave_moe/include/deep_gemm/impls/amd/ep8/bench_ep8.py" \
     --models qwen38max \
     --seqlens 1024 \
     --co "$CO" \
@@ -80,7 +81,7 @@ cd "$SRC_ROOT"
     --package-root "$EP8_DIR" \
     --routes-dir "$ROUTES" \
     --launcher "$EP8_DIR/runtime/frozen_host_launcher.so" \
-    --ipc-lib "$EP8_DIR/support/libc406_ipc_driver.so" \
+    --ipc-lib "$EP8_DIR/support/libep8_ipc_driver.so" \
     --warmup 5 \
     --rounds 3 \
     --weight-device cuda \

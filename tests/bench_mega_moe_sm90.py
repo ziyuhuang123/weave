@@ -8,10 +8,10 @@ from typing import Dict, Tuple
 import torch
 import torch.distributed as dist
 
-import deep_gemm
-from deep_gemm.testing import bench_kineto, get_arch_major
-from deep_gemm.utils import per_token_cast_to_fp8
-from deep_gemm.utils.dist import dist_print, init_dist
+import weave_moe
+from weave_moe.testing import bench_kineto, get_arch_major
+from weave_moe.utils import per_token_cast_to_fp8
+from weave_moe.utils.dist import dist_print, init_dist
 
 
 MODEL_CONFIGS: Dict[str, Dict[str, int]] = {
@@ -90,7 +90,7 @@ def _benchmark_case(
         + _stable_seed(f'{model_name}:{num_tokens}')
     )
     torch.manual_seed(case_seed)
-    buffer = deep_gemm.get_symm_buffer_for_sm90_mega_moe(
+    buffer = weave_moe.get_symm_buffer_for_sm90_mega_moe(
         group,
         num_experts,
         args.num_max_tokens_per_rank,
@@ -128,7 +128,7 @@ def _benchmark_case(
     )
     l1_fp8, l1_sf = _quantize_grouped_fp8_block_128_128(l1_bf16)
     l2_fp8, l2_sf = _quantize_grouped_fp8_block_128_128(l2_bf16)
-    transformed_l1, transformed_l2 = deep_gemm.transform_weights_for_mega_moe_sm90(
+    transformed_l1, transformed_l2 = weave_moe.transform_weights_for_mega_moe_sm90(
         (l1_fp8, l1_sf), (l2_fp8, l2_sf),
     )
     del x_bf16, l1_bf16, l2_bf16, scores
@@ -144,7 +144,7 @@ def _benchmark_case(
         buffer.x_sf[:num_tokens].copy_(x_sf)
         buffer.topk_idx[:num_tokens].copy_(topk_idx)
         buffer.topk_weights[:num_tokens].copy_(topk_weights)
-        deep_gemm.fp8_mega_moe(
+        weave_moe.fp8_mega_moe(
             y,
             transformed_l1,
             transformed_l2,

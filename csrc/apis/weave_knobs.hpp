@@ -17,6 +17,7 @@
 #include <deep_gemm/scheduler/weave_knobs.cuh>
 
 #include "../jit_kernels/heuristics/weave_knob_config.hpp"
+#include "../utils/weave_launch_config.hpp"
 
 namespace deep_gemm::weave_api {
 
@@ -32,7 +33,7 @@ struct KnobSchemaEntry {
 static const std::vector<KnobSchemaEntry>& knob_schema_entries() {
     static const std::vector<KnobSchemaEntry> entries = {
         // The public surface is exactly 14 knobs: Spatial 5, Temporal 3,
-        // Implementation 6, in the same order as deep_gemm/mega/knobs.py
+        // Implementation 6, in the same order as weave_moe/mega/knobs.py
         // (tests/check_weave_knob_schema.py compares the two lists).
         // Six former knobs (WEAVE_REDUCE_WARPS, WEAVE_COMBINE_SYNC_CHUNK,
         // WEAVE_REG_BALANCE, WEAVE_LOCAL_SCATTER_DEDUP, WEAVE_SM0_STREAM_SCHED,
@@ -152,8 +153,30 @@ static py::list weave_knob_schema() {
 }
 
 static void register_apis(py::module_& m) {
+    auto cfg_cls = py::class_<WeaveLaunchConfig>(
+        m, "WeaveLaunchConfig",
+        "Immutable per-launch Weave knob configuration passed explicitly to C++ kernels")
+        .def(py::init<>())
+        .def(py::init(&WeaveLaunchConfig::from_map), py::arg("entries"))
+        .def_static("startup_env",
+                    []() { return WeaveLaunchConfig::startup_env(); },
+                    "Return the immutable WeaveLaunchConfig snapshot captured once at process startup")
+        .def_property_readonly("empty", &WeaveLaunchConfig::empty)
+        .def_property_readonly("cache_key", &WeaveLaunchConfig::cache_key)
+        .def_property_readonly("key_hash", &WeaveLaunchConfig::key_hash)
+        .def("to_dict", &WeaveLaunchConfig::to_map)
+        .def("__eq__", &WeaveLaunchConfig::operator==)
+        .def("__ne__", &WeaveLaunchConfig::operator!=)
+        .def("__hash__", [](const WeaveLaunchConfig& self) {
+            return static_cast<py::ssize_t>(self.key_hash());
+        })
+        .def("__repr__", [](const WeaveLaunchConfig& self) {
+            return std::string("WeaveLaunchConfig(") + self.cache_key() + ")";
+        });
+
     auto submodule = m.def_submodule("weave_knobs",
         "Unified Spatial / Temporal / Implementation knob space");
+    submodule.attr("WeaveLaunchConfig") = cfg_cls;
     submodule.def("names", &weave_knob_names);
     submodule.def("schema", &weave_knob_schema);
     submodule.def("defaults", &weave_knob_defaults,

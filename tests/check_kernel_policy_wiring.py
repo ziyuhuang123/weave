@@ -8,7 +8,7 @@ shape).  EP16 now sets ``weave_scatter_dual = dual`` directly and removes the
 unused runtime policy plumbing.
 
 This host-only check ensures none of the removed policy headers, globals, or
-CTA-0 publication helpers are reintroduced into ``deep_gemm/include/deep_gemm/impls/amd``.
+CTA-0 publication helpers are reintroduced into ``weave_moe/include/deep_gemm/impls/amd``.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-AMD = ROOT / "deep_gemm/include/deep_gemm/impls/amd"
+AMD = ROOT / "weave_moe/include/deep_gemm/impls/amd"
 BODY = AMD / "megamoe_amd.hip"
 
 FORBIDDEN_TOKENS = (

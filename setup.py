@@ -2,221 +2,376 @@ import ast
 import os
 import re
 import shutil
-import setuptools
 import subprocess
 import sys
-import torch
-import platform
-import urllib
-import urllib.error
-import urllib.request
-from setuptools import find_packages
-from setuptools.command.build_py import build_py
-from packaging.version import parse
+import tempfile
 from pathlib import Path
-from torch.utils.cpp_extension import CUDAExtension, CUDA_HOME
-from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
-from scripts.generate_pyi import generate_pyi_file
 
+import setuptools
+from setuptools import find_packages
+from setuptools.command.build_ext import build_ext
+from setuptools.command.build_py import build_py
+from setuptools.command.sdist import sdist as _sdist
 
-DG_SKIP_CUDA_BUILD = int(os.getenv('DG_SKIP_CUDA_BUILD', '0')) == 1
-DG_FORCE_BUILD = int(os.getenv('DG_FORCE_BUILD', '0')) == 1
-DG_USE_LOCAL_VERSION = int(os.getenv('DG_USE_LOCAL_VERSION', '1')) == 1
-
-# Compiler flags
-cxx_flags = ['-std=c++20', '-O3', '-fPIC', '-Wno-psabi', '-Wno-deprecated-declarations',
-             f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}']
-
-# Sources
 current_dir = os.path.dirname(os.path.realpath(__file__))
-sources = ['csrc/python_api.cpp']
-build_include_dirs = [
-    f'{CUDA_HOME}/include',
-    f'{CUDA_HOME}/include/cccl',
-    'deep_gemm/include',
-    'third-party/deep_jit/include',
-    'third-party/cutlass/include',
-]
-build_libraries = ['cudart']
-build_library_dirs = [f'{CUDA_HOME}/lib64']
+
+WEAVE_SKIP_CUDA_BUILD = (
+    os.getenv("WEAVE_SKIP_CUDA_BUILD", os.getenv("DG_SKIP_CUDA_BUILD", "0")).strip().lower()
+    in ("1", "true", "yes")
+)
+WEAVE_TARGET = os.getenv("WEAVE_TARGET", "auto").strip().lower()
+WEAVE_USE_LOCAL_VERSION = os.getenv("WEAVE_USE_LOCAL_VERSION", "0").strip().lower() in ("1", "true", "yes")
+
 third_party_include_dirs = [
-    'third-party/cutlass/include/cute',
-    'third-party/cutlass/include/cutlass',
+    "third-party/cutlass/include/cute",
+    "third-party/cutlass/include/cutlass",
 ]
 
-# Release
-base_wheel_url = 'https://github.com/DeepSeek-AI/DeepGEMM/releases/download/{tag_name}/{wheel_name}'
 
-
-def get_package_version():
-    with open(Path(current_dir) / 'deep_gemm' / '__init__.py', 'r') as f:
-        version_match = re.search(r'^__version__\s*=\s*(.*)$', f.read(), re.MULTILINE)
+def get_package_version() -> str:
+    version_file = Path(current_dir) / "weave_moe" / "__version__.py"
+    version_match = re.search(
+        r"^__version__\s*=\s*(.*)$",
+        version_file.read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    if version_match is None:
+        raise RuntimeError(f"Could not find __version__ in {version_file}")
     public_version = ast.literal_eval(version_match.group(1))
 
-    revision = ''
-    if DG_USE_LOCAL_VERSION:
-        # noinspection PyBroadException
-        try:
-            status_cmd = ['git', 'status', '--porcelain']
-            status_output = subprocess.check_output(status_cmd).decode('ascii').strip()
-            if status_output:
-                print(f'Warning: Git working directory is not clean. Uncommitted changes:\n{status_output}')
-                assert False, 'Git working directory is not clean'
-
-            cmd = ['git', 'rev-parse', '--short', 'HEAD']
-            revision = '+' + subprocess.check_output(cmd).decode('ascii').rstrip()
-        except Exception:
-            revision = '+local'
-    return f'{public_version}{revision}'
+    if not WEAVE_USE_LOCAL_VERSION:
+        return str(public_version)
+    try:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=current_dir,
+            stderr=subprocess.DEVNULL,
+        ).decode("ascii").strip()
+        return f"{public_version}+git{sha}"
+    except Exception:
+        return f"{public_version}+local"
 
 
-def get_platform():
-    if sys.platform.startswith('linux'):
-        return f'linux_{platform.uname().machine}'
-    else:
-        raise ValueError('Unsupported platform: {}'.format(sys.platform))
+def _torch_flavour():
+    try:
+        import torch
+    except Exception:
+        return None
+    if getattr(getattr(torch, "version", None), "hip", None):
+        return "rocm"
+    if getattr(getattr(torch, "version", None), "cuda", None):
+        return "cuda"
+    return "cpu"
 
 
-def get_wheel_url():
-    torch_version = parse(torch.__version__)
-    torch_version = f'{torch_version.major}.{torch_version.minor}'
-    python_version = f'cp{sys.version_info.major}{sys.version_info.minor}'
-    platform_name = get_platform()
-    deep_gemm_version = get_package_version()
-    cxx11_abi = int(torch._C._GLIBCXX_USE_CXX11_ABI)
+def _has_headers(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    return any(p.is_file() for p in directory.rglob("*"))
 
-    # Determine the version numbers that will be used to determine the correct wheel
-    # We're using the CUDA version used to build torch, not the one currently installed
-    cuda_version = parse(torch.version.cuda)
-    cuda_version = f'{cuda_version.major}'
 
-    # Determine wheel URL based on CUDA version, torch version, python version and OS
-    wheel_filename = f'deep_gemm-{deep_gemm_version}+cu{cuda_version}-torch{torch_version}-cxx11abi{cxx11_abi}-{python_version}-{platform_name}.whl'
-    wheel_url = base_wheel_url.format(tag_name=f'v{deep_gemm_version}', wheel_name=wheel_filename)
-    return wheel_url, wheel_filename
+def _require_submodules_for_cuda(context: str, *, allow_vendored: bool = False) -> None:
+    missing = []
+    for rel in third_party_include_dirs:
+        src_dir = Path(current_dir) / rel
+        alt_dir = Path(current_dir) / "weave_moe" / "include" / src_dir.name
+        if _has_headers(src_dir):
+            continue
+        if allow_vendored and _has_headers(alt_dir):
+            continue
+        missing.append(rel)
+    deep_jit_inc = Path(current_dir) / "third-party" / "deep_jit" / "include"
+    if not _has_headers(deep_jit_inc):
+        missing.append("third-party/deep_jit/include")
+    if not allow_vendored:
+        cutlass_lic = Path(current_dir) / "third-party" / "cutlass" / "LICENSE.txt"
+        if not cutlass_lic.is_file():
+            missing.append("third-party/cutlass/LICENSE.txt")
+    if missing:
+        raise RuntimeError(
+            f"weave-moe ({context}): required third-party headers are missing or empty: "
+            f"{', '.join(missing)}. Run `git submodule update --init --recursive` before building."
+        )
+
+
+def _should_build_cuda_ext() -> bool:
+    if WEAVE_SKIP_CUDA_BUILD or WEAVE_TARGET in ("rocm", "cpu", "none"):
+        return False
+    return _torch_flavour() == "cuda"
+
+
+def _is_binary_build_cmd() -> bool:
+    return any(
+        c in sys.argv
+        for c in ("bdist_wheel", "build_ext", "build", "install", "develop", "editable_wheel")
+    )
 
 
 def get_ext_modules():
-    if DG_SKIP_CUDA_BUILD:
+    if not _is_binary_build_cmd():
+        return []
+    if not _should_build_cuda_ext():
+        # A CUDA wheel silently built without torch (e.g. `python -m build` with
+        # default PEP 517 isolation) ships no `weave_moe._C` and only fails at
+        # runtime, so refuse it unless the caller explicitly opted out.
+        if not WEAVE_SKIP_CUDA_BUILD and WEAVE_TARGET == "auto" and _torch_flavour() in (None, "cpu"):
+            raise RuntimeError(
+                "weave-moe: cannot build the CUDA extension because PyTorch (CUDA build) is not "
+                "importable in the build environment. Install torch first and build without PEP 517 "
+                "isolation: `pip install --no-build-isolation .` or `python -m build --no-isolation`. "
+                "For a pure-Python CPU/ROCm wheel set WEAVE_SKIP_CUDA_BUILD=1 or WEAVE_TARGET=rocm."
+            )
         return []
 
-    return [CUDAExtension(name='deep_gemm._C',
-                          sources=sources,
-                          include_dirs=build_include_dirs,
-                          libraries=build_libraries,
-                          library_dirs=build_library_dirs,
-                          extra_compile_args=cxx_flags)]
+    import torch
+    from torch.utils.cpp_extension import CUDAExtension, CUDA_HOME
+
+    if not CUDA_HOME:
+        raise RuntimeError(
+            "CUDA_HOME is not set and nvcc was not found; set CUDA_HOME or WEAVE_SKIP_CUDA_BUILD=1"
+        )
+    _require_submodules_for_cuda("CUDA extension build", allow_vendored=True)
+
+    cxx_flags = [
+        "-std=c++20",
+        "-O3",
+        "-fPIC",
+        "-Wno-psabi",
+        "-Wno-deprecated-declarations",
+        f"-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}",
+        "-idirafter",
+        os.path.join(current_dir, "csrc", "compat"),
+    ]
+    build_include_dirs = [
+        f"{CUDA_HOME}/include",
+        f"{CUDA_HOME}/include/cccl",
+        "weave_moe/include",
+        "third-party/deep_jit/include",
+        "third-party/cutlass/include",
+    ]
+    link_flags = []
+    if sys.platform.startswith("linux"):
+        # Bind weave's own C++ symbols locally and hide them from the global
+        # scope: a framework may load a second DeepGEMM build in the same
+        # process, and interposed symbols make the two runtimes share state.
+        link_flags += [
+            "-Wl,-Bsymbolic",
+            f"-Wl,--version-script={os.path.join(current_dir, 'csrc', 'weave_moe.map')}",
+        ]
+    return [
+        CUDAExtension(
+            name="weave_moe._C",
+            sources=["csrc/python_api.cpp", "csrc/apis/mega_moe_v2.cpp", "csrc/v2/python_api_v2.cpp"],
+            include_dirs=build_include_dirs,
+            libraries=["cudart"],
+            library_dirs=[f"{CUDA_HOME}/lib64"],
+            extra_compile_args=cxx_flags,
+            extra_link_args=link_flags,
+        )
+    ]
+
+
+def _copy_tree_overwrite(src: Path, dst: Path) -> None:
+    if not src.exists():
+        return
+    if dst.exists() or dst.is_symlink():
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        else:
+            shutil.rmtree(dst)
+    shutil.copytree(
+        src,
+        dst,
+        symlinks=False,
+        ignore=shutil.ignore_patterns(
+            "__pycache__", "*.pyc", "*.pyo", "*.o", "*.so", "*.co", "*.cubin", "*.tmp", "compiler_work"
+        ),
+    )
+
+
+class CustomSdist(_sdist):
+    def run(self):
+        _require_submodules_for_cuda("sdist", allow_vendored=False)
+        super().run()
+
+
+def _compiler_supports_std_format(cxx: str) -> bool:
+    if not cxx:
+        return False
+    try:
+        proc = subprocess.run(
+            [cxx, "-std=c++20", "-x", "c++", "-fsyntax-only", "-"],
+            input="#include <format>\nauto f(){return std::format(\"{}\", 1);}\n",
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _select_preferred_cxx() -> str:
+    """Prefer a host C++20 compiler with native <format> (e.g. gcc-toolset-13) if available."""
+    if not sys.platform.startswith("linux"):
+        return ""
+    explicit = os.environ.get("CXX", "").strip()
+    if explicit:
+        return ""
+    default_cxx = shutil.which("g++") or shutil.which("c++") or ""
+    if default_cxx and _compiler_supports_std_format(default_cxx):
+        return ""
+    candidates = [
+        "/opt/rh/gcc-toolset-15/root/usr/bin/g++",
+        "/opt/rh/gcc-toolset-14/root/usr/bin/g++",
+        "/opt/rh/gcc-toolset-13/root/usr/bin/g++",
+        shutil.which("g++-15") or "",
+        shutil.which("g++-14") or "",
+        shutil.which("g++-13") or "",
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            if _compiler_supports_std_format(cand):
+                return cand
+    return ""
+
+
+class CustomBuildExt(build_ext):
+    def build_extensions(self):
+        preferred_cxx = _select_preferred_cxx()
+        if preferred_cxx:
+            cc = str(Path(preferred_cxx).with_name(Path(preferred_cxx).name.replace("g++", "gcc")))
+            if not os.path.isfile(cc):
+                cc = preferred_cxx
+            for attr in (
+                "compiler_so",
+                "compiler_cxx",
+                "compiler_so_cxx",
+                "linker_so",
+                "linker_so_cxx",
+                "linker_exe_cxx",
+            ):
+                cur = getattr(self.compiler, attr, None)
+                if isinstance(cur, list) and cur:
+                    self.compiler.set_executable(attr, [preferred_cxx, *cur[1:]])
+            cur_c = getattr(self.compiler, "compiler", None)
+            if isinstance(cur_c, list) and cur_c:
+                self.compiler.set_executable("compiler", [cc, *cur_c[1:]])
+        super().build_extensions()
 
 
 class CustomBuildPy(build_py):
     def run(self):
-        # First, prepare the include directories
-        self.prepare_includes()
-
-        # Second, make clusters' cache setting default into `envs.py`
-        self.generate_default_envs()
-
-        # Third, generate and copy .pyi file to build root directory
-        self.generate_pyi_file()
-
-        # Fourth, copy csrc and docs into the wheel for agent-side error lookup
-        self.prepare_agent_files()
-
-        # Finally, run the regular build
         build_py.run(self)
-
-    def prepare_agent_files(self):
-        # Copy csrc and docs into the wheel for agent-side error lookup
-        package_dir = os.path.join(self.build_lib, 'deep_gemm')
-        for name in ('csrc', 'docs'):
-            dst = os.path.join(package_dir, name)
-            shutil.rmtree(dst, ignore_errors=True)
-            shutil.copytree(os.path.join(current_dir, name), dst)
-
-    def generate_pyi_file(self):
-        generate_pyi_file(name='_C', root='./csrc', output_dir='./stubs')
-        pyi_source = os.path.join(current_dir, 'stubs', '_C.pyi')
-        pyi_target = os.path.join(self.build_lib, 'deep_gemm', '_C.pyi')
-
-        if os.path.exists(pyi_source):
-            print(f"Copying .pyi file from {pyi_source} to {pyi_target}")
-            os.makedirs(os.path.dirname(pyi_target), exist_ok=True)
-            shutil.copy2(pyi_source, pyi_target)
-        else:
-            print(f"Warning: .pyi file not found at {pyi_source}")
-
-    def generate_default_envs(self):
-        code = '# Pre-installed environment variables\n'
-        code += 'persistent_envs = dict()\n'
-        for name in ('DG_JIT_CACHE_DIR', 'DG_JIT_PRINT_COMPILER_COMMAND', 'DG_JIT_CPP_STANDARD'):
-            code += f"persistent_envs['{name}'] = '{os.environ[name]}'\n" if name in os.environ else ''
-
-        with open(os.path.join(self.build_lib, 'deep_gemm', 'envs.py'), 'w') as f:
-            f.write(code)
+        self.prepare_includes()
+        self.prepare_hwprobe_sources()
+        self.prepare_bundled_profiles()
+        self.generate_default_envs()
+        self.generate_pyi_file()
+        self.prepare_agent_files()
+        self.prepare_licenses()
 
     def prepare_includes(self):
-        # Create temporary build directory instead of modifying package directory
-        build_include_dir = os.path.join(self.build_lib, 'deep_gemm/include')
-        os.makedirs(build_include_dir, exist_ok=True)
+        build_include_dir = Path(self.build_lib) / "weave_moe" / "include"
+        build_include_dir.mkdir(parents=True, exist_ok=True)
 
-        # Copy third-party includes to the build directory
-        for d in third_party_include_dirs:
-            dirname = d.split('/')[-1]
-            src_dir = os.path.join(current_dir, d)
-            dst_dir = os.path.join(build_include_dir, dirname)
+        # Ensure every nested JIT / HIP / runtime header and source under weave_moe/include/deep_gemm is copied
+        src_dg_inc = Path(current_dir) / "weave_moe" / "include" / "deep_gemm"
+        _copy_tree_overwrite(src_dg_inc, build_include_dir / "deep_gemm")
 
-            # Remove existing directory if it exists
-            if os.path.exists(dst_dir):
-                shutil.rmtree(dst_dir)
+        # Bundle CUTLASS / CuTe headers (only include/{cute,cutlass}, never proprietary subtrees)
+        if _should_build_cuda_ext():
+            _require_submodules_for_cuda("CUDA wheel build", allow_vendored=True)
+        for rel in third_party_include_dirs:
+            src_dir = Path(current_dir) / rel
+            if _has_headers(src_dir):
+                _copy_tree_overwrite(src_dir, build_include_dir / src_dir.name)
+            else:
+                # Fallback: already vendored/linked inside weave_moe/include
+                alt_dir = Path(current_dir) / "weave_moe" / "include" / src_dir.name
+                if _has_headers(alt_dir):
+                    _copy_tree_overwrite(alt_dir, build_include_dir / src_dir.name)
 
-            # Copy the directory
-            shutil.copytree(src_dir, dst_dir)
+    def prepare_hwprobe_sources(self):
+        src_hw = Path(current_dir) / "weave_moe" / "mega" / "hwprobe"
+        dst_hw = Path(self.build_lib) / "weave_moe" / "mega" / "hwprobe"
+        _copy_tree_overwrite(src_hw, dst_hw)
 
+    def prepare_bundled_profiles(self):
+        src_prof = Path(current_dir) / "weave_moe" / "mega" / "profiles"
+        dst_prof = Path(self.build_lib) / "weave_moe" / "mega" / "profiles"
+        _copy_tree_overwrite(src_prof, dst_prof)
 
-class CachedWheelsCommand(_bdist_wheel):
-    def run(self):
-        if DG_FORCE_BUILD or DG_USE_LOCAL_VERSION:
-            return super().run()
+    def prepare_agent_files(self):
+        package_dir = Path(self.build_lib) / "weave_moe"
+        src_csrc = Path(current_dir) / "csrc"
+        if src_csrc.is_dir():
+            _copy_tree_overwrite(src_csrc, package_dir / "csrc")
 
-        wheel_url, wheel_filename = get_wheel_url()
-        print(f'Try to download wheel from URL: {wheel_url}')
-        # noinspection PyBroadException
+    def prepare_licenses(self):
+        notice = Path(current_dir) / "NOTICE"
+        if notice.is_file():
+            shutil.copy2(notice, Path(self.build_lib) / "weave_moe" / "THIRD_PARTY_LICENSES")
+        cutlass_license = Path(current_dir) / "third-party" / "cutlass" / "LICENSE.txt"
+        if cutlass_license.is_file():
+            target = Path(self.build_lib) / "weave_moe" / "include" / "cutlass" / "LICENSE.txt"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cutlass_license, target)
+
+    def generate_pyi_file(self):
         try:
-            with urllib.request.urlopen(wheel_url, timeout=1) as response:
-                with open(wheel_filename, 'wb') as out_file:
-                    data = response.read()
-                    out_file.write(data)
+            # PEP 517 backends do not put the source tree on sys.path, so `scripts`
+            # is only importable after inserting it explicitly (sdist builds).
+            if current_dir not in sys.path:
+                sys.path.insert(0, current_dir)
+            from scripts.generate_pyi import generate_pyi_file
+            csrc_root = Path(current_dir) / "csrc"
+            with tempfile.TemporaryDirectory() as tmp_stubs:
+                generate_pyi_file(name="_C", root=str(csrc_root), output_dir=tmp_stubs)
+                pyi_source = Path(tmp_stubs) / "_C.pyi"
+                pyi_target = Path(self.build_lib) / "weave_moe" / "_C.pyi"
+                if pyi_source.is_file():
+                    pyi_target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(pyi_source, pyi_target)
+        except Exception as exc:
+            print(f"Warning: skipping _C.pyi generation ({exc})")
 
-            # Make the archive
-            if not os.path.exists(self.dist_dir):
-                os.makedirs(self.dist_dir)
-            impl_tag, abi_tag, plat_tag = self.get_tag()
-            archive_basename = f'{self.wheel_dist_name}-{impl_tag}-{abi_tag}-{plat_tag}'
-            wheel_path = os.path.join(self.dist_dir, archive_basename + '.whl')
-            os.rename(wheel_filename, wheel_path)
-        except (urllib.error.HTTPError, urllib.error.URLError):
-            print('Precompiled wheel not found. Building from source...')
-            # If the wheel could not be downloaded, build from source
-            super().run()
+    def generate_default_envs(self):
+        code = "# Pre-installed environment variables\npersistent_envs = dict()\n"
+        for name in ("WEAVE_JIT_CACHE_DIR", "WEAVE_JIT_PRINT_COMPILER_COMMAND", "WEAVE_JIT_CPP_STANDARD"):
+            if name in os.environ:
+                code += f"persistent_envs[{name!r}] = {os.environ[name]!r}\n"
+        target = Path(self.build_lib) / "weave_moe" / "envs.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(code, encoding="utf-8")
 
 
-if __name__ == '__main__':
-    # noinspection PyTypeChecker
+if __name__ == "__main__":
     setuptools.setup(
-        name='deep_gemm',
+        name="weave-moe",
         version=get_package_version(),
-        packages=find_packages('.'),
+        packages=find_packages(include=["weave_moe", "weave_moe.*"]),
         package_data={
-            'deep_gemm': [
-                'include/deep_gemm/**/*',
-                'include/cute/**/*',
-                'include/cutlass/**/*',
+            "weave_moe": [
+                "include/deep_gemm/**/*",
+                "include/cute/**/*",
+                "include/cutlass/**/*",
+                "mega/hwprobe/*.cu",
+                "mega/hwprobe/*.hip",
+                "mega/profiles/*.json",
+                "THIRD_PARTY_LICENSES",
+                "_C.pyi",
             ]
         },
+        include_package_data=True,
         ext_modules=get_ext_modules(),
-        zip_safe=False,
-        cmdclass={
-            'build_py': CustomBuildPy,
-            'bdist_wheel': CachedWheelsCommand,
+        entry_points={
+            "console_scripts": [
+                "weave-moe=weave_moe.cli:main",
+                "weave-hwprobe=weave_moe.costmodel.hwprobe:main",
+                "weave-calibrate=weave_moe.costmodel.calibrate:main",
+            ]
         },
+        zip_safe=False,
+        cmdclass={"build_py": CustomBuildPy, "build_ext": CustomBuildExt, "sdist": CustomSdist},
     )

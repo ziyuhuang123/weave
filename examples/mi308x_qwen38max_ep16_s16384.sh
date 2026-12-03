@@ -9,11 +9,12 @@ SRC_ROOT="${WEAVE_UNIFIED_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 RUN_ROOT="${WEAVE_RUN_ROOT:-$HOME/weave_example_runs/mi308x_ep16_s16384}"
 PROFILE_LEVEL="${PROFILE_LEVEL:-2}"
 
-WEAVE_AITER_SITE="${WEAVE_AITER_SITE:-/opt/conda/envs/python3.10.13/lib/python3.10/site-packages/aiter_meta}"
-WEAVE_PY_SITE="${WEAVE_PY_SITE:-/opt/conda/envs/python3.10.13/lib/python3.10/site-packages}"
-WEAVE_CLANG="${WEAVE_CLANG:-/opt/rocm-7.2.0/lib/llvm/bin/clang}"
-WEAVE_LLD="${WEAVE_LLD:-/opt/rocm-7.2.0/lib/llvm/bin/ld.lld}"
-WEAVE_PY="${WEAVE_PY:-/opt/conda/envs/python3.10.13/bin/python}"
+ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
+WEAVE_PY="${WEAVE_PY:-$(command -v python3 || command -v python)}"
+WEAVE_PY_SITE="${WEAVE_PY_SITE:-$("$WEAVE_PY" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')}"
+WEAVE_AITER_SITE="${WEAVE_AITER_SITE:-$WEAVE_PY_SITE/aiter_meta}"
+WEAVE_CLANG="${WEAVE_CLANG:-$ROCM_PATH/lib/llvm/bin/clang}"
+WEAVE_LLD="${WEAVE_LLD:-$ROCM_PATH/lib/llvm/bin/ld.lld}"
 WEAVE_TORCHRUN="${WEAVE_TORCHRUN:-torchrun}"
 
 fail() {
@@ -22,7 +23,7 @@ fail() {
 }
 
 [[ -d "$SRC_ROOT" ]] || fail "WEAVE_UNIFIED_ROOT is not a directory: $SRC_ROOT"
-[[ -f "$SRC_ROOT/deep_gemm/include/deep_gemm/impls/amd/ep16/build_port.py" ]] || fail "missing EP16 build helper under $SRC_ROOT"
+[[ -f "$SRC_ROOT/weave_moe/include/deep_gemm/impls/amd/ep16/build_port.py" ]] || fail "missing EP16 build helper under $SRC_ROOT"
 : "${WEAVE_EP16_PKG:?Set WEAVE_EP16_PKG to the package root}"
 : "${WEAVE_EP16_HOST_LIBS:?Set WEAVE_EP16_HOST_LIBS to the host .so directory}"
 : "${WEAVE_EP16_ROUTE_MANIFEST:?Set WEAVE_EP16_ROUTE_MANIFEST to the route manifest}"
@@ -39,9 +40,9 @@ fi
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OVERLAY="$RUN_ROOT/overlay-$STAMP"
-mkdir -p "$OVERLAY/deep_gemm" "$RUN_ROOT/tmp" "$RUN_ROOT/cache/hip" "$RUN_ROOT/cache/comgr" "$RUN_ROOT/results" "$RUN_ROOT/live_arms"
-cp -a "$SRC_ROOT/deep_gemm/include" "$OVERLAY/deep_gemm/include"
-EP16_DIR="$OVERLAY/deep_gemm/include/deep_gemm/impls/amd/ep16"
+mkdir -p "$OVERLAY/weave_moe" "$RUN_ROOT/tmp" "$RUN_ROOT/cache/hip" "$RUN_ROOT/cache/comgr" "$RUN_ROOT/results" "$RUN_ROOT/live_arms"
+cp -a "$SRC_ROOT/weave_moe/include" "$OVERLAY/weave_moe/include"
+EP16_DIR="$OVERLAY/weave_moe/include/deep_gemm/impls/amd/ep16"
 
 export TMPDIR="$RUN_ROOT/tmp" TMP="$RUN_ROOT/tmp" TEMP="$RUN_ROOT/tmp"
 export HIP_CACHE_DIR="$RUN_ROOT/cache/hip" AMD_COMGR_CACHE_DIR="$RUN_ROOT/cache/comgr"
@@ -77,7 +78,7 @@ export PYTHONPATH="$EP16_PY_BASE:$WEAVE_EP16_PKG:${PYTHONPATH:-}"
     --node-rank "$NODE_RANK" \
     --master-addr "$MASTER_ADDR" \
     --master-port "$MASTER_PORT" \
-    "$SRC_ROOT/deep_gemm/include/deep_gemm/impls/amd/ep16/host/run_turbo512_vs_rccl.py" \
+    "$SRC_ROOT/weave_moe/include/deep_gemm/impls/amd/ep16/host/run_turbo512_vs_rccl.py" \
     --model qwen38max \
     --s-values 16384 \
     --route-manifest "$WEAVE_EP16_ROUTE_MANIFEST" \

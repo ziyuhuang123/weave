@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for the unified WEAVE_PRECISION_MODE resolution (host-only).
 
-Exercises deep_gemm/mega/precision.py without torch or the compiled _C
+Exercises weave_moe/mega/precision.py without torch or the compiled _C
 extension: spellings / aliases, environment precedence, the SM10x / SM90
 hardware support matrix, SymmBuffer layout selection (including the legacy
 fp8xfp8 FP8-weight buffer), weave_mega_moe backend resolution and the
@@ -14,7 +14,7 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-MODULE_PATH = ROOT / "deep_gemm" / "mega" / "precision.py"
+MODULE_PATH = ROOT / "weave_moe" / "mega" / "precision.py"
 
 spec = importlib.util.spec_from_file_location("weave_precision", MODULE_PATH)
 precision = importlib.util.module_from_spec(spec)
@@ -24,6 +24,7 @@ spec.loader.exec_module(precision)
 SM100 = precision.GpuArch("sm10x", "sm_100")
 SM103 = precision.GpuArch("sm10x", "sm_103")
 SM90 = precision.GpuArch("sm90", "sm_90")
+CDNA3 = precision.GpuArch("cdna3", "gfx942")
 
 FAILURES = []
 
@@ -132,6 +133,13 @@ def test_sm90_support():
     precision.check_precision_supported("fp8xfp8", SM90, "test")
     for name in ("fp8xfp4", "fp4xfp4", "bf16"):
         expect_value_error(lambda name=name: precision.check_precision_supported(name, SM90, "test"))
+
+
+def test_cdna3_support():
+    precision.check_precision_supported("fp8xfp8", CDNA3, "test")
+    for name in ("fp8xfp4", "fp4xfp4", "bf16"):
+        expect_value_error(lambda name=name: precision.check_precision_supported(name, CDNA3, "test"))
+    assert precision.resolve_weave_precision("fp8", None, "fp8xfp8", CDNA3, {}) == "fp8xfp8"
 
 
 def test_unknown_arch_is_not_validated():

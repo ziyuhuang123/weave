@@ -1,8 +1,8 @@
 import torch
 
-import deep_gemm
+import weave_moe
 
-from deep_gemm.utils import align, per_token_cast_to_fp8
+from weave_moe.utils import align, per_token_cast_to_fp8
 
 
 _BASELINE_IMPORT_ERROR = None
@@ -28,7 +28,7 @@ try:
         gemm_out = torch.empty(
             (*output_shape, fn.size(0)), dtype=torch.float32, device=x.device)
         sqr_sum = torch.empty(output_shape, dtype=torch.float32, device=x.device)
-        deep_gemm.tf32_hc_prenorm_gemm(
+        weave_moe.tf32_hc_prenorm_gemm(
             x_flat, fn, gemm_out, sqr_sum, num_splits=num_splits)
         return gemm_out.unsqueeze(2), sqr_sum.unsqueeze(2)
 

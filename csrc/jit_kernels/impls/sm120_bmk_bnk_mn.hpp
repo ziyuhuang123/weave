@@ -98,7 +98,7 @@ static void sm120_bmn_bnk_mn_gemm(const torch::Tensor &a,
     }
     DG_HOST_ASSERT(num_stages > 0);
 
-    if (deep_jit::get_env<int>("DG_JIT_DEBUG", 0)) {
+    if (deep_jit::get_env<int>("WEAVE_JIT_DEBUG", 0)) {
         printf("SM120 bmk_bnk_mn: S: %d, M: %d, N: %d, K: %d -> "
                "split_factor: %d, stages: %d, shared memory: %d\n",
                s, m, n, k, split_factor, num_stages, smem_size);

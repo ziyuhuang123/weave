@@ -27,7 +27,7 @@ import time
 # memrealtime sampler .so files are expected under <root>/tools_pmc unless
 # PMC_SO / MR_SO override them.
 W = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EP8 = os.environ.get("FI_EP8_DIR", W + "/deep_gemm/include/deep_gemm/impls/amd/ep8")
+EP8 = os.environ.get("FI_EP8_DIR", W + "/weave_moe/include/deep_gemm/impls/amd/ep8")
 DUMP_DIR = os.environ["FI_DUMP_DIR"]
 CAP = int(os.environ.get("FI_CAP", "8192"))
 WPC = int(os.environ.get("FI_WARPS_PER_CTA", "8"))

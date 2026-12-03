@@ -2,8 +2,8 @@ import pytest
 import random
 import torch
 
-import deep_gemm
-from deep_gemm.testing import get_arch_major, test_filter
+import weave_moe
+from weave_moe.testing import get_arch_major, test_filter
 
 
 EXPRESSIONS = ('bhr,hdr->bhd', 'bhd,hdr->bhr')
@@ -40,7 +40,7 @@ def exercise_sm120_bf16_einsum(expr, shape, layouts, graph=False, pdl=False, det
     d, dstorage, dguard = einsum_storage(torch.zeros((m, h, n), dtype=torch.bfloat16, device='cuda'), layouts[2])
 
     def run():
-        deep_gemm.einsum(expr, a, b, d)
+        weave_moe.einsum(expr, a, b, d)
 
     def check():
         expected = torch.einsum(expr, av.float(), bv.float())
@@ -54,10 +54,10 @@ def exercise_sm120_bf16_einsum(expr, shape, layouts, graph=False, pdl=False, det
         torch.testing.assert_close(a.cpu(), av, rtol=0, atol=0)
         torch.testing.assert_close(b.cpu(), bv, rtol=0, atol=0)
 
-    old_pdl = deep_gemm.get_pdl()
+    old_pdl = weave_moe.get_pdl()
     try:
-        deep_gemm.use_deterministic_algorithms(deterministic)
-        deep_gemm.set_pdl(pdl)
+        weave_moe.use_deterministic_algorithms(deterministic)
+        weave_moe.set_pdl(pdl)
         for _ in range(3):
             d.fill_(float('nan'))
             run()
@@ -83,8 +83,8 @@ def exercise_sm120_bf16_einsum(expr, shape, layouts, graph=False, pdl=False, det
                 torch.cuda.synchronize()
                 check()
     finally:
-        deep_gemm.set_pdl(old_pdl)
-        deep_gemm.use_deterministic_algorithms(False)
+        weave_moe.set_pdl(old_pdl)
+        weave_moe.use_deterministic_algorithms(False)
     print(f' > Native SM120 BF16 einsum fixture: {expr=}, {shape=}, {layouts=}, {graph=}, {pdl=}, {deterministic=}')
 
 
@@ -134,7 +134,7 @@ def test_sm120_bf16_einsum_c_rejection(expr):
     for same in (False, True):
         c = d if same else torch.zeros_like(d)
         with pytest.raises(RuntimeError, match='not c.has_value'):
-            deep_gemm.einsum(expr, a, b, d, c=c)
+            weave_moe.einsum(expr, a, b, d, c=c)
         assert (d == 19).all()
 
 
@@ -149,7 +149,7 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     for expr in EXPRESSIONS:
         test_sm120_bf16_einsum_native_layouts(expr=expr)

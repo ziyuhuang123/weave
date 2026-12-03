@@ -4,8 +4,8 @@ import pytest
 import random
 import torch
 
-import deep_gemm
-from deep_gemm.testing import calc_diff, get_arch_major, test_filter
+import weave_moe
+from weave_moe.testing import calc_diff, get_arch_major, test_filter
 from sm120_test_storage import native_matrix
 from sm120_exercise import (
     exercise_sm120_dense_fp8_fp4,
@@ -54,7 +54,7 @@ def test_sm120_hc_prenorm_contract(m, n):
                 s, ss, so = guarded_compact(torch.zeros(s_shape))
                 d.fill_(float('nan'))
                 s.fill_(float('nan'))
-                deep_gemm.tf32_hc_prenorm_gemm(a, b, d, s, num_splits=splits)
+                weave_moe.tf32_hc_prenorm_gemm(a, b, d, s, num_splits=splits)
                 actual_d, actual_s = d.cpu().reshape(count, m, n), s.cpu().reshape(count, m)
                 for i, (start, end) in enumerate(split_k_ranges(k, count)):
                     ref_d = av[:, start:end].float() @ bv[:, start:end].T
@@ -88,7 +88,7 @@ def test_sm120_hc_strided_output(offset):
     b = native_matrix(bv, True, offset, tma=False)[0]
     d, storage = native_matrix(torch.zeros((m, n)), True, offset, extra=5, tma=False)
     sq, ss, so = guarded_compact(torch.zeros(m))
-    deep_gemm.tf32_hc_prenorm_gemm(a, b, d, sq)
+    weave_moe.tf32_hc_prenorm_gemm(a, b, d, sq)
     torch.testing.assert_close(d.cpu(), torch.full((m, n), 48.0), rtol=0, atol=0)
     torch.testing.assert_close(sq.cpu(), torch.full((m,), 192.0), rtol=0, atol=0)
     mask = torch.zeros_like(storage, dtype=torch.bool)
@@ -110,11 +110,11 @@ def test_sm120_hc_prenorm_graph(splits, pdl):
     count = splits or 1
     d, ds, do = guarded_compact(torch.zeros((m, n) if splits is None else (count, m, n)))
     s, ss, so = guarded_compact(torch.zeros((m,) if splits is None else (count, m)))
-    old_pdl = deep_gemm.get_pdl()
+    old_pdl = weave_moe.get_pdl()
     try:
-        deep_gemm.set_pdl(pdl)
+        weave_moe.set_pdl(pdl)
         def run():
-            deep_gemm.tf32_hc_prenorm_gemm(a, b, d, s, num_splits=splits)
+            weave_moe.tf32_hc_prenorm_gemm(a, b, d, s, num_splits=splits)
         for _ in range(3):
             run()
         stream = torch.cuda.Stream()
@@ -141,7 +141,7 @@ def test_sm120_hc_prenorm_graph(splits, pdl):
             check_compact_guards(ss, so)
         torch.testing.assert_close(b.cpu(), bv, rtol=0, atol=0)
     finally:
-        deep_gemm.set_pdl(old_pdl)
+        weave_moe.set_pdl(old_pdl)
 
 
 def fp8_operand(groups, rows, k, gran_mn, gran_k, phase):
@@ -157,7 +157,7 @@ def fp8_operand(groups, rows, k, gran_mn, gran_k, phase):
 @pytest.mark.parametrize('expr', ('bhr,hdr->bhd', 'bhd,hdr->bhr', 'bhd,bhr->hdr'))
 @pytest.mark.parametrize('dtype', (torch.bfloat16, torch.float32))
 def test_sm120_fp8_einsum_contract(expr, dtype):
-    old_pdl = deep_gemm.get_pdl()
+    old_pdl = weave_moe.get_pdl()
     try:
         for m, n, k in ((16, 64, 256), (32, 64, 256), (33, 64, 256), (1024, 512, 128)):
             for recipe in ((1, 128, 128), (128, 1, 32)):
@@ -187,7 +187,7 @@ def test_sm120_fp8_einsum_contract(expr, dtype):
                     storage_valid.as_strided(d.shape, d.stride(), d.storage_offset()).fill_(True)
                     c = d if c_mode == 'same' else (guarded_compact(cv)[0] if c_mode == 'different' else None)
                     def run():
-                        deep_gemm.fp8_einsum(expr, a, b, d, c=c, recipe=recipe)
+                        weave_moe.fp8_einsum(expr, a, b, d, c=c, recipe=recipe)
                     def check(scale=1.0):
                         expected = product * scale + (cv.float() if c_mode != 'none' else 0)
                         actual = d.cpu().float()
@@ -198,7 +198,7 @@ def test_sm120_fp8_einsum_contract(expr, dtype):
                         assert (storage[~storage_valid] == 19).all()
                         if c_mode == 'different':
                             torch.testing.assert_close(c.cpu(), cv, rtol=0, atol=0)
-                    deep_gemm.set_pdl(m == 33)
+                    weave_moe.set_pdl(m == 33)
                     for _ in range(3):
                         d.copy_(cv) if c_mode == 'same' else d.fill_(float('nan'))
                         run()
@@ -224,7 +224,7 @@ def test_sm120_fp8_einsum_contract(expr, dtype):
                         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
                     print(f' > SM120 FP8 einsum fixture: {expr=}, {dtype=}, {m=}, {recipe=}, {c_mode=}')
     finally:
-        deep_gemm.set_pdl(old_pdl)
+        weave_moe.set_pdl(old_pdl)
 
 
 @test_filter(lambda: get_arch_major() == 12)
@@ -239,7 +239,7 @@ def test_sm120_bf16_batch_reduction(dtype):
         c = d if dtype == torch.float32 else None
         for _ in range(3):
             d.copy_(initial) if c is not None else d.fill_(float('nan'))
-            deep_gemm.einsum('bmk,bnk->mn', a, b, d, c=c)
+            weave_moe.einsum('bmk,bnk->mn', a, b, d, c=c)
             expected = (av.float() @ bv.float().transpose(1, 2)).sum(0) + (initial.float() if c is not None else 0)
             actual = d.cpu().float()
             assert torch.isfinite(actual).all()
@@ -260,7 +260,7 @@ def test_sm120_bf16_batch_reduction_empty_graph(dtype):
         d, storage, offset = guarded_compact(torch.full((m, n), 0.25, dtype=dtype))
         c = d if dtype == torch.float32 else None
         def run():
-            deep_gemm.einsum('bmk,bnk->mn', a, b, d, c=c)
+            weave_moe.einsum('bmk,bnk->mn', a, b, d, c=c)
         for _ in range(3):
             run()
         stream = torch.cuda.Stream()
@@ -343,11 +343,11 @@ def test_sm120_dense_fp8_fp4_explicit_rejections():
     short8, short_sf, _ = sm120_dense_quantized(32, 130, False, 32, 0)
     short4, short_sf4, _ = sm120_dense_quantized(32, 130, True, 32, 0)
     cases.append(((short8.cuda(), short_sf.cuda()), (short4.cuda(), short_sf4.cuda()), dict(recipe=(1, 1, 32))))
-    block_sf = deep_gemm.get_mn_major_tma_aligned_packed_ue8m0_tensor(sf[:1].cuda())
+    block_sf = weave_moe.get_mn_major_tma_aligned_packed_ue8m0_tensor(sf[:1].cuda())
     cases.append(((a[0], block_sf), a, dict(recipe_a=(128, 32), recipe_b=(1, 32))))
     for aa, bb, kwargs in cases:
         try:
-            deep_gemm.fp8_fp4_gemm_nt(aa, bb, d, **kwargs)
+            weave_moe.fp8_fp4_gemm_nt(aa, bb, d, **kwargs)
         except RuntimeError as error:
             assert 'Assertion' in str(error) or 'assert' in str(error), str(error)
         else:
@@ -486,7 +486,7 @@ def test_sm120_quant_grouped_zero_m():
         d = torch.empty((0, 65), dtype=torch.bfloat16, device='cuda')
         for psum in (False, True):
             metadata = torch.zeros(3 if psum else 0, dtype=torch.int32, device='cuda')
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous((a, sa), (b, sb), d, metadata,
+            weave_moe.m_grouped_fp8_fp4_gemm_nt_contiguous((a, sa), (b, sb), d, metadata,
                                                          recipe=(1, 1, 128), use_psum_layout=psum,
                                                          ensure_zero_padding=True)
             assert d.numel() == 0
@@ -537,7 +537,7 @@ def test_sm120_k_grouped_fp4_unsupported_rejection():
     d = torch.full((1, 20, 36), 7, dtype=torch.bfloat16, device='cuda')
     metadata = torch.tensor([256], dtype=torch.int32, device='cuda')
     try:
-        deep_gemm.k_grouped_fp4_gemm_nt_contiguous((a, sa), (b, sb), d, [256], metadata)
+        weave_moe.k_grouped_fp4_gemm_nt_contiguous((a, sa), (b, sb), d, [256], metadata)
     except RuntimeError as error:
         assert 'SM120 K-grouped FP4 NT is not implemented' in str(error), str(error)
     else:
@@ -550,7 +550,7 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     for m in (0, 1, 127, 128, 129):
         for n in (8, 24, 128):

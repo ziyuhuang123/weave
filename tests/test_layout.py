@@ -1,7 +1,7 @@
 import torch
 import random
-from deep_gemm.testing import bench_kineto, count_bytes, get_arch_major
-from deep_gemm.utils import (
+from weave_moe.testing import bench_kineto, count_bytes, get_arch_major
+from weave_moe.utils import (
     align, ceil_div, ceil_to_ue8m0,
     per_token_cast_to_fp8, per_channel_cast_to_fp8,
     get_tma_aligned_size,

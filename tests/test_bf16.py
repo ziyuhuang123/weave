@@ -2,8 +2,8 @@ import numpy as np
 import random
 import torch
 
-import deep_gemm
-from deep_gemm.testing import (
+import weave_moe
+from weave_moe.testing import (
     bench_kineto,
     calc_diff, count_bytes
 )
@@ -24,7 +24,7 @@ def test_gemm() -> None:
     scores = []
     use_alpha_options = (False, True) if get_arch_major() == 10 else (False,)
     for kernel_type, _, m, n, k, major_a, major_b, accumulate, out_dtype in enumerate_normal(torch.bfloat16):
-        deep_gemm.use_deterministic_algorithms(True)
+        weave_moe.use_deterministic_algorithms(True)
         major_opt  = 'N' if major_a.is_k_major() else 'T'
         major_opt += 'T' if major_b.is_k_major() else 'N'
         out_opt    = 'FP32' if out_dtype == torch.float else 'BF16'
@@ -46,9 +46,9 @@ def test_gemm() -> None:
                                        f'{use_alpha=}, {alpha=}, {diff:.5f}, alias={test_alias}')
         a, b, c, d, ref_d = generate_normal(m, n, k, major_a, major_b, accumulate, out_dtype, kernel_type, use_bf16=True)
 
-        t = bench_kineto(lambda: deep_gemm.bf16_gemm_nt(a, b, d, c=c), 'bf16_gemm', suppress_kineto_output=True)
-        deep_gemm.use_deterministic_algorithms(False)
-        cublas_t, split_k_t = bench_kineto(lambda: deep_gemm.bf16_gemm_nt(a, b, d, c=c), ('nvjet', 'reduce'), suppress_kineto_output=True)
+        t = bench_kineto(lambda: weave_moe.bf16_gemm_nt(a, b, d, c=c), 'bf16_gemm', suppress_kineto_output=True)
+        weave_moe.use_deterministic_algorithms(False)
+        cublas_t, split_k_t = bench_kineto(lambda: weave_moe.bf16_gemm_nt(a, b, d, c=c), ('nvjet', 'reduce'), suppress_kineto_output=True)
         print(f' > Perf (m={m:6}, n={n:6}, k={k:6}, layout={major_opt}, {out_opt}, {acc_opt}): '
               f'{t * 1e6:7.1f} us | '
               f'{2 * m * n * k / t / 1e12:4.0f} TFLOPS | '
@@ -67,8 +67,8 @@ def test_m_grouped_gemm_contiguous() -> None:
         major_opt += 'T' if major_b.is_k_major() else 'N'
 
         # Select best alignment
-        alignment = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout()
-        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+        alignment = weave_moe.get_theoretical_mk_alignment_for_contiguous_layout()
+        weave_moe.set_mk_alignment_for_contiguous_layout(alignment)
 
         for test_alias in (False, True):
             m, a, b, grouped_layout, d, ref_d, valid_mask = generate_m_grouped_contiguous(num_groups, expected_m_per_group, n, k, major_a, major_b,
@@ -89,7 +89,7 @@ def test_m_grouped_gemm_contiguous() -> None:
 
         # noinspection PyShadowingNames
         def test_func():
-            deep_gemm.m_grouped_bf16_gemm_nt_contiguous(a, b, d, grouped_layout, use_psum_layout=use_psum_layout,
+            weave_moe.m_grouped_bf16_gemm_nt_contiguous(a, b, d, grouped_layout, use_psum_layout=use_psum_layout,
                                                         ensure_zero_padding=ensure_zero_padding)
 
         t = bench_kineto(test_func, 'bf16_gemm', suppress_kineto_output=True)
@@ -111,8 +111,8 @@ def test_m_grouped_gemm_masked() -> None:
         sum_ops, sum_bytes = 0, 0
 
         # Select best alignment
-        alignment = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout(int(expected_m_per_group * 1.2))
-        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+        alignment = weave_moe.get_theoretical_mk_alignment_for_contiguous_layout(int(expected_m_per_group * 1.2))
+        weave_moe.set_mk_alignment_for_contiguous_layout(alignment)
 
         for i in range(num_tests):
             a, b, grouped_layout, d, ref_d, valid_mask = generate_m_grouped_masked(
@@ -121,10 +121,10 @@ def test_m_grouped_gemm_masked() -> None:
 
             def test_func():
                 if use_psum_layout:
-                    deep_gemm.m_grouped_bf16_gemm_nt_contiguous(a, b, d, grouped_layout,
+                    weave_moe.m_grouped_bf16_gemm_nt_contiguous(a, b, d, grouped_layout,
                                                                 use_psum_layout=True, expected_m_for_psum_layout=expected_m_per_group)
                 else:
-                    deep_gemm.m_grouped_bf16_gemm_nt_masked(a, b, d, grouped_layout, expected_m_per_group)
+                    weave_moe.m_grouped_bf16_gemm_nt_masked(a, b, d, grouped_layout, expected_m_per_group)
 
             test_func()
             diff = calc_diff(d[valid_mask], ref_d[valid_mask])
@@ -164,7 +164,7 @@ def test_k_grouped_gemm_contiguous() -> None:
             host_ks_options = (host_ks_cpu, None, []) if use_psum_layout else (host_ks_cpu, )
             for test_host_ks_cpu in host_ks_options:
                 d.copy_(initial_d)
-                deep_gemm.k_grouped_bf16_gemm_tn_contiguous(
+                weave_moe.k_grouped_bf16_gemm_tn_contiguous(
                     a, b, d, test_host_ks_cpu, grouped_layout, c, use_psum_layout=use_psum_layout)
                 if accumulate:
                     diff = calc_diff(d, ref_d)
@@ -177,7 +177,7 @@ def test_k_grouped_gemm_contiguous() -> None:
                                   f'{out_dtype=}')
                     assert_direct_output_matches_fp32_accumulation(
                         d,
-                        lambda output, accumulator: deep_gemm.k_grouped_bf16_gemm_tn_contiguous(
+                        lambda output, accumulator: weave_moe.k_grouped_bf16_gemm_tn_contiguous(
                             a, b, output, test_host_ks_cpu, grouped_layout, accumulator,
                             use_psum_layout=use_psum_layout),
                         case_label)
@@ -190,7 +190,7 @@ def test_k_grouped_gemm_contiguous() -> None:
 
         # noinspection PyShadowingNames
         def test_func():
-            deep_gemm.k_grouped_bf16_gemm_tn_contiguous(a, b, d, host_ks_cpu, grouped_layout, c, use_psum_layout=use_psum_layout)
+            weave_moe.k_grouped_bf16_gemm_tn_contiguous(a, b, d, host_ks_cpu, grouped_layout, c, use_psum_layout=use_psum_layout)
 
         t = bench_kineto(test_func, 'bf16_gemm', suppress_kineto_output=True)
         logical_k = sum(real_ks_cpu)
@@ -219,13 +219,13 @@ def test_cublaslt_gemm() -> None:
             alpha = random.uniform(-1.0, 1.0) if use_alpha else None
             a, b, c, d, ref_d = generate_normal(m, n, k, major_a, major_b, accumulate, out_dtype,
                                                  kernel_type, use_bf16=True, alpha=alpha)
-            deep_gemm.use_deterministic_algorithms(False)
-            deep_gemm.bf16_gemm_nt(a, b, d, c=c, alpha=alpha)
+            weave_moe.use_deterministic_algorithms(False)
+            weave_moe.bf16_gemm_nt(a, b, d, c=c, alpha=alpha)
             diff = calc_diff(d, ref_d)
             assert diff < threshold, (f'{diff=}, {use_alpha=}, {alpha=}, '
                                       f'({m=}, {n=}, {k=}, {major_opt=}, {accumulate=}, {out_dtype=})')
 
-        t_nvjet, t_gemv, t_gemm = bench_kineto(lambda: deep_gemm.cublaslt_gemm_nt(a, b, d, c=c), ('nvjet', 'gemv', 'gemm'), suppress_kineto_output=True)
+        t_nvjet, t_gemv, t_gemm = bench_kineto(lambda: weave_moe.cublaslt_gemm_nt(a, b, d, c=c), ('nvjet', 'gemv', 'gemm'), suppress_kineto_output=True)
         t = t_nvjet + t_gemv + t_gemm
         print(f' > Perf (m={m:6}, n={n:6}, k={k:6}, layout={major_opt}, {out_opt}, {acc_opt}): '
               f'{t * 1e6:5.0f} us | '
@@ -251,7 +251,7 @@ def test_cublaslt_batched_syrk() -> None:
 
                 d = torch.empty(*batch_shape, rows + padding[0], rows + padding[1],
                                 device='cuda', dtype=out_dtype)[..., :rows, :rows]
-                deep_gemm.batched_syrk(a, d)
+                weave_moe.batched_syrk(a, d)
                 ref_d = (a.float() @ a.float().mT).to(out_dtype)
                 diff = calc_diff(d, ref_d)
                 assert diff < threshold, (
@@ -259,7 +259,7 @@ def test_cublaslt_batched_syrk() -> None:
                 )
 
             t_nvjet, t_gemv, t_gemm = bench_kineto(
-                lambda: deep_gemm.batched_syrk(a, d),
+                lambda: weave_moe.batched_syrk(a, d),
                 ('nvjet', 'gemv', 'gemm'), suppress_kineto_output=True)
             t = t_nvjet + t_gemv + t_gemm
             print(f' > Perf (batch={num_batches}, m={rows:6}, n={rows:6}, k={cols:6}, '
@@ -294,7 +294,7 @@ def test_cublaslt_batched_symm() -> None:
 
                 d = torch.empty(*batch_shape, rows + padding[0], cols + padding[1],
                                 device='cuda', dtype=out_dtype)[..., :rows, :cols]
-                deep_gemm.batched_symm(a, b, d)
+                weave_moe.batched_symm(a, b, d)
                 ref_d = (a.float() @ b.float()).to(out_dtype)
                 diff = calc_diff(d, ref_d)
                 assert diff < threshold, (
@@ -302,7 +302,7 @@ def test_cublaslt_batched_symm() -> None:
                 )
 
             t_nvjet, t_gemv, t_gemm = bench_kineto(
-                lambda: deep_gemm.batched_symm(a, b, d),
+                lambda: weave_moe.batched_symm(a, b, d),
                 ('nvjet', 'gemv', 'gemm'), suppress_kineto_output=True)
             t = t_nvjet + t_gemv + t_gemm
             print(f' > Perf (batch={num_batches}, m={rows:6}, n={cols:6}, k={rows:6}, '
@@ -318,7 +318,7 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     if get_arch_major() >= 9:
         test_gemm()

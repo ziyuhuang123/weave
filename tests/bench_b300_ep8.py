@@ -52,7 +52,7 @@ def main() -> None:
         return
     check_gpu("B300", args.allow_other_gpu)
     env = dict(os.environ)
-    env.setdefault("DG_PRINT_CONFIGS", "1")
+    env.setdefault("WEAVE_PRINT_CONFIGS", "1")
     raise SystemExit(subprocess.call(cmd, cwd=Path(__file__).parents[1], env=env))
 
 if __name__ == "__main__":

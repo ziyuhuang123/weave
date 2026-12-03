@@ -27,7 +27,7 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-KERNEL = ROOT / "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh"
+KERNEL = ROOT / "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh"
 HOST = ROOT / "csrc/jit_kernels/heuristics/sm90_mega_moe.hpp"
 
 
@@ -76,7 +76,7 @@ def main() -> int:
           "run_interleaved_l1_l2_blocks contains no grid_sync / nvlink_barrier")
 
     # 2. no fallback
-    check(re.search(r"DG_STATIC_ASSERT\(\s*not\s+MegaMoEPhase::is_fused\s+or\s+\(kAgyInterleaveActive\s+and\s+kAgyKbDepInterleave\)", src)
+    check(re.search(r"DG_STATIC_ASSERT\(\s*not\s+MegaMoEPhase::is_fused\s+or\s+\(kWeaveSm90InterleaveActive\s+and\s+kWeaveSm90KbDepInterleave\)", src)
           is not None, "fused kernel static-asserts the barrier-free K-block interleave")
 
     # 3. Scatter -> Combine
@@ -107,7 +107,7 @@ def main() -> int:
     # Without the Notify barrier, every reader of the per-(source rank, expert) counts must
     # itself acquire the expert's readiness word first (the rank-count cache is loaded by
     # dispatch warps 1.. in parallel with warp 0's readiness wait).
-    rc = re.search(r"else if constexpr \(kAgyCacheRankCounts\) \{(.*?)set_rank_count", src, flags=re.S)
+    rc = re.search(r"else if constexpr \(kWeaveSm90CacheRankCounts\) \{(.*?)set_rank_count", src, flags=re.S)
     check(rc is not None and "if constexpr (kGridFreeNotify)" in rc.group(1)
           and "ld_acq_sys(workspace.get_expert_recv_count_sum_ptr(e))" in rc.group(1)
           and rc.group(1).index("ld_acq_sys(workspace.get_expert_recv_count_sum_ptr(e))")

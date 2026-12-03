@@ -5,8 +5,8 @@ import torch
 from math import prod
 from typing import Generator, List, Optional, Tuple
 
-from deep_gemm.testing import get_arch_major
-from deep_gemm.utils import (
+from weave_moe.testing import get_arch_major
+from weave_moe.utils import (
     align, ceil_div,
     per_token_cast_to_fp8, per_channel_cast_to_fp8, per_block_cast_to_fp8,
     per_token_cast_to_fp4, transpose_packed_fp4,
@@ -306,13 +306,6 @@ def enumerate_k_grouped_psum_sf_layout():
         aligned_ks_cpu = [align(k, k_alignment) for k in real_ks_cpu]
         psum_layout = build_psum_layout_from_ks(real_ks_cpu, k_alignment)
         yield mn, real_ks_cpu, aligned_ks_cpu, psum_layout, num_groups, gran_k, k_alignment
-
-
-def enumerate_transpose():
-    for mn in (64, 4096, 16384):
-        for delta in (0, 101, 202, 303):
-            for k in (128, 1024, 4096, 9984, 16384):
-                yield mn + delta, k
 
 
 def cast_fp8_fp4_with_major(x: torch.Tensor, major: MajorTypeAB, gran_k: int, is_fp4: bool,

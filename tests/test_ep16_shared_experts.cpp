@@ -1,5 +1,5 @@
 // tests/test_ep16_shared_experts.cpp -- CPU-only ABI gate for the v59
-// num_shared_experts > 0 wiring in deep_gemm/include/deep_gemm/impls/amd/ep16/.
+// num_shared_experts > 0 wiring in weave_moe/include/deep_gemm/impls/amd/ep16/.
 //
 // Lossless-by-construction checks:
 //   * the ABI structs keep their frozen sizes (Ep16TurboShape 96,
@@ -10,7 +10,7 @@
 //     helpers return the legacy values);
 //   * num_shared_experts in 1..8: the shape validates, the shared row space
 //     is exactly t_local * N_shared, the recommended route_rows is the legacy
-//     floor + shared rows, and the packet's V968CkExt::ck_flags carries the
+//     floor + shared rows, and the packet's WeaveCkExt::ck_flags carries the
 //     count in bits [3:0];
 //   * fail-closed: > 8 shared experts, stray reserved words, missing shared
 //     weight pointers, stray pointers at 0 shared experts, and a route_rows

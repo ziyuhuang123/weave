@@ -1,13 +1,13 @@
 import torch
 import random
 
-import deep_gemm
-from deep_gemm.testing import (
+import weave_moe
+from weave_moe.testing import (
     test_filter,
     bench_kineto,
     calc_diff, count_bytes
 )
-from deep_gemm.utils import align
+from weave_moe.utils import align
 from generators import get_arch_major
 
 
@@ -27,7 +27,7 @@ def test_hc_prenorm_gemm() -> None:
                         torch.empty((num_splits, m, n), dtype=torch.float, device='cuda')
                 s = torch.empty((m, ), dtype=torch.float, device='cuda') if num_splits is None else \
                         torch.empty((num_splits, m), dtype=torch.float, device='cuda')
-                deep_gemm.tf32_hc_prenorm_gemm(a, b, d, s, num_splits=num_splits)
+                weave_moe.tf32_hc_prenorm_gemm(a, b, d, s, num_splits=num_splits)
                 final_d = d if num_splits is None else d.sum(0)
                 final_s = s if num_splits is None else s.sum(0)
 
@@ -37,7 +37,7 @@ def test_hc_prenorm_gemm() -> None:
                 diff = max(calc_diff(final_d, ref_d), calc_diff(final_s, ref_s))
                 assert diff < 1e-8, f'{m=}, {n=}, {k=}, {diff:.10f}'
 
-                t = bench_kineto(lambda: deep_gemm.tf32_hc_prenorm_gemm(a, b, d, s, num_splits=num_splits), 'tf32_hc_prenorm_gemm', suppress_kineto_output=True)
+                t = bench_kineto(lambda: weave_moe.tf32_hc_prenorm_gemm(a, b, d, s, num_splits=num_splits), 'tf32_hc_prenorm_gemm', suppress_kineto_output=True)
                 print(f' > Perf (m={m:5}, n={n:5}, k={k:5}, num_splits={(num_splits or 0):2}): '
                       f'{t * 1e6:4.0f} us | '
                       f'{2 * m * n * k / t / 1e12:4.0f} TFLOPS | '
@@ -52,6 +52,6 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     test_hc_prenorm_gemm()

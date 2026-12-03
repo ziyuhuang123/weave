@@ -2,9 +2,9 @@ import pytest
 import random
 import torch
 
-import deep_gemm
-from deep_gemm.testing import get_arch_major, calc_diff, test_filter
-from deep_gemm.utils import align
+import weave_moe
+from weave_moe.testing import get_arch_major, calc_diff, test_filter
+from weave_moe.utils import align
 from sm120_reference_heuristic import predict_dense_fp8
 from sm120_exercise import (
     exercise_sm120_bf16_native,
@@ -41,15 +41,15 @@ def test_sm120_swap_boundary(m, fmt):
 
 @test_filter(lambda: get_arch_major() == 12)
 def test_sm120_subtile():
-    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    old_alignment = weave_moe.get_mk_alignment_for_contiguous_layout()
     try:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(128)
-        prediction = predict_dense_fp8(2048, 512, 512, deep_gemm.get_num_sms())
+        weave_moe.set_mk_alignment_for_contiguous_layout(128)
+        prediction = predict_dense_fp8(2048, 512, 512, weave_moe.get_num_sms())
         assert prediction['store_m'] < prediction['block_m'] and prediction['swizzle_cd'] == 128
         exercise_sm120_dense_fp8_fp4((False, False), 'nt', (2048, 512, 512),
                                     torch.bfloat16, None, 'none', 'packed', (128, 128))
     finally:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
 
 
 @test_filter(lambda: get_arch_major() == 12)
@@ -58,31 +58,31 @@ def test_sm120_subtile():
 @pytest.mark.parametrize('c_mode', ('none', 'same', 'different'))
 @pytest.mark.parametrize('padded', (False, True))
 def test_sm120_split_k(dtype, alpha, c_mode, padded):
-    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
-    old_sms = deep_gemm.get_num_sms()
+    old_alignment = weave_moe.get_mk_alignment_for_contiguous_layout()
+    old_sms = weave_moe.get_num_sms()
     try:
-        deep_gemm.set_num_sms(32)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(128)
-        prediction = predict_dense_fp8(32, 256, 16384, deep_gemm.get_num_sms(),
+        weave_moe.set_num_sms(32)
+        weave_moe.set_mk_alignment_for_contiguous_layout(128)
+        prediction = predict_dense_fp8(32, 256, 16384, weave_moe.get_num_sms(),
                                        output_bytes=torch.empty((), dtype=dtype).element_size())
         assert prediction['split_k'] > 1, prediction
         exercise_sm120_dense_fp8_fp4((False, False), 'nt', (32, 256, 16384), dtype,
                                     alpha, c_mode, 'packed', (128, 128), padded=padded,
                                     graph=True, pdl=True)
     finally:
-        deep_gemm.set_num_sms(old_sms)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_num_sms(old_sms)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
 
 
 @test_filter(lambda: get_arch_major() == 12)
 @pytest.mark.parametrize('dtype', (torch.bfloat16, torch.float32))
 @pytest.mark.parametrize('alpha', (None, 0.0, -0.5, 2.0))
 def test_sm120_split_k_swapped_strides(dtype, alpha):
-    old_sms = deep_gemm.get_num_sms()
-    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    old_sms = weave_moe.get_num_sms()
+    old_alignment = weave_moe.get_mk_alignment_for_contiguous_layout()
     try:
-        deep_gemm.set_num_sms(32)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(128)
+        weave_moe.set_num_sms(32)
+        weave_moe.set_mk_alignment_for_contiguous_layout(128)
         prediction = predict_dense_fp8(128, 8, 16384, 32, swapped=True,
                                        output_bytes=torch.empty((), dtype=dtype).element_size())
         assert prediction['split_k'] > 1 and prediction['swizzle_cd'] == 0, prediction
@@ -90,8 +90,8 @@ def test_sm120_split_k_swapped_strides(dtype, alpha):
                                     alpha, 'none', 'packed', (128, 128), padded=True,
                                     graph=True, pdl=True)
     finally:
-        deep_gemm.set_num_sms(old_sms)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_num_sms(old_sms)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
 
 
 @test_filter(lambda: get_arch_major() == 12)
@@ -138,21 +138,21 @@ def test_sm120_legacy_k_alignment(api, alignment, ks, packed):
         rows = sum((length + gran - 1) // gran for length in ks)
         sa, sb = torch.ones((rows, m), device='cuda'), torch.ones((rows, n), device='cuda')
         if packed:
-            sa = deep_gemm.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(sa, metadata, list(ks), gran, alignment, False)
-            sb = deep_gemm.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(sb, metadata, list(ks), gran, alignment, False)
+            sa = weave_moe.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(sa, metadata, list(ks), gran, alignment, False)
+            sb = weave_moe.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(sb, metadata, list(ks), gran, alignment, False)
         a, b = (a, sa), (b, sb)
     d = torch.empty((len(ks), m, n), device='cuda')
     initial = torch.full_like(d, 0.25)
     function = getattr(deep_gemm, f'k_grouped_{"fp8" if quant else "bf16"}_gemm_{api[-2:]}_contiguous')
-    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    old_alignment = weave_moe.get_mk_alignment_for_contiguous_layout()
     try:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+        weave_moe.set_mk_alignment_for_contiguous_layout(alignment)
         for _ in range(3):
             d.copy_(initial)
             function(a, b, d, list(ks), metadata, c=d, **(dict(recipe=(1, 1, gran)) if quant else {}))
             torch.testing.assert_close(d.cpu(), expected + 0.25, rtol=2e-4, atol=1e-4)
     finally:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
 
 
 @test_filter(lambda: get_arch_major() == 12)
@@ -196,9 +196,9 @@ def test_sm120_m_grouped(quant, mode, alignment):
         a, b = (a, sa.cuda()), (b, sb.cuda())
     d = torch.full(expected.shape, 7, dtype=torch.bfloat16, device='cuda')
     family = 'fp8_fp4' if quant else 'bf16'
-    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    old_alignment = weave_moe.get_mk_alignment_for_contiguous_layout()
     try:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+        weave_moe.set_mk_alignment_for_contiguous_layout(alignment)
         for _ in range(3):
             d.fill_(7)
             kwargs = dict(recipe=(1, 1, 128)) if quant else {}
@@ -209,7 +209,7 @@ def test_sm120_m_grouped(quant, mode, alignment):
                     a, b, d, metadata, use_psum_layout=mode == 'psum', ensure_zero_padding=False, **kwargs)
             torch.testing.assert_close(d.cpu().float()[valid], expected[valid], rtol=0.008, atol=0.02)
     finally:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
 
 
 @test_filter(lambda: get_arch_major() == 12)
@@ -261,16 +261,16 @@ def test_sm120_grouped_tma_independent_streams(mode, pdl):
         d.fill_(7)
         kwargs = dict(recipe_a=(1, 32), recipe_b=(1, 128))
         if mode == 'masked':
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked(a, b, d, metadata, 33, **kwargs)
+            weave_moe.m_grouped_fp8_fp4_gemm_nt_masked(a, b, d, metadata, 33, **kwargs)
         else:
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+            weave_moe.m_grouped_fp8_fp4_gemm_nt_contiguous(
                 a, b, d, metadata, use_psum_layout=mode == 'psum', ensure_zero_padding=True, **kwargs)
 
-    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
-    old_pdl = deep_gemm.get_pdl()
+    old_alignment = weave_moe.get_mk_alignment_for_contiguous_layout()
+    old_pdl = weave_moe.get_pdl()
     try:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
-        deep_gemm.set_pdl(pdl)
+        weave_moe.set_mk_alignment_for_contiguous_layout(alignment)
+        weave_moe.set_pdl(pdl)
         for job in jobs:
             run(job)
         current = torch.cuda.current_stream()
@@ -300,8 +300,8 @@ def test_sm120_grouped_tma_independent_streams(mode, pdl):
     finally:
         for job in jobs:
             job[-1].synchronize()
-        deep_gemm.set_pdl(old_pdl)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_pdl(old_pdl)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
 
 
 @test_filter(lambda: get_arch_major() == 12)
@@ -319,27 +319,27 @@ def test_sm120_gemm_disable_ue8m0_cast(mode, fmt, gran_k, float_scales):
     if mode != 'dense':
         bv, sb, br = (v.unsqueeze(0).repeat(groups, 1, 1) for v in (bv, sb, br))
     a, b, sa, sb = av.cuda(), bv.cuda(), sa.cuda(), sb.cuda()
-    packed_a = deep_gemm.get_mn_major_tma_aligned_packed_ue8m0_tensor(sa)
-    packed_b = deep_gemm.get_mn_major_tma_aligned_packed_ue8m0_tensor(sb)
+    packed_a = weave_moe.get_mn_major_tma_aligned_packed_ue8m0_tensor(sa)
+    packed_b = weave_moe.get_mn_major_tma_aligned_packed_ue8m0_tensor(sb)
     aa = a, sa if float_scales[0] else packed_a
     bb = b, sb if float_scales[1] else packed_b
     if mode == 'dense':
-        function, positional, kwargs = deep_gemm.fp8_fp4_gemm_nt, (), {}
+        function, positional, kwargs = weave_moe.fp8_fp4_gemm_nt, (), {}
         expected = ar @ br.T
     elif mode == 'masked':
-        function = deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked
+        function = weave_moe.m_grouped_fp8_fp4_gemm_nt_masked
         positional = (torch.full((groups,), rows, dtype=torch.int32, device='cuda'), rows)
         kwargs, expected = {}, ar @ br.mT
     else:
-        function = deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous
+        function = weave_moe.m_grouped_fp8_fp4_gemm_nt_contiguous
         metadata = (torch.arange(groups, device='cuda', dtype=torch.int32).repeat_interleave(rows)
                     if mode == 'labels' else torch.arange(1, groups + 1, device='cuda', dtype=torch.int32) * rows)
         positional, kwargs = (metadata,), dict(use_psum_layout=mode == 'psum')
         expected = torch.cat([ar[g * rows:(g + 1) * rows] @ br[g].T for g in range(groups)])
     d = torch.full(expected.shape, 7, dtype=torch.bfloat16, device='cuda')
-    previous = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    previous = weave_moe.get_mk_alignment_for_contiguous_layout()
     try:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(rows)
+        weave_moe.set_mk_alignment_for_contiguous_layout(rows)
         for recipes in (dict(recipe=(1, 1, gran_k)), dict(recipe_a=(1, gran_k), recipe_b=(1, gran_k))):
             for disable in (True, False):
                 d.fill_(7)
@@ -356,7 +356,7 @@ def test_sm120_gemm_disable_ue8m0_cast(mode, fmt, gran_k, float_scales):
                     torch.testing.assert_close(actual, expected, rtol=0.008, atol=0.02)
                     assert calc_diff(actual, expected) < 1e-5
     finally:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(previous)
+        weave_moe.set_mk_alignment_for_contiguous_layout(previous)
 
 
 @test_filter(lambda: get_arch_major() == 12)
@@ -379,8 +379,8 @@ def test_sm120_grouped_pipeline_stage_reuse(mode, padded_a, fp4_b, gran_k, k):
         a = storage_a[:, :k]
     assert a.is_contiguous() != padded_a
     b = bv.cuda()
-    sa = deep_gemm.get_mn_major_tma_aligned_packed_ue8m0_tensor(sa.cuda())
-    sb = deep_gemm.get_mn_major_tma_aligned_packed_ue8m0_tensor(sb.cuda())
+    sa = weave_moe.get_mn_major_tma_aligned_packed_ue8m0_tensor(sa.cuda())
+    sb = weave_moe.get_mn_major_tma_aligned_packed_ue8m0_tensor(sb.cuda())
     if mode == 'masked':
         expected = ar @ br.mT
         metadata = torch.full((groups,), rows, dtype=torch.int32, device='cuda')
@@ -390,16 +390,16 @@ def test_sm120_grouped_pipeline_stage_reuse(mode, padded_a, fp4_b, gran_k, k):
                     if mode == 'labels' else torch.arange(1, groups + 1, dtype=torch.int32, device='cuda') * rows)
     storage_d = torch.full((expected.numel() + 16,), 19, dtype=torch.bfloat16, device='cuda')
     d = storage_d[8:-8].view(expected.shape)
-    previous = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    previous = weave_moe.get_mk_alignment_for_contiguous_layout()
     try:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(rows)
+        weave_moe.set_mk_alignment_for_contiguous_layout(rows)
         for _ in range(3):
             d.fill_(float('nan'))
             kwargs = dict(recipe=(1, 1, gran_k), disable_ue8m0_cast=True)
             if mode == 'masked':
-                deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked((a, sa), (b, sb), d, metadata, rows, **kwargs)
+                weave_moe.m_grouped_fp8_fp4_gemm_nt_masked((a, sa), (b, sb), d, metadata, rows, **kwargs)
             else:
-                deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+                weave_moe.m_grouped_fp8_fp4_gemm_nt_contiguous(
                     (a, sa), (b, sb), d, metadata, use_psum_layout=mode == 'psum', **kwargs)
             actual = d.cpu().float()
             assert torch.isfinite(actual).all()
@@ -407,7 +407,7 @@ def test_sm120_grouped_pipeline_stage_reuse(mode, padded_a, fp4_b, gran_k, k):
             assert calc_diff(actual, expected) < 1e-5
             assert (storage_d[:8] == 19).all() and (storage_d[-8:] == 19).all()
     finally:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(previous)
+        weave_moe.set_mk_alignment_for_contiguous_layout(previous)
 
 
 if __name__ == '__main__':
@@ -415,7 +415,7 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     for layout in ('nt', 'nn', 'tn', 'tt'):
         for dtype in (torch.bfloat16, torch.float32):

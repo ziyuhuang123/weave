@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 
-import deep_gemm
+import weave_moe
 
 
 # Single test template
@@ -51,13 +51,13 @@ if __name__ == '__main__':
 
     env = os.environ.copy()
     env['CUDA_LAUNCH_BLOCKING'] = '1'
-    env['DG_JIT_CHECK_NO_SPILLS'] = '1'
+    env['WEAVE_JIT_CHECK_NO_SPILLS'] = '1'
     env['DG_USE_NVIDIA_TOOLS'] = '1'
-    env['DG_USE_TEMP_CUBLASLT_WORKSPACE'] = '1'  # Avoid holding CUDA tensor that crashes during shutdown
+    env['WEAVE_USE_TEMP_CUBLASLT_WORKSPACE'] = '1'  # Avoid holding CUDA tensor that crashes during shutdown
     env['PYTORCH_NO_CUDA_MEMORY_CACHING'] = '1'
     env['TORCH_SHOW_CPP_STACKTRACES'] = '1'
 
-    print(f'Library path: {deep_gemm.__path__}')
+    print(f'Library path: {weave_moe.__path__}')
     for module_name, func_name in funcs:
         for tool in tools:
             cmd = [

@@ -41,7 +41,7 @@ static GemmConfig get_best_config(const GemmDesc& desc) {
     };
 
     // Print configs for the first time
-    if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
+    if (deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS")) {
         std::stringstream ss;
         ss << desc;
         const auto key = ss.str();

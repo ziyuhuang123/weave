@@ -6,7 +6,7 @@ Self-contained renderer driven directly from the committed ledger
 ``results/bound_utilization_90cells_3hw.json`` (no external data paths required):
   - Row 1: 8x SM103 (148-SM), EP=8 (7 systems)
   - Row 2: 8x H20 (SM90), EP=8 (3 systems)
-  - Row 3: 16x MI308X (CDNA3), 2-node EP=16 (Weave V70 vs AITER-1stage & vLLM)
+  - Row 3: 16x MI308X (CDNA3), 2-node EP=16 (Weave EP16 vs AITER-1stage & vLLM)
 
 Every cell's speedup strip equals ``fastest_baseline_us / weave_us``, matching
 ``weave_bound_utilization_3hw.png`` to machine precision across all 90 cells.

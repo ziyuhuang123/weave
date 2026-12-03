@@ -10,7 +10,7 @@
 #include <deep_gemm/layout/sym_buffer.cuh>
 
 #include "../heuristics/sm90_mega_moe.hpp"
-#include "sm90_agy_profiler_host.hpp"
+#include "sm90_weave_profiler_host.hpp"
 
 namespace deep_gemm {
 
@@ -53,8 +53,9 @@ public:
         const float* l2_weights_sf;
 
         deep_jit::cuda::LaunchOptions options;
-        int agy_prof_mode = 0;
-        uint64_t* agy_prof_ptr = nullptr;
+        int sm90_weave_prof_mode = 0;
+        uint64_t* sm90_weave_prof_ptr = nullptr;
+        WeaveLaunchConfig launch_config;
     };
 
     using KernelHandleT = std::decay_t<decltype(jit->compile(std::string{}, std::string{}))>;
@@ -84,13 +85,14 @@ public:
             args.hidden, args.intermediate_hidden,
             args.config.num_padded_sf_pool_tokens
         };
-        const auto agy_spec = get_agy_sm90_spec(compile_heur_input);
-        const auto agy_defs = get_agy_sm90_jit_defines(agy_spec);
-        const std::string prof_tag = args.agy_prof_mode > 0 ? std::format("_agyprof{}", args.agy_prof_mode) : "";
-        const std::string prof_defs = args.agy_prof_mode > 0 ? std::format("#define AGY_PROF {}\n", args.agy_prof_mode) : "";
+        const auto weave_spec = get_weave_sm90_spec(&compile_heur_input, &args.launch_config);
+        const auto weave_defs = get_weave_sm90_jit_defines(weave_spec, &args.launch_config);
+        const std::string prof_tag = args.sm90_weave_prof_mode > 0 ? std::format("_weaveprof{}", args.sm90_weave_prof_mode) : "";
+        const std::string prof_defs = args.sm90_weave_prof_mode > 0 ? std::format("#define SM90_MOE_PROF {}\n", args.sm90_weave_prof_mode) : "";
+        const std::string cfg_hdr = std::format("// WeaveLaunchConfig: {}\n", args.launch_config.cache_key());
         return jit->compile(
-            tag + get_agy_sm90_tag_suffix(agy_spec) + prof_tag,
-            prof_defs + agy_defs + std::format(R"(
+            tag + get_weave_sm90_tag_suffix(weave_spec, &args.launch_config) + prof_tag,
+            cfg_hdr + prof_defs + weave_defs + std::format(R"(
 #include <deep_gemm/impls/sm90_fp8_mega_moe.cuh>
 
 using namespace deep_gemm;
@@ -135,7 +137,7 @@ static void __instantiate_kernel() {{
     }
 
     static void launch_compiled(const KernelHandleT& kernel, const Args& args) {
-        if (args.agy_prof_mode > 0) {
+        if (args.sm90_weave_prof_mode > 0) {
             jit->launch(kernel, args.options,
                 args.y,
                 args.cumulative_local_expert_recv_stats,
@@ -150,7 +152,7 @@ static void __instantiate_kernel() {{
                 args.tensor_map_l2_acts_sf,
                 args.tensor_map_l2_weights,
                 args.l2_weights_sf,
-                args.agy_prof_ptr
+                args.sm90_weave_prof_ptr
             );
         } else {
             jit->launch(kernel, args.options,
@@ -177,7 +179,7 @@ static void __instantiate_kernel() {{
     }
 };
 
-struct AgyFastPlanKey {
+struct WeaveSm90FastPlanKey {
     int device_idx = -1;
     int rank_idx = -1;
     int num_ranks = 0;
@@ -193,16 +195,16 @@ struct AgyFastPlanKey {
     const void* l1_w_ptr = nullptr;
     const void* l2_w_ptr = nullptr;
     std::array<int64_t, layout::kNumMaxRanks> sym_ptrs{};
-    uint64_t agy_hash = 0;
-    uint64_t cta0_hash = 0;
+    uint64_t weave_hash = 0;
+    uint64_t weave_cfg_hash = 0;
     int prof_mode = 0;
 
-    bool operator==(const AgyFastPlanKey&) const = default;
+    bool operator==(const WeaveSm90FastPlanKey&) const = default;
 };
 
-struct AgyFastPlanEntry {
+struct WeaveSm90FastPlanEntry {
     bool valid = false;
-    AgyFastPlanKey key{};
+    WeaveSm90FastPlanKey key{};
     bool is_fused = false;
     layout::SymBuffer<> sym_buffer_arg{};
     CUtensorMap tensor_map_l1_acts{};
@@ -220,14 +222,14 @@ struct AgyFastPlanEntry {
     int l2_bm = 0, l2_bn = 0, l2_bk = 0, l2_stages = 0;
 };
 
-static inline std::pair<std::array<AgyFastPlanEntry, 32>&, size_t&> get_agy_fast_plan_tl_cache() {
-    thread_local std::array<AgyFastPlanEntry, 32> cache{};
+static inline std::pair<std::array<WeaveSm90FastPlanEntry, 32>&, size_t&> get_weave_sm90_fast_plan_tl_cache() {
+    thread_local std::array<WeaveSm90FastPlanEntry, 32> cache{};
     thread_local size_t write_cursor = 0;
     return {cache, write_cursor};
 }
 
-static inline AgyFastPlanKey make_agy_fast_plan_key(
-    const AgySm90KnobSpec& agy_spec,
+static inline WeaveSm90FastPlanKey make_weave_sm90_fast_plan_key(
+    const WeaveSm90KnobSpec& weave_spec,
     const int device_idx,
     const int rank_idx,
     const std::vector<int64_t>& sym_buffer_ptrs,
@@ -242,9 +244,10 @@ static inline AgyFastPlanKey make_agy_fast_plan_key(
     const int intermediate_hidden,
     const float activation_clamp,
     const bool fast_math,
-    const int prof_mode = 0
+    const int prof_mode = 0,
+    const uint64_t weave_cfg_hash = 0
 ) {
-    AgyFastPlanKey k{};
+    WeaveSm90FastPlanKey k{};
     k.device_idx = device_idx;
     k.rank_idx = rank_idx;
     k.num_ranks = static_cast<int>(sym_buffer_ptrs.size());
@@ -261,14 +264,14 @@ static inline AgyFastPlanKey make_agy_fast_plan_key(
     k.l2_w_ptr = l2_w_ptr;
     for (size_t i = 0; i < sym_buffer_ptrs.size() and i < k.sym_ptrs.size(); ++ i)
         k.sym_ptrs[i] = sym_buffer_ptrs[i];
-    k.agy_hash = agy_spec.raw_hash;
-    k.cta0_hash = weave_knobs::cta0_profile_env_hash();
+    k.weave_hash = weave_spec.raw_hash;
+    k.weave_cfg_hash = weave_cfg_hash;
     k.prof_mode = prof_mode;
     return k;
 }
 
-static inline bool try_launch_agy_sm90_fast_plan(
-    const AgySm90KnobSpec& agy_spec,
+static inline bool try_launch_weave_sm90_sm90_fast_plan(
+    const WeaveSm90KnobSpec& weave_spec,
     const torch::Tensor& y,
     const torch::Tensor& l1_weights,
     const torch::Tensor& l2_weights,
@@ -286,16 +289,17 @@ static inline bool try_launch_agy_sm90_fast_plan(
     const int intermediate_hidden,
     const float activation_clamp,
     const bool fast_math,
-    const int agy_prof_mode = 0,
-    uint64_t* const agy_prof_dev_ptr = nullptr
+    const int sm90_weave_prof_mode = 0,
+    uint64_t* const sm90_weave_prof_dev_ptr = nullptr,
+    const uint64_t weave_cfg_hash = 0
 ) {
-    auto [cache, cursor] = get_agy_fast_plan_tl_cache();
+    auto [cache, cursor] = get_weave_sm90_fast_plan_tl_cache();
     (void)cursor;
-    const auto key = make_agy_fast_plan_key(
-        agy_spec, y.get_device(), rank_idx, sym_buffer_ptrs,
+    const auto key = make_weave_sm90_fast_plan_key(
+        weave_spec, y.get_device(), rank_idx, sym_buffer_ptrs,
         sym_buffer.data_ptr(), l1_weights.data_ptr(), l2_weights.data_ptr(),
         num_max_tokens_per_rank, num_experts_per_rank, num_tokens, num_topk,
-        hidden, intermediate_hidden, activation_clamp, fast_math, agy_prof_mode);
+        hidden, intermediate_hidden, activation_clamp, fast_math, sm90_weave_prof_mode, weave_cfg_hash);
 
     for (const auto& entry : cache) {
         if (entry.valid and entry.key == key) {
@@ -304,8 +308,8 @@ static inline bool try_launch_agy_sm90_fast_plan(
                 ? cumulative_local_expert_recv_stats->data_ptr<int>() : nullptr;
             const float* l1_wsf = l1_weights_sf.data_ptr<float>();
             const float* l2_wsf = l2_weights_sf.data_ptr<float>();
-            const uint64_t t_before_launch = agy_prof_mode > 0 ? agy_prof::steady_now_ns() : 0ull;
-            if (agy_prof_mode > 0) {
+            const uint64_t t_before_launch = sm90_weave_prof_mode > 0 ? sm90_weave_prof::steady_now_ns() : 0ull;
+            if (sm90_weave_prof_mode > 0) {
                 jit->launch(*entry.kernel_0, entry.options_0,
                     y_ptr, stats_ptr, num_tokens, entry.sym_buffer_arg,
                     entry.tensor_map_l1_acts, entry.tensor_map_l1_acts_sf,
@@ -313,7 +317,7 @@ static inline bool try_launch_agy_sm90_fast_plan(
                     entry.tensor_map_l1_output,
                     entry.tensor_map_l2_acts, entry.tensor_map_l2_acts_sf,
                     entry.tensor_map_l2_weights, l2_wsf,
-                    agy_prof_dev_ptr);
+                    sm90_weave_prof_dev_ptr);
                 if (not entry.is_fused) {
                     jit->launch(*entry.kernel_1, entry.options_1,
                         y_ptr, stats_ptr, num_tokens, entry.sym_buffer_arg,
@@ -322,7 +326,7 @@ static inline bool try_launch_agy_sm90_fast_plan(
                         entry.tensor_map_l1_output,
                         entry.tensor_map_l2_acts, entry.tensor_map_l2_acts_sf,
                         entry.tensor_map_l2_weights, l2_wsf,
-                        agy_prof_dev_ptr);
+                        sm90_weave_prof_dev_ptr);
                 }
             } else {
                 jit->launch(*entry.kernel_0, entry.options_0,
@@ -342,15 +346,15 @@ static inline bool try_launch_agy_sm90_fast_plan(
                         entry.tensor_map_l2_weights, l2_wsf);
                 }
             }
-            if (agy_prof_mode > 0) {
-                const uint64_t t_after_launch = agy_prof::steady_now_ns();
-                agy_prof::record_launch_timing(
+            if (sm90_weave_prof_mode > 0) {
+                const uint64_t t_after_launch = sm90_weave_prof::steady_now_ns();
+                sm90_weave_prof::record_launch_timing(
                     y.get_device(), t_before_launch, t_after_launch,
                     rank_idx, key.num_ranks, key.num_experts, num_tokens, num_topk,
-                    hidden, intermediate_hidden, entry.is_fused, true, agy_prof_mode,
+                    hidden, intermediate_hidden, entry.is_fused, true, sm90_weave_prof_mode,
                     entry.l1_bm, entry.l1_bn, entry.l1_bk, entry.l1_stages,
                     entry.l2_bm, entry.l2_bn, entry.l2_bk, entry.l2_stages,
-                    agy_spec.raw);
+                    weave_spec.raw);
             }
             return true;
         }
@@ -373,8 +377,9 @@ static void sm90_fp8_mega_moe(
     const float& activation_clamp,
     const bool& fast_math,
     const torch::Tensor* sym_buffer_opt = nullptr,
-    const int agy_prof_mode = 0,
-    uint64_t* const agy_prof_dev_ptr = nullptr
+    const int sm90_weave_prof_mode = 0,
+    uint64_t* const sm90_weave_prof_dev_ptr = nullptr,
+    const WeaveLaunchConfig& weave_cfg = WeaveLaunchConfig::startup_env()
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -390,9 +395,16 @@ static void sm90_fp8_mega_moe(
         hidden, intermediate_hidden,
         num_padded_sf_pool_tokens
     };
-    const auto launch_config = select_mega_moe_sm90(heuristic_input);
+    const auto launch_config = select_mega_moe_sm90(heuristic_input, &weave_cfg);
     const auto& l1_config = launch_config.l1;
     const auto& l2_config = launch_config.l2;
+    // The SM90 symmetric pool reserves `kMaxCandidateBlockM - 1` padding rows per
+    // expert and aligns to `kLCMCandidateBlockM`; a BLOCK_M outside that envelope
+    // (e.g. 240/256) under-sizes the pool or leaves a non-divisible ring.
+    for (const int bm: {l1_config.block_m, l2_config.block_m}) {
+        DG_HOST_ASSERT(bm > 0 and bm <= layout::nv_moe::kMaxCandidateBlockM and
+                       layout::nv_moe::kLCMCandidateBlockM % bm == 0);
+    }
     const auto combine_smem_before_barriers =
         get_sm90_moe_pre_barrier_smem_size_for_combine(
             heuristic_input, l2_config);
@@ -405,8 +417,8 @@ static void sm90_fp8_mega_moe(
         DG_HOST_UNREACHABLE(
             "SM90 FP8 MegaMoE hidden size is incompatible with the selected combine vectorization");
 
-    // Carbon: resolve the AGY knob spec before tensormap construction.
-    const auto agy_spec = get_agy_sm90_spec(heuristic_input);
+    // Carbon: resolve the Weave SM90 knob spec before tensormap construction.
+    const auto weave_spec = get_weave_sm90_spec(&heuristic_input, &weave_cfg);
     // Tensormap construction
     // Acts/weights: standard 2D TMA descriptors (FP8 K-major).
     // Activation SF: per-128 channel float for L1, per-64 for L2 (MN-major, no swizzle).
@@ -421,12 +433,12 @@ static void sm90_fp8_mega_moe(
     const int wg_block_m = static_cast<int>(wg_layout.block_m);
     const int wg_block_n = static_cast<int>(wg_layout.block_n);
     const int wg_l1_out_block_n = wg_block_n / 2;
-    const bool use_adapt_bm_l1 = agy_spec.enabled and agy_spec.get_int("adapt_bm_dev", 0) > 0 and
+    const bool use_adapt_bm_l1 = weave_spec.enabled and weave_spec.get_int("adapt_bm_dev", 0) > 0 and
                                  l1_config.swap_ab and l1_config.block_m == 64 and
                                  layout::get_sm90_moe_warpgroup_layout(
                                      l1_config.block_m, l1_config.block_n,
                                      l1_config.num_epilogue_threads / 128).split_n;
-    const bool use_adapt_bm_l2 = agy_spec.enabled and agy_spec.get_int("adapt_bm_dev", 0) > 0 and
+    const bool use_adapt_bm_l2 = weave_spec.enabled and weave_spec.get_int("adapt_bm_dev", 0) > 0 and
                                  l2_config.swap_ab and l2_config.block_m == 64 and
                                  layout::get_sm90_moe_warpgroup_layout(
                                      l2_config.block_m, l2_config.block_n,
@@ -518,8 +530,9 @@ static void sm90_fp8_mega_moe(
         .tensor_map_l2_weights = tensor_map_l2_weights,
         .l2_weights_sf = l2_weights_sf.data_ptr<float>(),
         .options = {},
-        .agy_prof_mode = agy_prof_mode,
-        .agy_prof_ptr = agy_prof_dev_ptr
+        .sm90_weave_prof_mode = sm90_weave_prof_mode,
+        .sm90_weave_prof_ptr = sm90_weave_prof_dev_ptr,
+        .launch_config = weave_cfg
     };
     const auto make_phase_args = [&](const SM90FP8MegaMoERuntime::KernelPhase kernel_phase) {
         auto split_args = args;
@@ -531,7 +544,7 @@ static void sm90_fp8_mega_moe(
         split_args.config = use_l2_cfg ? l2_config : l1_config;
         const bool use_mcast2 =
             kernel_phase == SM90FP8MegaMoERuntime::KernelPhase::Fused and
-            agy_spec.enabled and agy_spec.get_int("mcast", 1) == 2 and
+            weave_spec.enabled and weave_spec.get_int("mcast", 1) == 2 and
             (split_args.config.num_sms % 2 == 0);
         split_args.options = {
             .num_smem_bytes = split_args.config.smem_size,
@@ -546,21 +559,21 @@ static void sm90_fp8_mega_moe(
     };
 
     const bool record_fast_plan =
-        sym_buffer_opt != nullptr and agy_spec.enabled and agy_spec.get_int("fast_host", 0) > 0;
+        sym_buffer_opt != nullptr and weave_spec.enabled and weave_spec.get_int("fast_host", 0) > 0;
 
     if (launch_config.fused_single_kernel) {
         const auto fused_args = make_phase_args(SM90FP8MegaMoERuntime::KernelPhase::Fused);
         const auto k_fused = SM90FP8MegaMoERuntime::compile_only("sm90_fp8_mega_moe_fused_impl", fused_args);
         if (record_fast_plan) {
-            auto [cache, cursor] = get_agy_fast_plan_tl_cache();
+            auto [cache, cursor] = get_weave_sm90_fast_plan_tl_cache();
             auto& dst = cache[cursor & 31u];
             cursor = (cursor + 1u) & 31u;
             dst.valid = true;
-            dst.key = make_agy_fast_plan_key(
-                agy_spec, y.get_device(), rank_idx, sym_buffer_ptrs,
+            dst.key = make_weave_sm90_fast_plan_key(
+                weave_spec, y.get_device(), rank_idx, sym_buffer_ptrs,
                 sym_buffer_opt->data_ptr(), l1_weights.data_ptr(), l2_weights.data_ptr(),
                 num_max_tokens_per_rank, num_experts_per_rank, num_tokens, num_topk,
-                hidden, intermediate_hidden, activation_clamp, fast_math, agy_prof_mode);
+                hidden, intermediate_hidden, activation_clamp, fast_math, sm90_weave_prof_mode, weave_cfg.key_hash());
             dst.is_fused = true;
             dst.sym_buffer_arg = fused_args.sym_buffer_ptrs;
             dst.tensor_map_l1_acts = tensor_map_l1_acts;
@@ -576,17 +589,17 @@ static void sm90_fp8_mega_moe(
             dst.l1_bm = l1_config.block_m; dst.l1_bn = l1_config.block_n; dst.l1_bk = l1_config.block_k; dst.l1_stages = l1_config.num_stages;
             dst.l2_bm = l2_config.block_m; dst.l2_bn = l2_config.block_n; dst.l2_bk = l2_config.block_k; dst.l2_stages = l2_config.num_stages;
         }
-        const uint64_t t_before_launch = agy_prof_mode > 0 ? agy_prof::steady_now_ns() : 0ull;
+        const uint64_t t_before_launch = sm90_weave_prof_mode > 0 ? sm90_weave_prof::steady_now_ns() : 0ull;
         SM90FP8MegaMoERuntime::launch_compiled(k_fused, fused_args);
-        if (agy_prof_mode > 0) {
-            const uint64_t t_after_launch = agy_prof::steady_now_ns();
-            agy_prof::record_launch_timing(
+        if (sm90_weave_prof_mode > 0) {
+            const uint64_t t_after_launch = sm90_weave_prof::steady_now_ns();
+            sm90_weave_prof::record_launch_timing(
                 y.get_device(), t_before_launch, t_after_launch,
                 rank_idx, num_ranks, num_experts, num_tokens, num_topk,
-                hidden, intermediate_hidden, true, false, agy_prof_mode,
+                hidden, intermediate_hidden, true, false, sm90_weave_prof_mode,
                 l1_config.block_m, l1_config.block_n, l1_config.block_k, l1_config.num_stages,
                 l2_config.block_m, l2_config.block_n, l2_config.block_k, l2_config.num_stages,
-                agy_spec.enabled ? agy_spec.raw : "__OFFICIAL__");
+                weave_spec.enabled ? weave_spec.raw : "__OFFICIAL__");
         }
     } else {
         const auto l1_args = make_phase_args(SM90FP8MegaMoERuntime::KernelPhase::Linear1);
@@ -594,15 +607,15 @@ static void sm90_fp8_mega_moe(
         const auto k_l1 = SM90FP8MegaMoERuntime::compile_only("sm90_fp8_mega_moe_l1_impl", l1_args);
         const auto k_l2 = SM90FP8MegaMoERuntime::compile_only("sm90_fp8_mega_moe_l2_impl", l2_args);
         if (record_fast_plan) {
-            auto [cache, cursor] = get_agy_fast_plan_tl_cache();
+            auto [cache, cursor] = get_weave_sm90_fast_plan_tl_cache();
             auto& dst = cache[cursor & 31u];
             cursor = (cursor + 1u) & 31u;
             dst.valid = true;
-            dst.key = make_agy_fast_plan_key(
-                agy_spec, y.get_device(), rank_idx, sym_buffer_ptrs,
+            dst.key = make_weave_sm90_fast_plan_key(
+                weave_spec, y.get_device(), rank_idx, sym_buffer_ptrs,
                 sym_buffer_opt->data_ptr(), l1_weights.data_ptr(), l2_weights.data_ptr(),
                 num_max_tokens_per_rank, num_experts_per_rank, num_tokens, num_topk,
-                hidden, intermediate_hidden, activation_clamp, fast_math, agy_prof_mode);
+                hidden, intermediate_hidden, activation_clamp, fast_math, sm90_weave_prof_mode, weave_cfg.key_hash());
             dst.is_fused = false;
             dst.sym_buffer_arg = l1_args.sym_buffer_ptrs;
             dst.tensor_map_l1_acts = tensor_map_l1_acts;
@@ -619,18 +632,18 @@ static void sm90_fp8_mega_moe(
             dst.l1_bm = l1_config.block_m; dst.l1_bn = l1_config.block_n; dst.l1_bk = l1_config.block_k; dst.l1_stages = l1_config.num_stages;
             dst.l2_bm = l2_config.block_m; dst.l2_bn = l2_config.block_n; dst.l2_bk = l2_config.block_k; dst.l2_stages = l2_config.num_stages;
         }
-        const uint64_t t_before_launch = agy_prof_mode > 0 ? agy_prof::steady_now_ns() : 0ull;
+        const uint64_t t_before_launch = sm90_weave_prof_mode > 0 ? sm90_weave_prof::steady_now_ns() : 0ull;
         SM90FP8MegaMoERuntime::launch_compiled(k_l1, l1_args);
         SM90FP8MegaMoERuntime::launch_compiled(k_l2, l2_args);
-        if (agy_prof_mode > 0) {
-            const uint64_t t_after_launch = agy_prof::steady_now_ns();
-            agy_prof::record_launch_timing(
+        if (sm90_weave_prof_mode > 0) {
+            const uint64_t t_after_launch = sm90_weave_prof::steady_now_ns();
+            sm90_weave_prof::record_launch_timing(
                 y.get_device(), t_before_launch, t_after_launch,
                 rank_idx, num_ranks, num_experts, num_tokens, num_topk,
-                hidden, intermediate_hidden, false, false, agy_prof_mode,
+                hidden, intermediate_hidden, false, false, sm90_weave_prof_mode,
                 l1_config.block_m, l1_config.block_n, l1_config.block_k, l1_config.num_stages,
                 l2_config.block_m, l2_config.block_n, l2_config.block_k, l2_config.num_stages,
-                agy_spec.enabled ? agy_spec.raw : "__OFFICIAL__");
+                weave_spec.enabled ? weave_spec.raw : "__OFFICIAL__");
         }
     }
 }

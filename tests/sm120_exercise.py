@@ -1,12 +1,12 @@
 import torch
 
-import deep_gemm
-from deep_gemm.testing import (
+import weave_moe
+from weave_moe.testing import (
     assert_bitwise_equal,
     calc_diff,
     get_arch_major,
 )
-from deep_gemm.utils import align
+from weave_moe.utils import align
 
 
 def sm120_bf16_matrix(values, padded=False, offset=0, extra=5, tma=True):
@@ -75,10 +75,10 @@ def exercise_sm120_bf16_native(layout, shape, out_dtype, alpha, c_mode,
         if c_mode == 'different':
             torch.testing.assert_close(c.cpu(), c_values, rtol=0, atol=0)
 
-    original_pdl = deep_gemm.get_pdl()
-    deep_gemm.use_deterministic_algorithms(True)
+    original_pdl = weave_moe.get_pdl()
+    weave_moe.use_deterministic_algorithms(True)
     try:
-        deep_gemm.set_pdl(pdl)
+        weave_moe.set_pdl(pdl)
         for _ in range(3):
             d.fill_(float('nan'))
             run()
@@ -109,9 +109,9 @@ def exercise_sm120_bf16_native(layout, shape, out_dtype, alpha, c_mode,
                 torch.cuda.synchronize()
                 check()
     finally:
-        deep_gemm.set_pdl(original_pdl)
+        weave_moe.set_pdl(original_pdl)
         # This fixture starts and ends in the known nondeterministic default state.
-        deep_gemm.use_deterministic_algorithms(False)
+        weave_moe.use_deterministic_algorithms(False)
     print(f' > Native SM120 BF16: {layout=}, {shape=}, {out_dtype=}, {alpha=}, '
           f'{c_mode=}, {padded=}, {offset=}, {graph=}, {pdl=}')
 
@@ -130,9 +130,9 @@ def exercise_sm120_grouped_bf16(mode, alignment, groups, n=64, k=72,
     assert get_arch_major() == 12 and mode in ('labels', 'psum', 'masked')
     assert alignment in (32, 64, 128) and not (mode == 'masked' and (nn or zero_padding))
     expected_m = {32: 32, 64: 33, 128: 65}[alignment]
-    assert deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout(expected_m) == alignment
-    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
-    old_pdl = deep_gemm.get_pdl()
+    assert weave_moe.get_theoretical_mk_alignment_for_contiguous_layout(expected_m) == alignment
+    old_alignment = weave_moe.get_mk_alignment_for_contiguous_layout()
+    old_pdl = weave_moe.get_pdl()
     max_m = alignment + 3
     capacity = groups * 2 * alignment + alignment
     m = max_m if mode == 'masked' else capacity
@@ -182,7 +182,7 @@ def exercise_sm120_grouped_bf16(mode, alignment, groups, n=64, k=72,
 
     def run():
         if mode == 'masked':
-            deep_gemm.m_grouped_bf16_gemm_nt_masked(a, b, d, metadata, expected_m)
+            weave_moe.m_grouped_bf16_gemm_nt_masked(a, b, d, metadata, expected_m)
         else:
             kwargs = dict(use_psum_layout=mode == 'psum', ensure_zero_padding=zero_padding)
             if mode == 'psum' and not nn:
@@ -204,8 +204,8 @@ def exercise_sm120_grouped_bf16(mode, alignment, groups, n=64, k=72,
         assert (storage[~guard] == 19).all(), 'Grouped output modified storage outside D'
 
     try:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
-        deep_gemm.set_pdl(pdl)
+        weave_moe.set_mk_alignment_for_contiguous_layout(alignment)
+        weave_moe.set_pdl(pdl)
         expected, valid = inputs(0)
         for _ in range(3):
             d.fill_(7)
@@ -228,8 +228,8 @@ def exercise_sm120_grouped_bf16(mode, alignment, groups, n=64, k=72,
                 torch.cuda.synchronize()
                 check(expected, valid)
     finally:
-        deep_gemm.set_pdl(old_pdl)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_pdl(old_pdl)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
     print(f' > Native SM120 grouped BF16: {mode=}, {alignment=}, {groups=}, {n=}, {k=}, '
           f'{zero_padding=}, {all_empty=}, {graph=}, {pdl=}, {nn=}')
 
@@ -325,9 +325,9 @@ def exercise_sm120_k_grouped(api, groups, alignment, psum, out_dtype, c_mode,
         if quant:
             sf_a, sf_b = sa, sb
             if packed and total:
-                sf_a = deep_gemm.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(
+                sf_a = weave_moe.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(
                     sa, metadata, ks_cpu, gran, alignment, psum)
-                sf_b = deep_gemm.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(
+                sf_b = weave_moe.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(
                     sb, metadata, ks_cpu, gran, alignment, psum)
                 for sf, mn in ((sf_a, m), (sf_b, n)):
                     assert sf.dtype == torch.int32 and sf.is_contiguous()
@@ -350,7 +350,7 @@ def exercise_sm120_k_grouped(api, groups, alignment, psum, out_dtype, c_mode,
             torch.testing.assert_close(c.cpu(), cv, rtol=0, atol=0)
         if quant and total:
             for sf, mn in ((sa, m), (sb, n)):
-                packed_sf = deep_gemm.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(
+                packed_sf = weave_moe.get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(
                     sf, metadata, ks_cpu, gran, alignment, psum)[:word_prefix[-1]].cpu()
                 exponent = ((sf.cpu().view(torch.int32).to(torch.int64) >> 23) & 255)
                 cursor, expected_words = 0, []
@@ -366,10 +366,10 @@ def exercise_sm120_k_grouped(api, groups, alignment, psum, out_dtype, c_mode,
                 assert len(expected_packed) == word_prefix[-1]
                 torch.testing.assert_close(packed_sf[:len(expected_packed)], expected_packed, rtol=0, atol=0)
 
-    old_alignment, old_pdl = deep_gemm.get_mk_alignment_for_contiguous_layout(), deep_gemm.get_pdl()
+    old_alignment, old_pdl = weave_moe.get_mk_alignment_for_contiguous_layout(), weave_moe.get_pdl()
     try:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
-        deep_gemm.set_pdl(pdl)
+        weave_moe.set_mk_alignment_for_contiguous_layout(alignment)
+        weave_moe.set_pdl(pdl)
         expected, cv, lengths, word_prefix = inputs(0)
         for _ in range(3):
             d.fill_(float('nan'))
@@ -392,8 +392,8 @@ def exercise_sm120_k_grouped(api, groups, alignment, psum, out_dtype, c_mode,
                 torch.cuda.synchronize()
                 check()
     finally:
-        deep_gemm.set_pdl(old_pdl)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_pdl(old_pdl)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
     print(f' > Native SM120 K-grouped: {api=}, {groups=}, {alignment=}, {psum=}, {out_dtype=}, '
           f'{c_mode=}, {shape=}, {gran=}, {packed=}, {graph=}, {empty=}, {ks_mode=}, {word_prefix=}')
 
@@ -490,8 +490,8 @@ def exercise_sm120_dense_fp8_fp4(fmt, layout, shape, out_dtype, alpha, c_mode, s
     def run():
         sf_a, sf_b = sa, sb
         if sf_kind == 'packed':
-            sf_a = deep_gemm.get_mn_major_tma_aligned_packed_ue8m0_tensor(sa)
-            sf_b = deep_gemm.get_mn_major_tma_aligned_packed_ue8m0_tensor(sb)
+            sf_a = weave_moe.get_mn_major_tma_aligned_packed_ue8m0_tensor(sa)
+            sf_b = weave_moe.get_mn_major_tma_aligned_packed_ue8m0_tensor(sb)
             assert sf_a.dtype == sf_b.dtype == torch.int32
             assert sf_a.stride(0) == sf_b.stride(0) == 1
             assert sf_a.stride(1) == align(m, 4) and sf_b.stride(1) == align(n, 4)
@@ -528,9 +528,9 @@ def exercise_sm120_dense_fp8_fp4(fmt, layout, shape, out_dtype, alpha, c_mode, s
         if c_mode == 'different':
             torch.testing.assert_close(c.cpu(), cv, rtol=0, atol=0)
 
-    original_pdl = deep_gemm.get_pdl()
+    original_pdl = weave_moe.get_pdl()
     try:
-        deep_gemm.set_pdl(pdl)
+        weave_moe.set_pdl(pdl)
         for _ in range(3):
             d.fill_(float('nan'))
             run()
@@ -561,7 +561,7 @@ def exercise_sm120_dense_fp8_fp4(fmt, layout, shape, out_dtype, alpha, c_mode, s
                 torch.cuda.synchronize()
                 check()
     finally:
-        deep_gemm.set_pdl(original_pdl)
+        weave_moe.set_pdl(original_pdl)
     print(f' > Native SM120 dense quantized: {fmt=}, {layout=}, {shape=}, {out_dtype=}, '
           f'{alpha=}, {c_mode=}, {sf_kind=}, {grans=}, {padded=}, {graph=}, {pdl=}')
 
@@ -592,7 +592,7 @@ def exercise_sm120_quant_grouped(mode, fmt, alignment, sf_kind, grans=(32, 128),
     assert not padded_a or mode != 'masked'
     mn_b = nn and fmt != (True, True)
     expected_m = {32: 32, 64: 33, 128: 65}[alignment]
-    assert deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout(expected_m) == alignment
+    assert weave_moe.get_theoretical_mk_alignment_for_contiguous_layout(expected_m) == alignment
 
     def operand(rows, fp4, gran, mn_gran, phase, mn_major=False):
         raw, old_sf, decoded = sm120_dense_quantized(rows, k, fp4, gran, phase, mn_major)
@@ -660,7 +660,7 @@ def exercise_sm120_quant_grouped(mode, fmt, alignment, sf_kind, grans=(32, 128),
     recipes = dict(recipe_a=(mn_grans[0], grans[0]), recipe_b=(mn_grans[1], grans[1]))
 
     def packed(sf, rows, gran, psum=None):
-        result = deep_gemm.get_mn_major_tma_aligned_packed_ue8m0_tensor(sf, psum)
+        result = weave_moe.get_mn_major_tma_aligned_packed_ue8m0_tensor(sf, psum)
         words = (k + 4 * gran - 1) // (4 * gran)
         assert result.dtype == torch.int32 and result.shape[-2:] == (rows, words)
         assert result.stride(-2) == 1 and result.stride(-1) == align(rows, 4)
@@ -680,7 +680,7 @@ def exercise_sm120_quant_grouped(mode, fmt, alignment, sf_kind, grans=(32, 128),
         aa = a, sf_a
         bb = (b.transpose(1, 2), sf_b.transpose(1, 2)) if nn else (b, sf_b)
         if mode == 'masked':
-            function = deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked
+            function = weave_moe.m_grouped_fp8_fp4_gemm_nt_masked
             positional, kwargs = (metadata, expected_m), {}
         else:
             function = getattr(deep_gemm, f'm_grouped_fp8_fp4_gemm_{"nn" if nn else "nt"}_contiguous')
@@ -716,11 +716,11 @@ def exercise_sm120_quant_grouped(mode, fmt, alignment, sf_kind, grans=(32, 128),
             sentinel = torch.tensor(19, dtype=a.dtype).float().item()
             assert (storage_a.float()[~guard_a] == sentinel).all(), 'Grouped quantized input modified guard cells'
 
-    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
-    old_pdl = deep_gemm.get_pdl()
+    old_alignment = weave_moe.get_mk_alignment_for_contiguous_layout()
+    old_pdl = weave_moe.get_pdl()
     try:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
-        deep_gemm.set_pdl(pdl)
+        weave_moe.set_mk_alignment_for_contiguous_layout(alignment)
+        weave_moe.set_pdl(pdl)
         for _ in range(3):
             d.fill_(7)
             run()
@@ -747,8 +747,8 @@ def exercise_sm120_quant_grouped(mode, fmt, alignment, sf_kind, grans=(32, 128),
                 torch.cuda.synchronize()
                 check()
     finally:
-        deep_gemm.set_pdl(old_pdl)
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_pdl(old_pdl)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
     print(f' > Native SM120 grouped quantized: {mode=}, {fmt=}, {alignment=}, {sf_kind=}, '
           f'{grans=}, {mn_grans=}, {nn=}, {zero_padding=}, {all_empty=}, {graph=}, {pdl=}, '
           f'{defaults=}, {k=}, {n=}, {padded_a=}')

@@ -15,7 +15,7 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SCHEMA_PATH = ROOT / "deep_gemm" / "mega" / "knobs.py"
+SCHEMA_PATH = ROOT / "weave_moe" / "mega" / "knobs.py"
 BINDING_PATH = ROOT / "csrc" / "apis" / "weave_knobs.hpp"
 
 

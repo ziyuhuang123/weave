@@ -282,9 +282,9 @@ def check_obsolete_public_knobs(path: Path) -> List[str]:
 
 
 def check_schema_contract() -> List[str]:
-    """deep_gemm/mega/knobs.py must be exactly the 14-knob / 3-category contract."""
+    """weave_moe/mega/knobs.py must be exactly the 14-knob / 3-category contract."""
     errors: List[str] = []
-    path = ROOT / "deep_gemm" / "mega" / "knobs.py"
+    path = ROOT / "weave_moe" / "mega" / "knobs.py"
     try:
         spec = importlib.util.spec_from_file_location("weave_knob_schema_verify", path)
         module = importlib.util.module_from_spec(spec)

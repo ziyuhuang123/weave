@@ -1,8 +1,8 @@
 import torch
 import random
 
-import deep_gemm
-from deep_gemm.testing import (
+import weave_moe
+from weave_moe.testing import (
     bench_kineto,
     calc_diff, count_bytes
 )
@@ -27,9 +27,9 @@ def test_m_grouped_gemm_contiguous_tl() -> None:
                     assert a[0].is_contiguous() and b[0].is_contiguous()
                 if expand:
                     m_row_indices = torch.arange(0, m, dtype=torch.int32, device='cuda')
-                    getattr(deep_gemm.legacy, func_name)(a, b, d, (m_indices, m_row_indices))
+                    getattr(weave_moe.legacy, func_name)(a, b, d, (m_indices, m_row_indices))
                 else:
-                    getattr(deep_gemm.legacy, func_name)(a, b, d, m_indices)
+                    getattr(weave_moe.legacy, func_name)(a, b, d, m_indices)
                 d = torch.where((m_indices == -1).unsqueeze(1), torch.zeros_like(d), d)
                 diff = calc_diff(d, ref_d)
                 assert diff < 0.001, f'{m=}, {n=}, {k=}, {major_opt}, {diff:.5f}, alias={test_alias}'
@@ -37,7 +37,7 @@ def test_m_grouped_gemm_contiguous_tl() -> None:
 
         # noinspection PyShadowingNames
         def test_func():
-            deep_gemm.legacy.m_grouped_bf16_gemm_nt_contiguous_tl(a, b, d, m_indices)
+            weave_moe.legacy.m_grouped_bf16_gemm_nt_contiguous_tl(a, b, d, m_indices)
 
         t = bench_kineto(test_func, 'm_grouped_bf16_gemm_contiguous_tl_impl', suppress_kineto_output=True)
         print(f' > Perf ({num_groups=}, m={m:5}, n={n:5}, k={k:5}, layout={major_opt}): '
@@ -67,14 +67,14 @@ def test_k_grouped_gemm_contiguous_tl() -> None:
             for i, group_k in enumerate(aligned_ks_cpu):
                 k_start[i] = k_end[i-1] if i > 0 else 0
                 k_end[i] = k_start[i] + group_k
-            getattr(deep_gemm.legacy, func_name)(a, b, c, (k_indices, k_start, k_end), True)
+            getattr(weave_moe.legacy, func_name)(a, b, c, (k_indices, k_start, k_end), True)
             diff = calc_diff(c, ref_d)
             assert diff < 0.001, f'{m=}, {n=}, {k=}, {major_opt}, {diff:.5f}'
         k, a, b, c, d, ref_d, _, _ = generate_k_grouped_contiguous(num_groups, m, n, major_a, major_b, aligned_ks_cpu, use_ue8m0=False, use_bf16=True)
 
         # noinspection PyShadowingNames
         def test_func():
-            deep_gemm.legacy.b_fused_k_grouped_bf16_gemm_tn_contiguous_tl(a, b, c, (k_indices, k_start, k_end), True)
+            weave_moe.legacy.b_fused_k_grouped_bf16_gemm_tn_contiguous_tl(a, b, c, (k_indices, k_start, k_end), True)
 
         t = bench_kineto(test_func, 'b_fused_k_grouped_bf16_gemm_contiguous_tl_impl', suppress_kineto_output=True)
         print(f' > Perf ({num_groups=}, m={m:5}, n={n:5}, k={k:5}, layout={major_opt}): '
@@ -89,7 +89,7 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     test_m_grouped_gemm_contiguous_tl()
     test_k_grouped_gemm_contiguous_tl()

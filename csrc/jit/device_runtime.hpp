@@ -7,6 +7,7 @@
 
 #include "../utils/exception.hpp"
 #include "../utils/lazy_init.hpp"
+#include "../utils/process_exit.hpp"
 #include "compile_only.hpp"
 
 #define PYTORCH_SUPPORTS_GET_CUBLASLT_HANDLE (TORCH_VERSION_MAJOR > 2 or (TORCH_VERSION_MAJOR == 2 and TORCH_VERSION_MINOR >= 3))
@@ -33,7 +34,7 @@ public:
         // Whether to use PyTorch cuBLASLt
         // By default, we don't use it,
         // as `at::cuda::getCurrentCUDABlasLtHandle` has large CPU overhead with some PyTorch versions
-        use_pytorch_managed_cublaslt_handle = get_env<int>("DG_USE_PYTORCH_CUBLASLT_HANDLE", 0) > 0;
+        use_pytorch_managed_cublaslt_handle = get_env<int>("WEAVE_USE_PYTORCH_CUBLASLT_HANDLE", 0) > 0;
 #if not PYTORCH_SUPPORTS_GET_CUBLASLT_HANDLE
         DG_HOST_ASSERT(not use_pytorch_managed_cublaslt_handle and "PyTorch does not support to get cuBLASLt handle");
 #endif
@@ -41,17 +42,23 @@ public:
         // Whether to create workspace tensor on each call instead of holding one.
         // Enabled by compute-sanitizer tests, which trigger `cudaErrorCudartUnloading`
         // when the workspace tensor is destructed after CUDA driver shutdown.
-        use_temp_cublaslt_workspace = get_env<int>("DG_USE_TEMP_CUBLASLT_WORKSPACE", 0) > 0;
+        use_temp_cublaslt_workspace = get_env<int>("WEAVE_USE_TEMP_CUBLASLT_WORKSPACE", 0) > 0;
 
-        if (not use_pytorch_managed_cublaslt_handle)
+        if (not use_pytorch_managed_cublaslt_handle) {
             DG_CUBLASLT_CHECK(cublasLtCreate(&cublaslt_handle));
+            register_process_exit_flag();
+        }
 
         if (not use_temp_cublaslt_workspace)
             cublaslt_workspace = torch::empty({kCublasLtWorkspaceSize}, dtype(torch::kByte).device(at::kCUDA));
     }
 
     ~DeviceRuntime() noexcept(false) {
-        if (not use_pytorch_managed_cublaslt_handle)
+        // Never destroy during process exit: this runs from __run_exit_handlers,
+        // where the library's own teardown may already have freed the context.
+        // Measured abort: cublasLtDestroy -> cublasLtShutdownCtx -> free ->
+        // "double free or corruption (!prev)". See process_exit.hpp.
+        if (not use_pytorch_managed_cublaslt_handle and not process_exiting())
             DG_CUBLASLT_CHECK(cublasLtDestroy(cublaslt_handle));
     }
 
@@ -89,7 +96,7 @@ public:
 
     std::string get_arch(const bool& number_only = false,
                          const bool& support_arch_family = false) {
-        // Compile-only override (`DG_JIT_COMPILE_ONLY=1` + `DG_JIT_TARGET_ARCH`)
+        // Compile-only override (`WEAVE_JIT_COMPILE_ONLY=1` + `WEAVE_JIT_TARGET_ARCH`)
         if (const auto target_arch = compile_only_target_arch(); target_arch.has_value()) {
             if (not number_only)
                 return *target_arch;
@@ -126,10 +133,6 @@ public:
         if (num_sms == 0)
             num_sms = compile_only_target_num_sms().value_or(get_prop()->multiProcessorCount);
         return num_sms;
-    }
-
-    int get_l2_cache_size() {
-        return get_prop()->l2CacheSize;
     }
 
     void set_tc_util(const int& new_tc_util) {

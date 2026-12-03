@@ -2,13 +2,15 @@ cmake-build-*
 .idea
 .DS_Store
 build
+build_asan
+build_release
 dist
 *.egg-info
 *.pyc
 
 # Third-party links created by `setup.py develop`
-deep_gemm/include/cute
-deep_gemm/include/cutlass
+weave_moe/include/cute
+weave_moe/include/cutlass
 
 # VS Code settings
 /.vscode
@@ -21,7 +23,12 @@ deep_gemm/include/cutlass
 stubs/
 
 # Symlinks to compiled extensions
-deep_gemm/*.so
+weave_moe/*.so
+weave_moe/include/deep_gemm/impls/amd/ep8/runtime/*.so
+weave_moe/include/deep_gemm/impls/amd/ep8/support/*.so
 
 # Agent scratch space (remote harnesses, pulled artifacts, compile probes)
 .qwen_tmp/
+# Local wheel builds
+dist_local/
+tools/libaborttrace.so

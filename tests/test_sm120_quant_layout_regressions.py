@@ -2,8 +2,8 @@ import pytest
 import random
 import torch
 
-import deep_gemm
-from deep_gemm.testing import get_arch_major, test_filter
+import weave_moe
+from weave_moe.testing import get_arch_major, test_filter
 from sm120_exercise import sm120_dense_quantized
 
 
@@ -20,7 +20,7 @@ def test_sm120_symmetric_fp4_mn(mn_a, mn_b, dtype):
     expected = ar @ br.T
     for _ in range(3):
         d.fill_(float('nan'))
-        deep_gemm.fp8_fp4_gemm_nt(a, b, d, recipe=(1, 1, 32))
+        weave_moe.fp8_fp4_gemm_nt(a, b, d, recipe=(1, 1, 32))
         torch.testing.assert_close(d.cpu().float(), expected,
                                    rtol=0.008 if dtype == torch.bfloat16 else 2e-4,
                                    atol=0.02 if dtype == torch.bfloat16 else 1e-4)
@@ -62,16 +62,16 @@ def test_sm120_legacy_sf_orientation(api, orientation, contiguous):
     sa, sb = sf_input(sa_parts), sf_input(sb_parts)
     d = torch.empty((len(ks), m, n), dtype=torch.float32, device='cuda')
     metadata = torch.tensor(ks, dtype=torch.int32, device='cuda')
-    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    old_alignment = weave_moe.get_mk_alignment_for_contiguous_layout()
     try:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(128)
+        weave_moe.set_mk_alignment_for_contiguous_layout(128)
         for _ in range(3):
             d.fill_(0.25)
             getattr(deep_gemm, f'k_grouped_fp8_gemm_{api}_contiguous')(
                 (a, sa), (b, sb), d, list(ks), metadata, c=d, recipe=(1, 1, gran))
             torch.testing.assert_close(d.cpu(), torch.stack(expected), rtol=2e-4, atol=1e-4)
     finally:
-        deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+        weave_moe.set_mk_alignment_for_contiguous_layout(old_alignment)
 
 
 if __name__ == '__main__':
@@ -79,7 +79,7 @@ if __name__ == '__main__':
     random.seed(0)
 
     print('Library path:')
-    print(f' > {deep_gemm.__path__}\n')
+    print(f' > {weave_moe.__path__}\n')
 
     for mn_a, mn_b in ((False, True), (True, False), (True, True)):
         for dtype in (torch.bfloat16, torch.float32):

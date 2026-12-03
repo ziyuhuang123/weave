@@ -3,8 +3,8 @@ import sys
 
 import torch
 
-import deep_gemm
-from deep_gemm.testing import (
+import weave_moe
+from weave_moe.testing import (
     assert_bitwise_equal,
     bench_kineto,
     calc_diff,
@@ -12,7 +12,7 @@ from deep_gemm.testing import (
     get_arch_major,
     test_filter,
 )
-from deep_gemm.utils import align
+from weave_moe.utils import align
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'third-party'))
 from tilelang_ops import ref_mhc  # noqa: E402
@@ -96,7 +96,7 @@ def run_mega_mhc(inputs, outputs, **overrides):
     kwargs = {**inputs, **outputs}
     kwargs.pop('y_shared_sf_storage', None)
     kwargs.update(overrides)
-    deep_gemm.mega_mhc(**kwargs)
+    weave_moe.mega_mhc(**kwargs)
 
 
 def logical_outputs(result, shared_sf_block_m=None):
@@ -137,7 +137,7 @@ def test_mega_mhc_api_contract() -> None:
 
     # Deterministic mode selects fixed Split-K independently for every invocation
     outputs = make_outputs(inputs, 'bf16')
-    deep_gemm.use_deterministic_algorithms(True)
+    weave_moe.use_deterministic_algorithms(True)
     try:
         run_mega_mhc(inputs, outputs)
         expected = {name: tensor.clone() for name, tensor in logical_outputs(outputs).items()}
@@ -145,7 +145,7 @@ def test_mega_mhc_api_contract() -> None:
         for name, tensor in logical_outputs(outputs).items():
             assert_bitwise_equal(tensor, expected[name], f'Deterministic invocation: {name}')
     finally:
-        deep_gemm.use_deterministic_algorithms(False)
+        weave_moe.use_deterministic_algorithms(False)
 
     # A stream must initialize its split barriers before CUDA Graph capture
     expected_outputs = make_outputs(inputs, 'bf16')

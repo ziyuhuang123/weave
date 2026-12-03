@@ -1,0 +1,178 @@
+Weave MoE (weave-moe)
+Copyright (c) 2025-2026 The Weave Authors
+
+This product includes software developed by third parties. The full text of
+each applicable license is reproduced below. The same notice is shipped inside
+the wheel as `weave_moe/THIRD_PARTY_LICENSES`.
+
+--------------------------------------------------------------------------------
+1. Weave MoE — derivation from DeepGEMM
+--------------------------------------------------------------------------------
+
+Weave MoE is forked and extended from DeepSeek-AI/DeepGEMM
+(https://github.com/deepseek-ai/DeepGEMM), MIT License,
+Copyright (c) 2025 DeepSeek. The Weave extensions (fused EP All-to-All +
+GEMM1 + SwiGLU + GEMM2 MegaMoE kernels, the measured L0/L1/L2 cost model and
+the `weave_moe` Python package) are Copyright (c) 2025-2026 The Weave Authors
+and are distributed under the same MIT License (see LICENSE).
+
+MIT License
+
+Copyright (c) 2025 DeepSeek
+Copyright (c) 2025-2026 The Weave Authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+2. DeepJIT (third-party/deep_jit)
+--------------------------------------------------------------------------------
+
+The header-only JIT runtime in `third-party/deep_jit/include/deep_jit` comes
+from DeepSeek-AI/DeepJIT (https://github.com/deepseek-ai/DeepJIT),
+MIT License, Copyright (c) 2025 DeepSeek. It is compiled into the
+`weave_moe._C` extension at build time.
+
+MIT License
+
+Copyright (c) 2025 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+3. NVIDIA CUTLASS / CuTe (third-party/cutlass)
+--------------------------------------------------------------------------------
+
+Only the C++ header directories `include/cute` and `include/cutlass` of
+NVIDIA/cutlass (https://github.com/NVIDIA/cutlass) are redistributed, as
+`weave_moe/include/cute` and `weave_moe/include/cutlass` inside the wheel, so
+that the runtime JIT compiler can build kernels on the user's machine.
+No other part of CUTLASS is included. In particular the `python/CuTeDSL`
+subtree, which is licensed under a separate NVIDIA End User License Agreement,
+is NOT part of this distribution.
+
+Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: BSD-3-Clause
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------------
+4. AMD Composable Kernel (CK)
+--------------------------------------------------------------------------------
+
+The vendored headers under
+`weave_moe/include/deep_gemm/impls/amd/third_party_overlay/overlay_gemm2/ck/`
+are derived from ROCm/composable_kernel
+(https://github.com/ROCm/composable_kernel), MIT License,
+Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
+Each vendored file retains its original copyright and SPDX header.
+
+MIT License
+
+Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+5. AMD ROCm AITER
+--------------------------------------------------------------------------------
+
+The configuration tables and operator excerpts under
+`weave_moe/include/deep_gemm/impls/amd/third_party_overlay/`
+(`v956_stage1_body.hpp`, `gemm2_configs_v1010_hip.hpp`,
+`official_m16_m32_configs_v1262.hpp`, `m16_packet_support.hpp`) and
+`weave_moe/include/deep_gemm/impls/amd/include/v1265_m16_raw_body.hpp`
+are derived from ROCm/aiter (https://github.com/ROCm/aiter), MIT License,
+Copyright (c) 2024-2025, Advanced Micro Devices, Inc.
+
+MIT License
+
+Copyright (c) 2024-2025, Advanced Micro Devices, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

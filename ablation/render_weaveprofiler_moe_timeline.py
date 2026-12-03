@@ -1335,13 +1335,6 @@ def add_stage_collections(ax, rectmap, zbase=2, classes=None, colors=None):
         ax.add_collection(pc)
 
 
-def _legend_order(handles, ncol):
-    """Matplotlib fills legend columns first; reorder so the rows read left-to-right."""
-    nrow = -(-len(handles) // ncol)
-    grid = [handles[r * ncol:(r + 1) * ncol] for r in range(nrow)]
-    return [grid[r][c] for c in range(ncol) for r in range(nrow) if c < len(grid[r])]
-
-
 def _bbox_overlap(b1, b2, tol=0.4):
     return min(b1.x1, b2.x1) - max(b1.x0, b2.x0) > tol and min(b1.y1, b2.y1) - max(b1.y0, b2.y0) > tol
 

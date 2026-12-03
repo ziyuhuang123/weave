@@ -45,21 +45,21 @@ public:
         DG_HOST_ASSERT(not cuda_home.empty());
         DG_HOST_ASSERT(not cuobjdump_path.empty());
 
-        // Cache settings
-        cache_dir_path = std::filesystem::path(get_env<std::string>("HOME")) / ".deep_gemm";
-        if (const auto env_cache_dir_path = get_env<std::string>("DG_JIT_CACHE_DIR"); not env_cache_dir_path.empty())
+        // Cache settings: never share upstream deep_gemm's ~/.deep_gemm root.
+        cache_dir_path = std::filesystem::path(get_env<std::string>("HOME")) / ".cache" / "weave_moe" / "jit";
+        if (const auto env_cache_dir_path = get_env<std::string>("WEAVE_JIT_CACHE_DIR"); not env_cache_dir_path.empty())
             cache_dir_path = env_cache_dir_path;
 
         // The compiler flags applied to all derived compilers
         signature = "unknown-compiler";
         flags = fmt::format("-std=c++{} --diag-suppress=39,161,174,177,186,940 "
                             "--ptxas-options=--register-usage-level=10",
-                            get_env<int>("DG_JIT_CPP_STANDARD", 20));
-        if (get_env<int>("DG_JIT_PTXAS_CHECK", 0) == 2)
+                            get_env<int>("WEAVE_JIT_CPP_STANDARD", 20));
+        if (get_env<int>("WEAVE_JIT_PTXAS_CHECK", 0) == 2)
             flags += " --ptxas-options=--verbose,--warn-on-spills";
-        else if (get_env("DG_JIT_DEBUG", 0) or get_env("DG_JIT_PTXAS_VERBOSE", 0) or get_env("DG_JIT_PTXAS_CHECK", 0))
+        else if (get_env("WEAVE_JIT_DEBUG", 0) or get_env("WEAVE_JIT_PTXAS_VERBOSE", 0) or get_env("WEAVE_JIT_PTXAS_CHECK", 0))
             flags += " --ptxas-options=--verbose,--warn-on-local-memory-usage";
-        if (get_env("DG_JIT_WITH_LINEINFO", 0))
+        if (get_env("WEAVE_JIT_WITH_LINEINFO", 0))
             flags += " -Xcompiler -rdynamic -lineinfo";
     }
 
@@ -103,7 +103,7 @@ public:
         const auto kernel_signature = fmt::format("{}$${}$${}$${}", name, signature, flags, code);
         const auto dir_path = cache_dir_path / "cache" / fmt::format("kernel.{}.{}", name, get_hex_digest(kernel_signature));
 
-        // Compile-only mode (`DG_JIT_COMPILE_ONLY=1`): never load the cubin, so a target
+        // Compile-only mode (`WEAVE_JIT_COMPILE_ONLY=1`): never load the cubin, so a target
         // arch that differs from the physical device can still be compiled
         const bool compile_only = compile_only_enabled();
         if (compile_only and std::filesystem::exists(dir_path / "kernel.cubin"))
@@ -123,7 +123,7 @@ public:
 
         // Compile into the temporary directory
         const auto tmp_cubin_path = tmp_dir_path / "kernel.cubin";
-        if (get_env<int>("DG_JIT_DUMP_ASM") or get_env<int>("DG_JIT_DUMP_PTX")) {
+        if (get_env<int>("WEAVE_JIT_DUMP_ASM") or get_env<int>("WEAVE_JIT_DUMP_PTX")) {
             const auto tmp_ptx_path = tmp_dir_path / "kernel.ptx";
             compile(code, tmp_dir_path, tmp_cubin_path, tmp_ptx_path);
         } else {
@@ -131,7 +131,7 @@ public:
         }
 
         // Disassemble if needed
-        if (get_env<int>("DG_JIT_DUMP_ASM") or get_env<int>("DG_JIT_DUMP_SASS")) {
+        if (get_env<int>("WEAVE_JIT_DUMP_ASM") or get_env<int>("WEAVE_JIT_DUMP_SASS")) {
             const auto tmp_sass_path = tmp_dir_path / "kernel.sass";
             disassemble(tmp_cubin_path, tmp_sass_path);
         }
@@ -164,7 +164,7 @@ public:
     static void disassemble(const std::filesystem::path &cubin_path, const std::filesystem::path &sass_path) {
         // Disassemble the CUBIN file to SASS
         const auto command = fmt::format("{} --dump-sass {} > {}", cuobjdump_path.c_str(), cubin_path.c_str(), sass_path.c_str());
-        if (get_env("DG_JIT_DEBUG", 0) or get_env("DG_JIT_PRINT_COMPILER_COMMAND", 0))
+        if (get_env("WEAVE_JIT_DEBUG", 0) or get_env("WEAVE_JIT_PRINT_COMPILER_COMMAND", 0))
             printf("Running cuobjdump command: %s\n", command.c_str());
         const auto [return_code, output] = call_external_command(command);
         if (return_code != 0) {
@@ -207,7 +207,7 @@ public:
     NVCCCompiler() {
         // Override the compiler signature
         nvcc_path = cuda_home / "bin" / "nvcc";
-        if (const auto env_nvcc_path = get_env<std::string>("DG_JIT_NVCC_COMPILER"); not env_nvcc_path.empty())
+        if (const auto env_nvcc_path = get_env<std::string>("WEAVE_JIT_NVCC_COMPILER"); not env_nvcc_path.empty())
             nvcc_path = env_nvcc_path;
         const auto [nvcc_major, nvcc_minor] = get_nvcc_version();
         signature = fmt::format("NVCC{}.{}", nvcc_major, nvcc_minor);
@@ -233,7 +233,7 @@ public:
         const auto compile_dir = make_tmp_dir();
         const auto command = fmt::format("cd {} && {} {} -cubin -o {} {}",
             compile_dir.c_str(), nvcc_path.c_str(), code_path.c_str(), cubin_path.c_str(), flags);
-        if (get_env("DG_JIT_DEBUG", 0) or get_env("DG_JIT_PRINT_COMPILER_COMMAND", 0))
+        if (get_env("WEAVE_JIT_DEBUG", 0) or get_env("WEAVE_JIT_PRINT_COMPILER_COMMAND", 0))
             printf("Running NVCC command: %s\n", command.c_str());
         const auto [return_code, output] = call_external_command(command);
         if (return_code != 0) {
@@ -245,7 +245,7 @@ public:
         if (ptx_path.has_value()) {
             const auto ptx_command = fmt::format("cd {} && {} {} -ptx -o {} {}",
                 compile_dir.c_str(), nvcc_path.c_str(), code_path.c_str(), ptx_path->c_str(), flags);
-            if (get_env("DG_JIT_DEBUG", 0) or get_env("DG_JIT_PRINT_COMPILER_COMMAND", 0))
+            if (get_env("WEAVE_JIT_DEBUG", 0) or get_env("WEAVE_JIT_PRINT_COMPILER_COMMAND", 0))
                 printf("Running NVCC PTX command: %s\n", ptx_command.c_str());
             const auto [ptx_return_code, ptx_output] = call_external_command(ptx_command);
             if (ptx_return_code != 0) {
@@ -255,10 +255,10 @@ public:
         }
 
         // Check local memory usage
-        //   DG_JIT_PTXAS_CHECK=1: no local memory at all (upstream semantics; a stack frame also fails)
-        //   DG_JIT_PTXAS_CHECK=2: no register spill (0 B spill stores and 0 B spill loads); a
+        //   WEAVE_JIT_PTXAS_CHECK=1: no local memory at all (upstream semantics; a stack frame also fails)
+        //   WEAVE_JIT_PTXAS_CHECK=2: no register spill (0 B spill stores and 0 B spill loads); a
         //                         non-spill stack frame from local arrays / printf is allowed
-        const auto ptxas_check = get_env<int>("DG_JIT_PTXAS_CHECK", 0);
+        const auto ptxas_check = get_env<int>("WEAVE_JIT_PTXAS_CHECK", 0);
         if (ptxas_check == 2) {
             const std::regex spill_re(R"((\d+) bytes spill stores, (\d+) bytes spill loads)");
             bool spilled = std::regex_search(output, std::regex(R"(spilled\s+to\s+local\s+memory)", std::regex::icase));
@@ -272,7 +272,7 @@ public:
         }
 
         // Print PTXAS log
-        if (get_env("DG_JIT_DEBUG", 0) or get_env("DG_JIT_PTXAS_VERBOSE", 0))
+        if (get_env("WEAVE_JIT_DEBUG", 0) or get_env("WEAVE_JIT_PTXAS_VERBOSE", 0))
             printf("%s", output.c_str());
     }
 };
@@ -296,7 +296,7 @@ public:
         std::string pch_flags;
         if (major > 12 or minor >= 8) {
             pch_flags = "--pch ";
-            if (get_env<int>("DG_JIT_DEBUG", 0))
+            if (get_env<int>("WEAVE_JIT_DEBUG", 0))
                 pch_flags += "--pch-verbose=true ";
         }
 
@@ -327,7 +327,7 @@ public:
             option_cstrs.push_back(opt.c_str());
 
         // Print compiler command if requested
-        if (get_env<int>("DG_JIT_DEBUG", 0) or get_env<int>("DG_JIT_PRINT_COMPILER_COMMAND", 0)) {
+        if (get_env<int>("WEAVE_JIT_DEBUG", 0) or get_env<int>("WEAVE_JIT_PRINT_COMPILER_COMMAND", 0)) {
             printf("Compiling JIT runtime with NVRTC options: ");
             for (const auto& opt: options)
                 printf("%s ", opt.c_str());
@@ -342,7 +342,7 @@ public:
         // Get and print compiler log
         size_t log_size;
         DG_NVRTC_CHECK(nvrtcGetProgramLogSize(program, &log_size));
-        if (get_env<int>("DG_JIT_DEBUG", 0) or compile_result != NVRTC_SUCCESS) {
+        if (get_env<int>("WEAVE_JIT_DEBUG", 0) or compile_result != NVRTC_SUCCESS) {
             if (compile_result != NVRTC_SUCCESS)
                 DG_HOST_ASSERT(log_size > 1);
             if (log_size > 1) {
@@ -378,7 +378,7 @@ public:
 };
 
 static auto compiler = LazyInit<Compiler>([]() -> std::shared_ptr<Compiler> {
-    if (get_env<int>("DG_JIT_USE_NVRTC", 0)) {
+    if (get_env<int>("WEAVE_JIT_USE_NVRTC", 0)) {
         return std::make_shared<NVRTCCompiler>();
     } else {
         return std::make_shared<NVCCCompiler>();
