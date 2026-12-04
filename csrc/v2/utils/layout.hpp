@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Verbatim upstream host snapshot -- DO NOT EDIT THE BODY.
-// Source: sgl-project/DeepGEMM release/v0.2.9 (sgl_deep_gemm 0.2.9), csrc/utils/layout.hpp
-// Upstream commit a40e4ac70513077d09d2b67f685ec4cef1d868e5, MIT License.
+// Source: sgl-project/DeepGEMM dev, csrc/utils/layout.hpp
+// Upstream commit 6b106787ad0fb9463a1e524083ccbf65169ea929, MIT License.
 // Copied by tools/import_upstream_v2_host.py; the only changes are the include root
 // (<deep_gemm/...> -> <deep_gemm/v2/...>), the enclosing namespace
 // (deep_gemm -> deep_gemm::v2) and the `_v2` JIT kernel name, so this host code drives
@@ -133,7 +133,8 @@ static torch::Tensor check_sf_layout(const torch::Tensor& sf,
             DG_HOST_ASSERT(sf.stride(-3) == sf.stride(-1) * sf.size(-1));
         // Check contiguity in the MN direction
         DG_HOST_ASSERT(sf.stride(-2) == 1 or mn == 1);
-        const auto compact_stride = get_tma_aligned_size(mn, sf.element_size());
+        // One MN row per `gran_mn` elements, so the packed rows are TMA-aligned per row block
+        const auto compact_stride = get_tma_aligned_size(ceil_div(mn, gran_mn), sf.element_size());
         DG_HOST_ASSERT(sf.stride(-1) >= compact_stride);
         DG_HOST_ASSERT(sf.stride(-1) % 4 == 0);
     }

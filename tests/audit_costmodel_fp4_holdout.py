@@ -1,6 +1,6 @@
 """Independent recomputation + integrity/leakage audit of the B300 EP4 fp4/bf16 cost-model runs.
 
-Two groups are reported separately (COMMON_RULES 12):
+Two groups are reported separately (calibration and validation must stay disjoint):
   reference : val_<model>_<mma>_ep4.json  S=1024/4096/8192/16384 x 6 routings  (24 cells)
   holdout   : ho_<model>_<mma>_ep4.json   S=2048/6144/12288 x zipf:0.7/1.2/2.0 (9 cells)
 The pass/fail verdict is taken from the HOLDOUT group only.

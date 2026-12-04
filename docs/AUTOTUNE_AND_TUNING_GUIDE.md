@@ -8,7 +8,7 @@
 
 传统的按 `S` 分桶静态配置之所以不够，是因为在同一个全局 Token 数 `S` 下，路由分布的偏斜度与跨卡命中率会大幅改变活跃专家数、GEMM 的 M-tile 总数（即专家权重从 HBM 流式读取的遍数）以及暴露在关键路径上的跨卡流量，从而直接翻转最优的 GEMM 分块元组与通信配置。这些差异只能从当步路由特征在线算出，无法靠 `S` 分桶表预先静态指定。
 
-一个**有已发布回执、可逐步复算**的完整算例见 [cost-model.md](cost-model.md)：H20 EP8 `qwen3.8-2.4t`、`S=1024`、`zipf:1.5` 路由下，瓶颈 rank 5 拿到 2029 行（八卡均值 1280），单个专家独占 972 行；模型选中 `h32x64+comm`，预测 1443.682 µs、实测 1545.888 µs，恰为该格实测最优臂（regret 0），相对编译默认 2066.576 µs 为 0.748×。
+一个**有已发布回执、可逐步复算**的完整算例见 [cost-model.md](cost-model.md)：H20 EP8 `qwen3.8-2.4t`、`S=1024`、`zipf:1.5` 路由下，瓶颈 rank 5 拿到 2029 行（八卡均值 1280），单个专家独占 972 行；模型选中 `h32x64`，预测 1424.970 µs、实测 1518.96 µs，该格实测最优臂为 `h64+comm` 1490.72 µs（regret 1.89%，平局噪声带内，照实列出），相对编译默认 2050.464 µs 为 0.741×。
 
 ---
 
@@ -47,9 +47,18 @@
 
 *数据来源注释*：
 - ¹ `tests/fixtures/hw_b300_ep4.json`（由 `tests/fixtures/b300_{pass1,sweep}.jsonl` 经 `hwprobe.reduce` 归约）。
-- ² SM103 单卡（EP1）实测 `hwprobe` 输出（25 行）。
-- ³ SM100 双卡（EP2，CC 10.0，152 SM）实测 `hwprobe` 输出（442 行）。
-- ⁴ H20 四卡（EP4，CC 9.0，78 SM）实测 `hwprobe` 经 `hwprobe.reduce` 归约。
+  **这一列随仓库发布**，`python scripts/verify_docs_numbers.py` 会逐项复算（含脚注 ⁶）。
+- ² SM103 单卡（EP1）实测 `hwprobe` 输出（25 行）。**原始输出未随仓库发布。**
+- ³ SM100 双卡（EP2，CC 10.0，152 SM）实测 `hwprobe` 输出（442 行）。**原始输出未随仓库发布。**
+- ⁴ H20 四卡（EP4，CC 9.0，78 SM）实测 `hwprobe` 经 `hwprobe.reduce` 归约。**归约结果未随仓库发布。**
+
+> **可复算范围**：上表只有第一列（SM103 EP4）及其脚注 ⁶ 有随仓库发布的回执。
+> 第二、三、四列与脚注 ⁵ ⁷ ⁸ ⁹ 是当时实测的记录值，仓库里没有对应文件，因此
+> `scripts/verify_docs_numbers.py` 不校验它们，也无法从干净 clone 复算。
+> 要在自己的硬件上重新得到这些常数，跑 `weave-moe hwprobe --ep <EP>`。
+> 随仓库发布的 H20 **EP8** L0 常数是另一组测量，见
+> [`results/costmodel/h20_ep8/hw_h20_ep8.json`](../results/costmodel/h20_ep8/hw_h20_ep8.json)
+> 与 [cost-model.md](cost-model.md)，那一组是被校验的。
 - ⁵ H20 在每 SM 16 warp × 4 KiB（64 KiB/SM）在途字节下读带宽为 `2663.41 GB/s`，尚未完全触及 HBM 物理峰值（`copy` 读写合计达 `3076.62 GB/s`）。
 - ⁶ SM103 EP4 在 128 SM、`w=8` 时 `B_in` 达 `915.09 GB/s`（148 SM 全开时静态切分存在慢 SM 拖尾，回落至 `639.79 GB/s`）。
 - ⁷ SM100 EP2 在 128 SM 时 `B_in(w=4)=596.75 GB/s`、`B_in(w=8)=1685.64 GB/s`。
@@ -134,14 +143,15 @@ $$\text{variant} = \underbrace{\texttt{WEAVE\_GEMM1\_CONFIG}}_{\text{BM}_1:\text
 
 | 模型 | `S` | `uniform / concentrated / spread` | `skew / zipf:1.0 / zipf:1.5` |
 |---|---:|---|---|
-| `qwen3.8-2.4t` | 8192 | `h32x64+comm` | `zipf:1.0 / zipf:1.5` → `h_split`，`skew` 仍为 `h32x64+comm` |
-| `qwen3.8-2.4t` | 16384 | `h32x64+comm` | `zipf:1.0 / zipf:1.5` → `h_split`，`skew` 仍为 `h32x64+comm` |
-| `minimax-m3` | 1024 | `h64+comm` | `h32x64` |
-| `qwen3.5-122b` | 1024 | `h64` | `h32x64` |
-| `qwen3.5-35b` | 16384 | `h128`（`concentrated` 例外，选 `h32x64`） | `h128` |
+| `minimax-m3` | 256 | `h32x64+comm` | `h32x64` |
+| `qwen3.8-2.4t` | 256 | `h32x64+comm` | `skew / zipf:1.5` → `h32x64`，`zipf:1.0` 仍为 `h32x64+comm` |
+| `qwen3.5-122b` | 256 | `h32x64` | `skew` → `h32x64+comm`，`zipf:1.0 / zipf:1.5` 仍为 `h32x64` |
+| `qwen3.5-35b` | 16384 | `uniform / spread` → `h64`，`concentrated` → `h64+comm` | `h64+comm` |
+| `dskv4-flash` | 16384 | `h64+comm` | `skew / zipf:1.0` → `h64+comm`，`zipf:1.5` → `h_split` |
 
-注意 `qwen3.8-2.4t` 在 `S=1024` 与 `S=4096` 上六种路由**都**选 `h32x64+comm`：路由自适应并不意味
-着每格都翻转，而是只在成本曲线确实交叉时才翻转。按 `S` 分桶的静态表无法表达上表中任何一种翻转。
+注意 `qwen3.8-2.4t` 在 `S=1024` 上六种路由**都**选 `h32x64`、在 `S=4096` 上**都**选
+`h32x64+comm`：路由自适应并不意味着每格都翻转，而是只在成本曲线确实交叉时才翻转。按 `S` 分桶的
+静态表无法表达上表中任何一种翻转。
 
 多卡（EP>=2）下通信配置同样是候选：`--design comm` 会为每个通信变体单独拟合 $(\pi, \psi)$ 项，
 使低跨卡流量路由与高跨卡流量路由在同一 `S` 下可以选到不同的通信通路。
@@ -157,23 +167,37 @@ $$\text{variant} = \underbrace{\texttt{WEAVE\_GEMM1\_CONFIG}}_{\text{BM}_1:\text
 ```text
 weave_mega_moe(y, l1_weights, l2_weights, sym_buffer, site=layer_id, config=None)
   └─► selector.RuntimeSelector.select(sym_buffer, num_tokens, mma_type, site=site, config=config)
-        ├─► [Eager，固定滞后 WEAVE_COSTMODEL_LAG（默认 1）]
-        │     └─► FixedLagFeatureTracker.step(...)（weave_moe/mega/features.py）
-        │           • 单一预分配 GPU int32 向量 (E + 2*world) + (lag + 1) pinned CPU 环槽
-        │           • GPU 端 _C.extract_routing_vec（0-token 空闲卡照常执行 all_reduce，零失步）
-        │           • 非阻塞 D2H 拷贝入当前环槽；读取第 n - lag 步已就绪向量
-        │           • _C.reduce_routing_vec 生成整数特征矩阵
+        ├─► [Eager] periodic.PeriodicEngine.select(...)（weave_moe/mega/periodic.py:267 调用点）
+        │     • 每 RECOMPUTE_N=16 步才重算一次（periodic.py:40）。非重算步直接返回缓存的
+        │       Selection：零特征提取、零 collective、零 D2H、零代价模型算术
+        │     • 重算步、且经 weave_mega_moe 调用（defer_sample=True）时，select() 不做任何
+        │       kernel 前 GPU 操作；record_sample() 在 MegaMoE 之后跑 _C.extract_routing_vec
+        │       （此时 topk_idx 无竞争），并在该步最后一个 site 之后把全部 site 的**一次**
+        │       批量 all_reduce + 非阻塞 D2H 放到专用 CUDA side stream（主流水零气泡）
+        │     • 直接调用 selector.select（defer_sample=False）时在 select() 内同步提取，
+        │       并在重算步第一个 site 上批量 all_reduce + 异步 D2H
+        │     • 特征缓冲是 BatchedFeaturePipeline(sym_buffer)（features.py:369，capacity=256 行
+        │       × (E + 2*world) 的 GPU int32 + 等长 pinned CPU），按 buffer 复用、定长
+        │     • 0-token 空闲卡照常参与同一次 all_reduce，零失步
+        │     • decode（全局一致 num_global_tokens <= DECODE_GLOBAL_TOKENS=128，periodic.py:41）
+        │       走缓存的确定性固定配置：零提取、零 collective、零 pipeline 分配
+        │     • 近似平局（相对 margin < PIN_MARGIN=0.01）或单变体 profile 按 token 桶固定
         ├─► [CUDA Graph Capture 模式] 复用捕获前为 (sym_buffer, site) 固定的配置（零 collective）
-        └─► costmodel.select_matrix(prof, rows, bms)  ──► argmin_v T_v
+        └─► costmodel.select_table_vec ──► _C.select_variant_from_vec（统一 C++ CoeffTable 选择器；
+              未编译扩展时用逐位等价的 flat-table Python 回退）──► argmin_v T_v
               └─► 返回不可变 WeaveConfig，作为 WeaveLaunchConfig 直接传入 C++
 ```
 
-### 4.2 固定滞后环形缓冲与 CUDA Graph 行为
+### 4.2 周期批量特征流水与 CUDA Graph 行为
 
-- **固定内存与固定滞后（默认 `WEAVE_COSTMODEL_LAG=1`）**：每个 `(sym_buffer, site)` 只分配一份
-  `E + 2*world` GPU 缓冲区与 `lag + 1` 个 pinned CPU 槽位，显存与主存不随步数或变长 `num_tokens`
-  增长。即使某些 rank 当步收到 `0` 个 token，所有 rank 仍以相同次数执行 `dist.all_reduce`，
-  并消费同一步 `n - lag` 的全规约结果，保证跨卡选参严格一致。
+- **定长内存与周期重算（`RECOMPUTE_N=16`）**：每个 buffer 复用一个 `BatchedFeaturePipeline`
+  （`capacity=256` 行 × `E + 2*world` 的 GPU int32 缓冲 + 等长 pinned CPU 缓冲，
+  `features.py:384-385`），显存与主存不随步数或变长 `num_tokens` 增长；写入索引超过 capacity
+  会直接报错而不是静默覆盖（`features.py:406-407`）。即使某些 rank 当步收到 `0` 个 token，
+  所有 rank 仍以相同次数执行 `dist.all_reduce`，保证跨卡选参严格一致。
+  `WEAVE_COSTMODEL_LAG`（默认 `1`）仍被读取：它参与 profile 缓存 key 与跨卡 agreement digest
+  （`selector.py:194,216`）并传给 `PeriodicEngine.select`（`selector.py:269`）；
+  `WEAVE_COSTMODEL_SYNC=1` 时 `effective_lag` 归 `0`（`config.py:372-373`）。
 - **CUDA Graph 捕获与重放**：当 `torch.cuda.is_current_stream_capturing()` 为真时，选择器绝不发
   collective，直接复用该 `(sym_buffer, site)` 在 eager 预热阶段固定的配置（`source="graph_pinned"`），
   或通过 `selector.pin(buf, cfg, site=...)` 显式固定。
@@ -181,12 +205,15 @@ weave_mega_moe(y, l1_weights, l2_weights, sym_buffer, site=layer_id, config=None
 
 ### 4.3 选择器开销：两条消除同步的路径都已落地
 
-成本评估本身（`costmodel.select_matrix`）是纯 Python 的少量算术，开销主要来自等待当前流完成
-`topk_idx` 统计的同步拷回。两条消除同步的路径**均已实现**，不是待办：
+成本评估本身走统一的 `costmodel.select_table_vec`：编译了扩展时是 C++
+`_C.select_variant_from_vec`，否则是逐位等价的 flat-table Python 回退（`costmodel.py:674,965`）。
+开销主要来自等待当前流完成 `topk_idx` 统计的同步拷回。两条消除同步的路径**均已实现**，不是待办：
 
-1. **固定滞后异步环形拷贝（默认 `WEAVE_COSTMODEL_LAG=1`）**：利用相邻步路由统计高度相关的性质，
-   在步 $n$ 将本地特征向量全规约后异步拷贝至 pinned 环槽，步 $n + \text{lag}$ 读取已完成的特征执行
-   `select_matrix`。设为 `WEAVE_COSTMODEL_LAG=0` 可切回当步同步路径。
+1. **周期批量 + side-stream 异步拷回（`RECOMPUTE_N=16`）**：利用相邻步路由统计高度相关的性质，
+   只在重算步提取特征，并把全部 site 的**一次**批量 `all_reduce` + 非阻塞 D2H 放到专用 CUDA
+   side stream；非重算步直接返回缓存结果，主流水上零气泡。经 `weave_mega_moe` 调用时提取发生在
+   MegaMoE 之后（`record_sample`），因此不在 kernel 前插入任何 GPU 操作。
+   `WEAVE_COSTMODEL_SYNC=1`（等价于 `effective_lag=0`）可切回当步同步路径。
 2. **设备端 `CTA0` 在线选档（已落地）**：对无需重编译 envelope 的参数，由 Kernel 内 CTA0 依据
    JIT 注入的 L0/L1 实测系数求值，并通过 release/acquire epoch rail 发布给全部 CTA，
    CUDA Graph 重放内亦可逐帧自适应。见
@@ -216,16 +243,22 @@ python tests/bench_selector_overhead.py
 
 | 硬件 | EP | 模型 | 格数 | `geomean(模型/oracle)` | 最大 regret | `geomean(模型/编译默认)` |
 |---|---:|---|---:|---:|---:|---:|
-| NVIDIA H20 (SM90) | 8 | `qwen3.8-2.4t` | 24 | 1.0036 | 3.94% | 0.8503 |
-| NVIDIA H20 (SM90) | 8 | `qwen3.5-35b` | 24 | 1.0080 | 4.12% | 0.9773 |
-| NVIDIA H20 (SM90) | 8 | `qwen3.5-122b` | 24 | 1.0038 | 2.65% | 0.9615 |
-| NVIDIA H20 (SM90) | 8 | `qwen3.5-397b` | 24 | 1.0053 | 4.09% | 0.9001 |
-| NVIDIA H20 (SM90) | 8 | `minimax-m3` | 24 | 1.0088 | 4.45% | 0.9398 |
-| NVIDIA H20 (SM90) | 8 | `dskv4-flash` | 24 | 1.0048 | 4.61% | 0.9459 |
+| NVIDIA H20 (SM90) | 8 | `qwen3.8-2.4t` | 24 | 1.0046 | 5.69% | 0.8279 |
+| NVIDIA H20 (SM90) | 8 | `qwen3.5-35b` | 24 | 1.0052 | 3.43% | 0.8825 |
+| NVIDIA H20 (SM90) | 8 | `qwen3.5-122b` | 24 | 1.0008 | 1.33% | 0.8804 |
+| NVIDIA H20 (SM90) | 8 | `qwen3.5-397b` | 24 | 1.0119 | 19.37% | 0.8416 |
+| NVIDIA H20 (SM90) | 8 | `minimax-m3` | 24 | 1.0029 | 2.72% | 0.8936 |
+| NVIDIA H20 (SM90) | 8 | `dskv4-flash` | 24 | 1.0040 | 3.54% | 0.9078 |
 
 `oracle` 是该格**实测最快的臂**，因此 `模型/oracle ≥ 1`，等于 1 表示选中了最优臂。
 六个模型相对编译默认都快（比值 < 1）。每格还记录 `predicted_rel_err`、`spearman`、
-`accuracy_cos` 与 `selector_wiring`，可直接查阅。
+`accuracy_cos` 与 `selector_wiring`，可直接查阅。参考网格的 19.37% 最大 regret 来自单格
+`qwen3.5-397b` S=256 `zipf:1.5`（选 `h64+comm` 273.936 us，oracle `h32x64` 229.488 us），照实列出。
+
+**留出集（发布门槛）**：另有 6 模型 × 9 格（S ∈ {2048, 6144, 12288} × zipf ∈ {0.7, 1.2, 2.0}，
+标定时从未出现）的回执 `val_holdout_<model>_ep8.json`：六个模型全部通过
+`geomean(模型/编译默认) ≤ 1.02` 且 `最大 regret ≤ 5%`（实测 geomean 0.89480–0.94892、
+最大 regret 0.15%–4.90%）。参考网格只作参考，不作达标判定；两组数字分开报告。
 
 > 另有 SM103 EP4 `fp8xfp4` 留出/参考回执（[`results/costmodel/knobs_b300/`](../results/costmodel/knobs_b300/)）、
 > SM103 EP4 `fp4xfp4` 与 `bf16` 原生回执（[`results/costmodel/b300_ep4_fp4/`](../results/costmodel/b300_ep4_fp4/)）
@@ -273,7 +306,10 @@ weave_mega_moe(y, l1_weights, l2_weights, sym_buffer, site=layer_id)
 3. **关闭代价模型（`WEAVE_COSTMODEL=0`）**（`Selection.source = "disabled"`）：跳过自动选参，使用编译期默认配置。
 4. **成本模型在线选参（默认 `WEAVE_COSTMODEL=1`）**（`Selection.source = "costmodel"`）：
    - 按 `WEAVE_COSTMODEL_FILE` → `WEAVE_COSTMODEL_DIR`（默认 `~/.cache/weave_moe/costmodel`）→ 包内预置 `weave_moe/mega/profiles/` 顺序查找匹配的 `OpProfile`（严格校验 `hw_id` 与模型维度，不匹配或文件损坏时仅告警一次并安全回退）。
-   - 使用第 `n - WEAVE_COSTMODEL_LAG` 步的全规约路由特征矩阵调用 `costmodel.select_matrix`，返回不可变 `WeaveConfig`。
+   - 由 `PeriodicEngine` 每 `RECOMPUTE_N=16` 步批量提取一次全规约路由特征，调用
+     `costmodel.select_table_vec`（编译了扩展时走 C++ `_C.select_variant_from_vec`，否则走逐位
+     等价的 flat-table Python 回退）选出变体，返回不可变 `WeaveConfig`；非重算步直接返回缓存结果。
+     `costmodel.select_matrix` / `select_features` 仍是离线分析与回执复算用的参考 API。
 5. **编译默认回退（`Selection.source = "compiled_default"`）**：无匹配 profile 或前 `WEAVE_COSTMODEL_LAG` 步预热期间使用编译默认配置（不再存在旧版分桶表与硬编码冷启动表）。
 6. **CUDA Graph 捕获（`Selection.source = "graph_pinned"`）**：不发 collective，复用 `(sym_buffer, site)` 捕获前固定的配置。
 
@@ -286,18 +322,18 @@ weave_mega_moe(y, l1_weights, l2_weights, sym_buffer, site=layer_id)
      而不是随 `k_tiles` 线性增长；行数越过一个 `BM` 边界后耗时反而可能下降。单个 variant 的全量程
      拟合因此会在小 `r` 端出现较大残差。这不影响小 `S` 决策（小 `S` 下最优恒为小块高），但会在
      块高切换的边界格点带来少量 regret。
-   - 已发布回执中的拟合残差（H20 EP8 六个模型的全部 variant，`fit.rms_rel`）：**0.68%–6.86%**；
-     最差的一档是 `qwen3.8-2.4t` 的 `h_split`（`rms_rel = 6.86%`，`max_abs_rel = 18.31%`）。
+   - 已发布回执中的拟合残差（H20 EP8 六个模型的全部 variant，`fit.rms_rel`）：**0.67%–6.92%**；
+     最差的一档是 `qwen3.8-2.4t` 的 `h_split`（`rms_rel = 6.92%`，`max_abs_rel = 19.56%`）。
      逐 variant 的 `fit.n / rms_rel / max_abs_rel / dropped` 都写在
      [`results/costmodel/h20_ep8/op_*.json`](../results/costmodel/h20_ep8/) 里，可直接查阅。
    - 拆分首块 HBM 权重流（$\tau$）与后续块 L2 命中（$\tau_{x1}$）是必要的：未拆分时会在小块高上
      拟合出负 $\gamma$。当前拟合施加非负约束，系数均为物理正值。
 2. **GPU 计时噪声与平局拐点**：
-   - 尽管标定与验证均采用 CUDA Graph 重放、L2 清刷及多轮回文窗口取中位数，相邻块高（如 `g96` vs `g128`、`g192` vs `g240`）在切换拐点处的真实性能差往往很小，落在测量与预测噪声带内，因此平局附近可能选中次优邻档。已发布 H20 EP8 回执上，这一损失体现为 `geomean(模型/oracle)` 1.0036–1.0088、单格最大 regret 4.61%（见 5.1）。
+   - 尽管标定与验证均采用 CUDA Graph 重放、L2 清刷及多轮回文窗口取中位数，相邻块高（如 `g96` vs `g128`、`g192` vs `g240`）在切换拐点处的真实性能差往往很小，落在测量与预测噪声带内，因此平局附近可能选中次优邻档。已发布 H20 EP8 参考网格回执上，这一损失体现为 `geomean(模型/oracle)` 1.0008–1.0119、单格最大 regret 19.37%（`qwen3.5-397b` S=256 `zipf:1.5`，见 5.1）；留出集（发布门槛）上六模型最大 regret 0.15%–4.90%，全部 ≤5% 达标。
 3. **跨驱动 / 预览版 PyTorch 下的设备名与 `hw_id` 规范化**：
    - `HardwareFingerprint`、`query_fingerprint` 与 `hwprobe` 会自动规范化原始驱动设备名（去除尾部空格、忽略 CUDA 环境下非 `gfx*` 的 `gcnArchName` 字段，并将未识别设备字符串映射为公开产品/架构名），确保生成的 `hw_id`（如 `sm103_nvidia_b300_148sm_ep4`、`sm100_nvidia_b200_152sm_ep2`、`sm90_nvidia_h20_78sm_ep8`、`gfx942_amd_instinct_mi308x_80cu_ep8`）与 `source.device` 字段始终保持公开、稳定与跨驱动一致。
 4. **同步特征路径的流同步开销**：
-   - 设 `WEAVE_COSTMODEL_LAG=0` 时，当步读取全规约特征会触发一次流同步，对单层仅百余微秒的小模型（如 `qwen3.5-35b`）在纯 eager 模式下占比偏高。**默认的固定滞后异步路径（`WEAVE_COSTMODEL_LAG=1`）已消除当步同步**（见 4.3），代价是特征滞后一步；生产部署也可启用 CUDA Graph，使重放期 Host 开销为 0。具体 µs 数值请用 `tests/bench_selector_overhead.py` 在本机实测。
+   - 设 `WEAVE_COSTMODEL_SYNC=1`（等价于 `effective_lag=0`）时，当步读取全规约特征会触发一次流同步，对单层仅百余微秒的小模型（如 `qwen3.5-35b`）在纯 eager 模式下占比偏高。**默认的周期批量 + side-stream 异步路径已消除当步同步**（见 4.3）：非重算步直接返回缓存选参，重算步的提取与批量 `all_reduce`/D2H 也不在主流水关键路径上；代价是特征最多滞后 `RECOMPUTE_N=16` 步。生产部署也可启用 CUDA Graph，使重放期 Host 开销为 0。具体 µs 数值请用 `tests/bench_selector_overhead.py` 在本机实测。
 5. **小专家数形状的多卡标定需保证多档活跃专家数 `a`**：
    - 当 $E / \text{world}$ 较小且 `rows/expert` 被全部候选 `BM` 整除时（例如 `qwen3.5-35b` EP2 下 $E/\text{world}=128$，若仅取单一 $a=128$，则 `experts` 与常数项共线、`k_tiles` 与 `rows` 共线，`fit_variant_features` 会将 $\tau$ 当作共线列置零），标定网格必须同时包含至少两个不同的合法活跃专家数（如 $a \in \{125, 128\}$），并将 `k_remote` 上限裁剪至 $\le K$。
 6. **AMD MI308X（`gfx942` / CDNA3）成本模型运行时适配注意事项**：

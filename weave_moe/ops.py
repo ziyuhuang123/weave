@@ -138,19 +138,27 @@ def supports_moe_config(
             if K + (1 if shared > 0 else 0) > 32:
                 return CapabilityReport(False, backend, canon, f"SM10x NVFP4 requires top_k + has_shared <= 32, got K={K}")
         elif canon == "fp8xfp4":
-            # The symmetric buffer stores one UE8M0 byte per 32 elements and every
-            # row must be 16B TMA aligned: hidden/32 and intermediate/32 % 16 == 0.
-            if H % 512 != 0 or I % 512 != 0:
+            # hidden/32 must be 16B TMA aligned on both bases. The intermediate
+            # alignment depends on the base: v1's M-major per-32 scale rows need
+            # I%512, the v2 bases only need I%block_k (128 by default). Applying the
+            # v1 rule everywhere wrongly rejected I=768 on the default v2 base.
+            i_align = _precision.fp8xfp4_intermediate_align()
+            if H % 512 != 0 or I % i_align != 0:
                 return CapabilityReport(
                     False, backend, canon,
-                    f"SM10x fp8xfp4 requires hidden_size%512==0 and intermediate_size%512==0 "
-                    f"(16B-aligned per-32 scale rows), got H={H}, I={I}",
+                    f"SM10x fp8xfp4 requires hidden_size%512==0 and "
+                    f"intermediate_size%{i_align}==0, got H={H}, I={I}",
                 )
         else:
-            if H % 128 != 0 or I % 128 != 0:
+            # BF16 combine (sm100_bf16_mega_moe.cuh): kNumChunkBytes = 2*H/kNumChunks
+            # must be a multiple of 512B (32 uint4 per lane), and kNumChunks is 1 only
+            # while H <= 4096. H%128 alone lets H=1152 through to a static_assert failure.
+            if H > 8192 or H % 256 != 0 or (H > 4096 and H % 512 != 0) or I % 128 != 0:
                 return CapabilityReport(
                     False, backend, canon,
-                    f"SM10x {canon} requires hidden_size%128==0 and intermediate_size%128==0, got H={H}, I={I}",
+                    f"SM10x {canon} requires hidden_size<=8192, hidden_size%256==0 "
+                    f"(hidden_size%512==0 when hidden_size>4096) and intermediate_size%128==0, "
+                    f"got H={H}, I={I}",
                 )
         return CapabilityReport(True, backend, canon, "ok")
 
@@ -173,6 +181,10 @@ def supports_moe_config(
             return CapabilityReport(False, backend, canon, f"MI308X gfx942 does not fuse shared experts (got {shared})")
         if ep != 8:
             return CapabilityReport(False, backend, canon, f"MI308X gfx942 unified runtime currently requires ep_size==8, got {ep}")
+        if (E // ep) > 64:
+            # The EP8 device entry guard refuses local_experts > 64 and returns
+            # without writing y, so accepting it here would silently produce zeros.
+            return CapabilityReport(False, backend, canon, f"MI308X gfx942 requires num_experts/ep_size <= 64, got E={E}, ep={ep}")
         if not (1 <= K <= 12):
             return CapabilityReport(False, backend, canon, f"MI308X gfx942 requires 1 <= top_k <= 12, got {K}")
         if H % 128 != 0 or I % 128 != 0:
@@ -468,7 +480,8 @@ def allocate_symm_buffer(
 
     On SM10x, ``kernel_base`` (or ``WEAVE_KERNEL_BASE``) selects
     the shared v2 base across ``fp8xfp4`` (v2_inference) and ``fp4xfp4``
-    (``SymmBufferV2``); pass ``'v1'`` (or ``'legacy'``) for the v1 fallback.
+    (``SymmBufferV2``). ``'v1'`` (or ``'legacy'``) selects the v1 fallback for
+    ``fp4xfp4`` and ``bf16``; ``fp8xfp4`` rejects it because its v1 kernel was removed.
     """
     ep_size = int(group.size())
     report = supports_moe_config(
@@ -803,6 +816,9 @@ def transform_moe_weights(
     raise WeaveUnsupportedConfigError(f"Unsupported backend {backend!r}")
 
 
+_MEGA_DISPATCH = None
+
+
 def weave_mega_moe(
     y: "torch.Tensor",
     l1_weights: Any,
@@ -821,7 +837,7 @@ def weave_mega_moe(
     routing_stats: Optional[Any] = None,
     num_global_tokens: Optional[int] = None,
     cuda_graph_safe: Optional[bool] = None,
-    tokens_uniform: bool = True,
+    tokens_uniform: Optional[bool] = None,
     routed_scaling_factor: float = 1.0,
     input_scale_quant: Optional[Union[float, "torch.Tensor"]] = None,
     site: Optional[Any] = None,
@@ -835,6 +851,14 @@ def weave_mega_moe(
     by ``(sym_buffer, site)``. ``config`` is an explicit ``WeaveConfig`` or knob
     mapping that bypasses selection and is passed directly to C++ (no ``os.environ``
     mutation).
+
+    ``num_global_tokens`` is the token count summed over all ranks (globally
+    consistent). It lets runtime selection rescale its periodic routing sample to
+    the current step immediately; without it, a token-count change is only picked
+    up at the next extract (up to 16 steps later). ``tokens_uniform=True`` is the
+    caller's guarantee that every rank holds the same local token count, deriving
+    the hint as ``local x world``; if the guarantee is wrong the first-call
+    cross-rank agreement check raises instead of launching mismatched variants.
     """
     if sym_buffer is None:
         raise WeaveUnsupportedConfigError("sym_buffer must be provided to weave_mega_moe")
@@ -868,16 +892,21 @@ def weave_mega_moe(
                 "Passing hidden_states directly requires a BaseSymmBuffer from allocate_symm_buffer()"
             )
 
-    act = "swiglu" if str(activation).strip().lower() == "silu" else str(activation).strip().lower()
+    act = "swiglu" if activation in ("swiglu", "silu") else (
+        "swiglu" if str(activation).strip().lower() == "silu" else str(activation).strip().lower()
+    )
     if activation_clamp is not None:
         kwargs["activation_clamp"] = activation_clamp
     if not isinstance(sym_buffer, BaseSymmBuffer) or sym_buffer.backend_name != "gfx942":
         kwargs.setdefault("activation", act)
         kwargs.setdefault("fast_math", fast_math)
 
-    from .mega import weave_mega_moe as _mega_dispatch
+    global _MEGA_DISPATCH
+    if _MEGA_DISPATCH is None:
+        from .mega import weave_mega_moe as _md
+        _MEGA_DISPATCH = _md
 
-    return _mega_dispatch(
+    return _MEGA_DISPATCH(
         y,
         l1_weights,
         l2_weights,

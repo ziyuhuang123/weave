@@ -1,9 +1,9 @@
 """Import the upstream MegaMoE *host* closure into weave as a self-contained v2 snapshot.
 
 Companion to ``tools/import_upstream_v2.py`` (device side).  The device snapshot in
-``weave_moe/include/deep_gemm/v2/`` is byte-identical to SGLang's bundled DeepGEMM
-(``sgl-project/DeepGEMM`` branch ``release/v0.2.9``, commit ``a40e4ac``), so the host
-heuristics / JIT codegen that drive it have to come from the very same commit.
+``weave_moe/include/deep_gemm/v2/`` is byte-identical to ``sgl-project/DeepGEMM``
+branch ``dev`` (commit ``6b10678``), so the host heuristics / JIT codegen that drive it
+have to come from the very same commit.
 
 Why a separate ``csrc/v2/`` tree instead of editing weave's host files:
 weave forked DeepGEMM before ``MmaKind`` / ``MegaMoEWeightLayout`` existed, and both
@@ -33,8 +33,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 DEST = REPO / "csrc" / "v2"
-UPSTREAM_COMMIT = "a40e4ac70513077d09d2b67f685ec4cef1d868e5"
-UPSTREAM_REF = "sgl-project/DeepGEMM release/v0.2.9 (sgl_deep_gemm 0.2.9)"
+UPSTREAM_COMMIT = "6b106787ad0fb9463a1e524083ccbf65169ea929"
+UPSTREAM_REF = "sgl-project/DeepGEMM dev"
 
 # Verbatim upstream host headers, copied with the rewrites above.
 VERBATIM = [
@@ -50,7 +50,7 @@ VERBATIM = [
     "jit_kernels/heuristics/sm100.hpp",
     "jit_kernels/heuristics/mega_moe.hpp",
     "jit_kernels/impls/runtime_utils.hpp",
-    "jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp",
+    "jit_kernels/impls/sm100_fp8_fp4_mega_moe_inference.hpp",
 ]
 
 # Weave's own copies of these carry no device-header dependency (only macro-only
@@ -62,6 +62,8 @@ SHARED = [
     "utils/exception.hpp",
     "utils/compatibility.hpp",
 ]
+
+BANNER_MARKER = "// Verbatim upstream host snapshot -- DO NOT EDIT THE BODY."
 
 BANNER = """// ---------------------------------------------------------------------------
 // Verbatim upstream host snapshot -- DO NOT EDIT THE BODY.
@@ -90,10 +92,10 @@ SHIM_EXTRA = {
 """,
 }
 
-# The API layer is sliced out of upstream `csrc/apis/mega_moe.hpp` rather than copied
-# whole: the rest of that file is BF16 / pre-dispatch / pybind registration, which weave
-# already has its own (newer) versions of.  The slice below is byte-identical upstream.
-APIS_REL = "apis/mega_moe.hpp"
+# The API layer is sliced out of upstream `csrc/apis/mega_moe_inference.hpp` rather than
+# copied whole: the rest of that file is BF16 / pre-dispatch / pybind registration, which
+# weave already has its own (newer) versions of.  The slice below is byte-identical upstream.
+APIS_REL = "apis/mega_moe_inference.hpp"
 APIS_BEGIN = "static int get_token_alignment_for_mega_moe() {"
 APIS_END = "static void bf16_mega_moe("
 APIS_HEAD = """#pragma once
@@ -107,9 +109,9 @@ APIS_HEAD = """#pragma once
 #include "../runtime/runtime.hpp"
 
 #include <deep_gemm/v2/common/types.cuh>
-#include <deep_gemm/v2/scheduler/mega_moe.cuh>
+#include <deep_gemm/v2/scheduler/mega_moe/inference.cuh>
 
-#include "../jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp"
+#include "../jit_kernels/impls/sm100_fp8_fp4_mega_moe_inference.hpp"
 
 // SM -> locality-domain probing is hardware discovery, not kernel code: reuse weave's
 // probe (it already implements upstream's even-TPC fallback and TPC balancing).
@@ -150,6 +152,16 @@ def main():
         total += n
         print(f"{rel:55s} {n:6d} lines")
     print(f"\n{len(VERBATIM)} verbatim files, {total} lines; {len(SHARED)} shared shims")
+    # Importer-owned files carry the verbatim banner; weave's own headers do not, so
+    # pruning by banner never touches the knob layer or the pybind glue.
+    keep = set(VERBATIM) | {APIS_REL}
+    stale = sorted(str(p.relative_to(DEST)) for p in DEST.rglob("*.hpp")
+                   if str(p.relative_to(DEST)) not in keep
+                   and BANNER_MARKER in p.read_text(encoding="utf-8", errors="replace")[:200])
+    if stale:
+        print("STALE (renamed/dropped upstream, will be removed):")
+        for s in stale:
+            print("  ", s)
     if args.dry_run:
         return
 
@@ -173,7 +185,9 @@ def main():
         + APIS_HEAD + apis[begin:end].rstrip() + "\n" + APIS_TAIL,
         encoding="utf-8")
     print(f"{APIS_REL:55s} {apis[begin:end].count(chr(10)):6d} lines (sliced)")
-    print(f"\nwrote {len(VERBATIM) + len(SHARED) + 1} files to {DEST}")
+    for rel in stale:
+        (DEST / rel).unlink()
+    print(f"\nwrote {len(VERBATIM) + len(SHARED) + 1} files to {DEST}, removed {len(stale)} stale")
 
 
 if __name__ == "__main__":

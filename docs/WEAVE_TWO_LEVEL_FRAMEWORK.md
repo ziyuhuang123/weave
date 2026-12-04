@@ -18,8 +18,9 @@ L1  (Per-Variant Operator Profile)            once per (Hardware, EP, Model shap
       T0, tau, tau_extra, tau_extra2, gamma, psi, dup, imbal, overlap_inv_p, hot, flat
         |
 L2  (Per-Step Routing Adaptation)             every weave_mega_moe launch
-    weave_moe/mega/costmodel.py + selector.py RuntimeSelector + features.py
-    Extracts fixed-lag all-reduced per-rank routing features (step n - WEAVE_COSTMODEL_LAG)
+    weave_moe/mega/costmodel.py + selector.py RuntimeSelector + periodic.py + features.py
+    PeriodicEngine re-extracts all-reduced per-rank routing features every RECOMPUTE_N=16 steps
+    (BatchedFeaturePipeline); other steps return the cached selection with no collective / D2H
     and selects argmin_v T_v -> returns immutable WeaveConfig passed directly to C++
     Covers all four precisions (fp8xfp4, fp4xfp4, fp8xfp8, bf16) with bundled profiles
 ```
@@ -31,7 +32,7 @@ All legacy heuristic threshold tables, bucket searches, and unmeasured analytica
 1. **Explicit `config=WeaveConfig(...)`** (`Selection.source = "explicit"`): bypasses selection and passes the immutable configuration directly to C++.
 2. **Startup `WEAVE_*` tuning overrides** (such as `WEAVE_GEMM1_CONFIG` / `WEAVE_GEMM2_CONFIG`): captured once at import and take precedence (`Selection.source = "manual"`).
 3. **`WEAVE_COSTMODEL=0`** (`Selection.source = "disabled"`): disables automatic selection and uses compiled host shape defaults.
-4. **Measured L0/L1/L2 Cost Model (`WEAVE_COSTMODEL=1`, default)**: loads the `OpProfile` for `(hw_id, E, K, H, I, shared, mma_type, ep)` (user cache `~/.cache/weave_moe/costmodel/` first, then bundled `weave_moe/mega/profiles/`), scores all verified variants via `costmodel.select_matrix`, and returns the winning `WeaveConfig` (`Selection.source = "costmodel"`).
+4. **Measured L0/L1/L2 Cost Model (`WEAVE_COSTMODEL=1`, default)**: loads the `OpProfile` for `(hw_id, E, K, H, I, shared, mma_type, ep)` (user cache `~/.cache/weave_moe/costmodel/` first, then bundled `weave_moe/mega/profiles/`), scores all verified variants via `costmodel.select_table_vec` (the C++ `CoeffTable` selector, with a bit-identical flat-table Python fallback), re-extracting the all-reduced routing features only every `RECOMPUTE_N=16` steps and returning the cached selection in between, and returns the winning `WeaveConfig` (`Selection.source = "costmodel"`). `costmodel.select_matrix` remains the offline reference API.
 5. **Compiled defaults** (`Selection.source = "compiled_default"`): used when no `OpProfile` exists or during the first `WEAVE_COSTMODEL_LAG` steps.
 6. **CUDA graph capture** (`Selection.source = "graph_pinned"`): reuses the pre-capture pinned config for `(sym_buffer, site)` with zero collectives.
 

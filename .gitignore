@@ -29,6 +29,9 @@ weave_moe/include/deep_gemm/impls/amd/ep8/support/*.so
 
 # Agent scratch space (remote harnesses, pulled artifacts, compile probes)
 .qwen_tmp/
+# Empty file the shared gpu_accum.sh helper drops in the cwd when it releases an
+# empty GPU hold list (`eval "exec $((200 + g))>&-"` with g unset).
+/&-
 # Local wheel builds
 dist_local/
 tools/libaborttrace.so

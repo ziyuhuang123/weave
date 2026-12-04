@@ -59,7 +59,8 @@ jobs:
             tests/test_perf_link_c1.py \
             tests/test_itest_harnesses.py \
             tests/test_weave_moe_coexistence.py \
-            tests/test_weave_moe_idle_rank_sync.py
+            tests/test_weave_moe_idle_rank_sync.py \
+            tests/test_jit_include_closure.py
 
       - name: Wiring and generated-doc checks
         run: |

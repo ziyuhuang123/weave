@@ -36,6 +36,14 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# Prefer the installed console script, but fall back to the module so this also works from
+# a git checkout that has not been pip-installed (the offline demo needs no GPU and no build).
+if command -v weave-moe >/dev/null 2>&1; then
+  WEAVE_CLI=(weave-moe)
+else
+  WEAVE_CLI=(python -m weave_moe.cli)
+fi
+
 # --- L2 only: evaluate a bundled profile with no GPU at all -------------------
 if [ "$OFFLINE_DEMO" = 1 ]; then
   PROFILE=$(python - <<'PY'
@@ -46,16 +54,16 @@ print(p)
 PY
 )
   echo "== L2 offline selection preview (bundled SM103 EP4 profile) =="
-  weave-moe select --profile "$PROFILE" --tokens 1024 --routing uniform
+  "${WEAVE_CLI[@]}" select --profile "$PROFILE" --tokens 1024 --routing uniform
   echo
   echo "== same shape, concentrated routing =="
-  weave-moe select --profile "$PROFILE" --tokens 1024 --routing concentrated
+  "${WEAVE_CLI[@]}" select --profile "$PROFILE" --tokens 1024 --routing concentrated
   exit 0
 fi
 
 # --- L0: hardware constants ---------------------------------------------------
 echo "== L0: weave-moe hwprobe --ep ${EP} =="
-weave-moe hwprobe --ep "$EP"
+"${WEAVE_CLI[@]}" hwprobe --ep "$EP"
 
 HW_PROFILE=$(python - "$EP" <<'PY'
 import sys, pathlib
@@ -81,7 +89,7 @@ else
 fi
 
 echo "== L1: weave-moe calibrate --ep ${EP} --precision ${PRECISION} =="
-weave-moe calibrate "${SHAPE_ARGS[@]}" --ep "$EP" --precision "$PRECISION" \
+"${WEAVE_CLI[@]}" calibrate "${SHAPE_ARGS[@]}" --ep "$EP" --precision "$PRECISION" \
     --hw-profile "$HW_PROFILE"
 
 # --- L2: preview the selection on the freshly written profile -----------------
@@ -97,7 +105,7 @@ print(hits[-1])
 PY
 )
 echo "== L2: weave-moe select --profile ${OP_PROFILE} =="
-weave-moe select --profile "$OP_PROFILE" --tokens 1024 --routing uniform
+"${WEAVE_CLI[@]}" select --profile "$OP_PROFILE" --tokens 1024 --routing uniform
 
 echo
 echo "Done. weave_mega_moe now finds these profiles automatically."

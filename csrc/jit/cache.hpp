@@ -29,6 +29,7 @@ public:
     }
 };
 
-static auto kernel_runtime_cache = std::make_shared<KernelRuntimeCache>();
+// `inline` so every translation unit shares one cache (see device_runtime.hpp).
+inline auto kernel_runtime_cache = std::make_shared<KernelRuntimeCache>();
 
 } // namespace deep_gemm

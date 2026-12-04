@@ -1,7 +1,8 @@
 # B300 EP4 fp8xfp4: per-knob delta%% vs best-BM base, aggregated over 18 sweep cells
 # (3 models x S{1024,16384} x {uniform,concentrated,zipf:1.5}), 3-round palindromic medians, cos>0.99.
-# negative=faster. WEAVE_READY_GROUP_SIZE rows are INVALID (SM103 token-drop bug CORR-05;
-# excluded from candidates per supervisor 2026-12-01 22:35) and kept only for the record.
+# negative=faster. WEAVE_READY_GROUP_SIZE rows are INVALID: that knob drops tokens on SM103
+# (sm100_fp8_fp4_mega_moe.cuh:3307-3328,3427), so it is excluded from the candidate set.
+# The rows are kept only for the record; see decoupled_pending_fix/README.md.
 
 group                            arm                 best%    worst%  best_cell / worst_cell
 WEAVE_DEDUP_MODE                 dedup1             -13.49     25.62  qwen3.5-35b S16384 concentrated / qwen3.8-2.4t S16384 uniform

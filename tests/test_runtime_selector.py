@@ -17,6 +17,7 @@ import sys
 import tempfile
 import types
 import unittest
+import warnings
 import weakref
 from pathlib import Path
 
@@ -185,6 +186,25 @@ class FingerprintTests(unittest.TestCase):
         self.assertNotIn("internal", hw.hw_id.lower())
         self.assertTrue(hw.hw_id.startswith("sm103_nvidia_b300_148sm_ep4"))
 
+    def test_d07_public_device_names_on_every_family(self):
+        # SM90 / SM10x were already canonicalized; other compute capabilities and
+        # non-gfx94 GCN archs used to pass the raw driver string straight into hw_id.
+        for raw, cc, nsm, gcn, want in (
+            ("INTERNAL-SAMPLE-XYZ", (12, 0), 170, "", "NVIDIA SM120"),
+            ("INTERNAL-SAMPLE-XYZ", (8, 0), 108, "", "NVIDIA SM80"),
+            ("INTERNAL-SAMPLE-XYZ", (8, 9), 142, "", "NVIDIA SM89"),
+            ("INTERNAL-SAMPLE-XYZ", (0, 0), 0, "", "GPU"),
+            ("INTERNAL-SAMPLE-XYZ", (9, 4), 80, "gfx1100", "AMD GFX1100"),
+            ("NVIDIA A100-SXM4-80GB", (8, 0), 108, "", "NVIDIA A100-SXM4-80GB"),
+            ("NVIDIA GeForce RTX 5090", (12, 0), 170, "", "NVIDIA GeForce RTX 5090"),
+        ):
+            got = fp.normalize_device_name(raw, cc[0], cc[1], nsm, gcn)
+            self.assertEqual(got, want)
+            self.assertNotIn("internal", got.lower())
+        hw = fp.HardwareFingerprint(12, 0, "INTERNAL-SAMPLE-XYZ", 170, 0, 0, 1)
+        self.assertNotIn("internal", hw.hw_id.lower())
+        self.assertEqual(hw.hw_id, "sm120_nvidia_sm120_170sm_ep1")
+
     def test_model_presets_cover_the_ledger(self):
         ledger = json.loads((MEGA_DIR.parents[1] / "results" /
                              "bound_utilization_90cells_3hw.json").read_text(encoding="utf-8"))
@@ -198,6 +218,24 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(fp.sm_fraction(0.5, B300), 74)
         self.assertEqual(fp.sm_fraction(0.0, B300), 2)
         self.assertEqual(fp.sm_fraction(2.0, B300), 148)
+
+    def test_sm_fraction_has_one_implementation(self):
+        from weave_moe.mega import config as cfgmod
+
+        class _HW:
+            def __init__(self, nsm, align):
+                self.num_sms, self.sm_align = nsm, align
+
+        # The two used to disagree here (config 120, fingerprint 116) at a fraction
+        # costmodel_calibrate actually requests.
+        self.assertEqual(fp.sm_fraction(0.8, _HW(148, 4)), cfgmod.sm_fraction(0.8, _HW(148, 4)))
+        for nsm in (60, 78, 80, 108, 114, 132, 144, 148, 152, 160, 192):
+            for align in (1, 2, 4, 8):
+                hw = _HW(nsm, align)
+                for i in range(0, 201, 5):
+                    frac = i / 100.0
+                    self.assertEqual(fp.sm_fraction(frac, hw), cfgmod.sm_fraction(frac, hw),
+                                     (nsm, align, frac))
 
 
 class FeatureTests(unittest.TestCase):
@@ -481,6 +519,78 @@ class SelectorTests(unittest.TestCase):
             with install(all_reduce=lambda v, op=None, group=None: None):
                 self.assertEqual(s4.select(buf, 64, MMA).source, "compiled_default")
 
+    def test_profile_kernel_base_must_match_the_buffer(self):
+        """Timings measured on one kernel base must not steer another one."""
+        noop = lambda v, op=None, group=None: None
+
+        def buf_with(base=None, upstream=False):
+            b = FakeBuffer(uniform_topk(64), E, 4, 0)
+            if base is not None:
+                b.kernel_base = base
+            if upstream:
+                b.upstream_v2_base = True
+            return b
+
+        def tagged(kb):
+            p = make_profile()
+            if kb is not None:
+                p.model["kernel_base"] = kb
+            return p
+
+        def sources(profile, buf):
+            with tempfile.TemporaryDirectory() as tmp:
+                s = make_selector(write_profile(tmp, profile))
+                with install(all_reduce=noop):
+                    return [s.select(buf, 64, MMA).source for _ in range(3)]
+
+        # Legacy profiles omit the field and were measured on v1.
+        legacy = tagged(None)
+        self.assertEqual(cm.profile_kernel_base({}), "v1")
+        self.assertEqual(legacy.model["kernel_base"], "v1")
+        raw = json.loads(json.dumps(legacy.to_dict()))
+        del raw["model"]["kernel_base"]
+        self.assertEqual(cm.OpProfile.from_dict(raw).to_dict(), legacy.to_dict())
+        self.assertEqual(sources(legacy, buf_with())[-1], "costmodel")
+        self.assertEqual(sources(legacy, buf_with("v1"))[-1], "costmodel")
+
+        # A v2 buffer must not select from v1 measurements.
+        self.assertEqual(sources(legacy, buf_with("v2")), ["compiled_default"] * 3)
+        self.assertEqual(sources(legacy, buf_with(upstream=True)), ["compiled_default"] * 3)
+        # ... and a v1 buffer must not select from v2 measurements.
+        self.assertEqual(sources(tagged("v2"), buf_with()), ["compiled_default"] * 3)
+        self.assertEqual(sources(tagged("v2"), buf_with("v2"))[-1], "costmodel")
+        self.assertEqual(sources(tagged("v2_sgl"), buf_with(upstream=True))[-1], "costmodel")
+        self.assertEqual(sources(tagged("v2_sgl"), buf_with("v2")), ["compiled_default"] * 3)
+
+        # buffer_kernel_base is the single mapping used by both sides.
+        self.assertEqual(sel.buffer_kernel_base(buf_with()), "v1")
+        self.assertEqual(sel.buffer_kernel_base(buf_with("v2")), "v2")
+        self.assertEqual(sel.buffer_kernel_base(buf_with(upstream=True)), "v2_sgl")
+
+        # One warning per distinct message, not one per step.
+        with tempfile.TemporaryDirectory() as tmp:
+            s = make_selector(write_profile(tmp, legacy))
+            sel._WARNED.clear()
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with install(all_reduce=noop):
+                    for _ in range(4):
+                        s.select(buf_with("v2"), 64, MMA)
+            kb_warns = [w for w in caught if "kernel_base" in str(w.message)]
+            self.assertEqual(len(kb_warns), 1, [str(w.message) for w in caught])
+            self.assertIn("WEAVE_KERNEL_BASE=v2", str(kb_warns[0].message))
+
+        # The profile cache is keyed by base, so one selector serves both buffers.
+        with tempfile.TemporaryDirectory() as tmp:
+            s = make_selector(write_profile(tmp, legacy))
+            with install(all_reduce=noop):
+                v1_buf, v2_buf = buf_with("v1"), buf_with("v2")
+                for _ in range(3):
+                    a = s.select(v1_buf, 64, MMA)
+                    b = s.select(v2_buf, 64, MMA)
+            self.assertEqual(a.source, "costmodel")
+            self.assertEqual(b.source, "compiled_default")
+
     def test_r1_ranks_must_agree_on_the_selection_branch(self):
         from weave_test_doubles import all_gather_object_factory
         with tempfile.TemporaryDirectory() as tmp:
@@ -623,6 +733,7 @@ class SelectorTests(unittest.TestCase):
     def test_periodic_one_batched_collective_per_recompute_step(self):
         from weave_test_doubles import all_gather_object_factory
         N = M["periodic"].RECOMPUTE_N
+        L = M["periodic"].CONSUME_LAG
         with tempfile.TemporaryDirectory() as tmp:
             path = write_profile(tmp, make_profile())
             s = make_selector(path)
@@ -630,7 +741,7 @@ class SelectorTests(unittest.TestCase):
             calls = []
             with install(all_reduce=lambda v, op=None, group=None: calls.append(1),
                          all_gather_object=all_gather_object_factory()):
-                srcs = [s.select(buf, 64, MMA).source for _ in range(2 * N + 2)]
+                srcs = [s.select(buf, 64, MMA).source for _ in range(2 * N + L + 2)]
             self.assertEqual(len(calls), 3, calls)
             self.assertEqual(srcs[0], "compiled_default")
             self.assertEqual(srcs[1], "costmodel")
@@ -690,7 +801,10 @@ class SelectorTests(unittest.TestCase):
                     f"sites={num_sites}: total collectives={total_collectives} > {max_collectives}")
                 self.assertEqual(len(d2h_steps), len(ar_steps), "D2H only on flush steps")
                 # Non-recompute, non-extract steady-state steps do zero extract, collective, D2H.
-                recompute_set = {st for st in range(1, 100) if (st - 1) % N == 0}
+                # The first sample is consumed at step 1; later ones CONSUME_LAG steps after
+                # their extract, so the blocking host read leaves queued GPU work behind.
+                L = M["periodic"].CONSUME_LAG
+                recompute_set = {1} | {st for st in range(N + 1, 100) if st % N == L}
                 extract_set = {st for st in range(100) if st == 0 or st % N == 0}
                 self.assertEqual(set(ar_steps), recompute_set)
                 self.assertEqual(set(d2h_steps), recompute_set)
@@ -915,6 +1029,7 @@ class SelectorTests(unittest.TestCase):
         # (zero pre-kernel GPU work on steady-state steps) + exact parity with sync path.
         from unittest import mock
         N = M["periodic"].RECOMPUTE_N
+        L = M["periodic"].CONSUME_LAG
         for num_layers in (1, 4):
             with tempfile.TemporaryDirectory() as tmp:
                 path = write_profile(tmp, make_profile())
@@ -949,7 +1064,7 @@ class SelectorTests(unittest.TestCase):
                         buf_b.set_topk(table)
                         glob = global_routing_vec(feat, [buf_a] * 4, [len(table)] * 4)
                         is_extract_step = (step == 0 or step % N == 0)
-                        is_recompute_step = (step >= 1 and (step - 1) % N == 0)
+                        is_recompute_step = (step == 1 or (step > N and step % N == L))
 
                         ar_before_step = len(ar_b)
                         ex_before_step = len(ex_b)
@@ -985,8 +1100,11 @@ class SelectorTests(unittest.TestCase):
                             self.assertEqual(len(ar_b) - ar_before_step, 1)
                             self.assertEqual(len(d2h_b) - d2h_before_step, 1)
 
-                # 100 consecutive steps collective bound: <= 100//N + 2
-                self.assertEqual(len(ar_b), len(ar_a))
+                # 100 consecutive steps collective bound: <= 100//N + 2. The deferred path
+                # fires its collective post-kernel on the extract step while the sync path
+                # fires it on the (CONSUME_LAG later) consume step, so the two windows can
+                # differ by one at the boundary; the per-step selection parity above is exact.
+                self.assertLessEqual(abs(len(ar_b) - len(ar_a)), 1)
                 self.assertLessEqual(len(ar_b), 100 // N + 2)
 
     def test_decode_then_prefill_transition_extracts_cleanly(self):
@@ -1076,8 +1194,109 @@ class SelectorTests(unittest.TestCase):
                 before = run(2)
                 buf.set_topk(skewed_topk(512))
                 cur[0] = global_routing_vec(feat, [buf] * 4, [512] * 4)
-                after = run(N + 1)
+                after = run(N + M["periodic"].CONSUME_LAG + 1)
             self.assertNotEqual(before.predicted_us, after.predicted_us)
+
+    def test_cpp_default_block_m_uses_cpp_launch_config_and_reports_sample_step(self):
+        N = M["periodic"].RECOMPUTE_N
+        seen_cfgs = []
+
+        class FakeCppLaunchConfig:
+            def __init__(self, entries=None):
+                self.entries = dict(entries or {})
+
+        def fake_get_bm(W, E_, cap, nt, K_, mma, cfg):
+            self.assertIsInstance(cfg, FakeCppLaunchConfig)
+            self.assertEqual(cfg.entries.get("WEAVE_KERNEL_BASE"), "v2")
+            seen_cfgs.append((W, E_, cap, nt, K_, mma))
+            return 128
+
+        fake_c = types.SimpleNamespace(
+            WeaveLaunchConfig=FakeCppLaunchConfig,
+            get_block_m_for_mega_moe=fake_get_bm,
+        )
+        per = M["periodic"]
+        cfgmod = M["config"]
+        old_per_pkg, old_cfg_pkg = per.__package__, cfgmod.__package__
+        old_cache = dict(cfgmod._CPP_CFG_CACHE)
+        root_name = "_weave_cpp_bm_root"
+        mega_name = f"{root_name}.mega"
+        root_mod = types.ModuleType(root_name)
+        root_mod._C = fake_c
+        mega_mod = types.ModuleType(mega_name)
+        mega_mod.config = cfgmod
+        try:
+            sys.modules[root_name] = root_mod
+            sys.modules[mega_name] = mega_mod
+            sys.modules[f"{mega_name}.config"] = cfgmod
+            sys.modules[f"{mega_name}.precision"] = M["precision"]
+            per.__package__ = mega_name
+            cfgmod.__package__ = mega_name
+            cfgmod._CPP_CFG_CACHE.clear()
+            got = per._cpp_default_block_m("fp8xfp4", "v2", 256, 8, 4, 4096, 4096)
+            self.assertEqual(got, 128)
+            self.assertEqual(seen_cfgs, [(4, 256, 4096, 1024, 8, "fp8xfp4")])
+        finally:
+            per.__package__ = old_per_pkg
+            cfgmod.__package__ = old_cfg_pkg
+            for k in (root_name, mega_name, f"{mega_name}.config", f"{mega_name}.precision"):
+                sys.modules.pop(k, None)
+            cfgmod._CPP_CFG_CACHE.clear()
+            cfgmod._CPP_CFG_CACHE.update(old_cache)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            s = make_selector(write_profile(tmp, make_profile()), lag=1)
+            buf = FakeBuffer(uniform_topk(512), E, 4, 0)
+            glob = global_routing_vec(feat, [buf] * 4, [512] * 4)
+            steps = []
+            L = M["periodic"].CONSUME_LAG
+            with install(all_reduce=lambda v, op=None, group=None: v.copy_(glob * (len(v.data) // len(glob)))):
+                for _ in range(N + L + 3):
+                    sel = s.select(buf, 512, MMA, site=0, num_global_tokens=2048, defer_sample=True)
+                    s.record_sample(buf, 512, site=0)
+                    steps.append(sel.sample_step)
+            self.assertIsNone(steps[0])
+            # The first sample is consumed at once (nothing is queued yet); later ones wait
+            # CONSUME_LAG steps so the blocking host read leaves GPU work in flight.
+            self.assertEqual(steps[1:N + L], [0] * (N + L - 1))
+            self.assertEqual(steps[N + L:N + L + 3], [N] * 3)
+
+    def test_scaled_select_table_vec_matches_scaled_vec_and_v2_skips_cta0(self):
+        prof = make_profile()
+        table = cm.pack_coeff_table(prof, tuple(prof.block_ms()))
+        raw = [10, 3, 25, 0, 7, 19, 2, 14, 18, 22, 15, 25, 9, 11, 8, 12]
+        with install():
+            for ratio in (0.25, 0.5, 1.0, 2.0, 4.0):
+                scaled = M["periodic"]._scaled_vec(raw, ratio)
+                ref = cm.select_table_vec(table, scaled, E, 4)
+                got = cm.select_table_vec(table, raw, E, 4, scale=ratio)
+                self.assertEqual(got, ref, f"ratio={ratio}")
+        # v2 profiles must not inject unused WEAVE_CTA0_* knobs
+        prof_v2 = cm.OpProfile(
+            B300.hw_id,
+            {"E": E, "K": K, "H": H, "I": I, "shared": SHARED, "mma_type": MMA, "ep": 4, "kernel_base": "v2"},
+            {}, prof.variants,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_profile(tmp, prof_v2)
+            s = make_selector(path, lag=1)
+            buf = FakeBuffer(uniform_topk(64), E, 4, 0)
+            buf.kernel_base = "v2"
+            loaded = s._load_profile(B300, buf, MMA)
+            self.assertIsNotNone(loaded)
+            for vcfg in loaded.variant_configs.values():
+                self.assertFalse(any(k.startswith("WEAVE_CTA0_") for k in vcfg.to_env_dict()))
+
+        # auto_grow pipeline starts compact and expands seamlessly past initial capacity
+        buf_g = FakeBuffer(uniform_topk(16), E, 4, 0)
+        with install(all_reduce=lambda v, op=None, group=None: None):
+            pg = feat.BatchedFeaturePipeline(buf_g, capacity=2, auto_grow=True)
+            for idx in range(5):
+                pg.extract(idx, buf_g, 16)
+            self.assertGreaterEqual(pg.capacity, 5)
+            self.assertEqual(pg._active_sites, 5)
+            pg.flush(buf_g.group)
+            self.assertEqual(sum(r[1] for r in pg.rows(4, tuple(prof.block_ms()))), 16 * K)
 
 
 if __name__ == "__main__":

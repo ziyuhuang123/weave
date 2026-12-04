@@ -193,32 +193,30 @@ def _tensor_sha256(tensor: torch.Tensor, rows_per_chunk: int = 32) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 官方代码臂的 max_row_rel_l2 门槛政策（2026-11-08 加；证据见 MAXROW_POLICY_EVIDENCE）
+# max_row_rel_l2 policy for the official-code arms (see MAXROW_POLICY_EVIDENCE).
 #
-# 现象：S1024 两次独立 8 卡跑里，官方 frozen 单调用臂对独立参考的 max_row_rel_l2
-# 刚好越过 0.05 门槛，两次都是这一道（不是 rel_l2）：
-#   runs/v1178_20261107T220412Z/main_S1024  rank6 = 0.05069
-#   runs/v1178_20261107T220654Z/ctrl_S1024  rank2 = 0.05259, rank3 = 0.05224
-# 同两次的 rel_l2 = 0.00685~0.00901（门槛 0.02，余量 55%+，且两次都稳）。
+# The frozen official path is not bitwise reproducible run to run: RCCL reduction
+# order and AITER ASM accumulation order vary, so actual_sha256 differs on every
+# rank between two runs while expected_sha256 (the deterministic independent
+# reference) is identical. Worst-single-row relative error is therefore a
+# heavy-tailed statistic: on the same code and the same S=1024 input it swung
+# 0.02013 -> 0.05069 on rank6 and 0.02752 -> 0.05259 on rank2, straddling the 0.05
+# gate, while aggregate rel_l2 stayed at 0.00685..0.00901 against a 0.02 gate.
+# The two run directories recorded below are not shipped with this repository.
 #
-# 定性证据：这两次跑的 expected_sha256 逐 rank **完全相同**（独立参考是确定的），
-# actual_sha256 逐 rank **全部不同** -> 官方路径本身逐次运行不是位相同的
-# （RCCL 归约次序 / aiter ASM 累加次序）。于是"最差单行相对误差"这个重尾统计量
-# 在同一份代码、同一份输入下从 0.0201 跳到 0.0507：rank6 两次分别 0.05069 与
-# 0.02013（2.5 倍），rank2 两次分别 0.02752 与 0.05259。S1024 这一格能不能过
-# 0.05，实质取决于运气，而不是取决于我们做的任何事。
+# Policy, applied only to "official-code arm vs independent reference":
+#   * rel_l2 <= REL_L2_GATE stays a hard gate; it is the stable aggregate, and a
+#     real miscompute shows up there.
+#   * max_row_rel_l2 <= MAX_ROW_SOFT_GATE is recorded as a diagnostic in the
+#     receipt and the cell, but does not abort.
+#   * max_row_rel_l2 > MAX_ROW_HARD_GATE (2x the nominal gate, 1.9x the observed
+#     0.0526 maximum) is treated as a real miscompute and aborts.
+#   * Finiteness, full element coverage and rank-set completeness stay hard gates.
 #
-# 政策（只改"官方代码臂 vs 独立参考"这一道校验）：
-#   * rel_l2 <= REL_L2_GATE 仍是硬门槛 —— 聚合量稳定，真算错一定在这里露出来；
-#   * max_row_rel_l2 <= MAX_ROW_SOFT_GATE 降级为**记录用诊断量**：写进收据、
-#     写进格子，但不中止；
-#   * 只有 max_row_rel_l2 > MAX_ROW_HARD_GATE（观测上界 0.0526 的 1.9 倍、
-#     名义门槛的 2 倍）才判定为真算错并中止；
-#   * 有限性、全元素覆盖、rank 集合完整这三项一律照旧硬门槛。
-# 我们自己的 pull 臂 vs 独立参考，以及 pull vs 官方输出 / pull vs three 的
-# 两道臂间校验（graph_three_stage._full_cmp，rel_l2 0.02 + max_row 0.05）
-# **一字未改，仍然全硬**：maxrow_policy == "hard" 时走的还是原来那行
-# all(item["correct"] is True)，逐位等价。
+# Weave's own pull arm vs the independent reference, and the two arm-vs-arm checks
+# (pull vs official output, pull vs three; graph_three_stage._full_cmp, rel_l2 0.02
+# + max_row 0.05), are unchanged and remain fully hard: with maxrow_policy == "hard"
+# the original all(item["correct"] is True) test is used verbatim.
 REL_L2_GATE = 0.02
 MAX_ROW_SOFT_GATE = 0.05
 MAX_ROW_HARD_GATE = 0.10

@@ -31,6 +31,9 @@ public:
     // cuBLAS will select worse heuristics when workspace > 16 MiB with shape, e.g. m=128, n=7168, k=16384
     static constexpr size_t kCublasLtWorkspaceSize = 16 * 1024 * 1024;
     // cuBLASLt may use the workspace asynchronously, so concurrent streams cannot share it.
+    // The JIT releases the GIL around compile/launch, so two Python threads can reach
+    // this map at once; guard it like the locality-domain caches below.
+    std::mutex cublaslt_workspace_mutex;
     std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> cublaslt_workspaces;
 
     // Create the cuBLASLt handle ourselves
@@ -54,13 +57,27 @@ public:
         }
     }
 
-    ~Runtime() noexcept(false) {
+    // `runtime` is a namespace-scope global, so this runs during static destruction,
+    // possibly after CUDA has been unloaded. A throwing check here would escape into
+    // the static-destruction path and call std::terminate. Mirror the tolerance that
+    // jit/handle.hpp::unload_library already applies to cudaLibraryUnload.
+    ~Runtime() noexcept {
         // Never destroy during process exit: this runs from __run_exit_handlers,
         // where the library's own teardown may already have freed the context.
         // Measured abort: cublasLtDestroy -> cublasLtShutdownCtx -> free ->
         // "double free or corruption (!prev)". See process_exit.hpp.
         if (not use_pytorch_managed_cublaslt_handle and not process_exiting())
-            DG_CUBLASLT_CHECK(cublasLtDestroy(cublaslt_handle));
+            (void) cublasLtDestroy(cublaslt_handle);
+
+        // Release the cached CUDA tensors here rather than in member destruction:
+        // a late cudaFree error must not escape a noexcept destructor. Leaking at
+        // process exit is harmless; aborting the process is not.
+        try {
+            cublaslt_workspaces.clear();
+            sm_locality_domains_by_device.clear();
+            balanced_sm_locality_domains_by_device.clear();
+        } catch (...) {
+        }
     }
 
     cublasLtHandle_t get_cublaslt_handle() const {
@@ -76,6 +93,7 @@ public:
         if (use_temp_cublaslt_workspace)
             return torch::empty({kCublasLtWorkspaceSize}, options);
 
+        std::lock_guard<std::mutex> lock(cublaslt_workspace_mutex);
         auto& workspace = cublaslt_workspaces[stream];
         if (not workspace.defined())
             workspace = torch::empty({kCublasLtWorkspaceSize}, options);

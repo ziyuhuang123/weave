@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <mutex>
 #include <regex>
 #include <string>
 #include <vector>
@@ -11,6 +12,9 @@
 namespace deep_gemm {
 
 class IncludeParser {
+    // Recursive because get_hash_value_by_path -> get_hash_value -> get_hash_value_by_path
+    // re-enters while the outer lock is still held.
+    std::recursive_mutex mutex_;
     std::unordered_map<std::string, std::optional<std::string>> cache;
 
     static std::vector<std::string> get_includes(const std::string& code, const std::filesystem::path& file_path = "") {
@@ -54,6 +58,11 @@ public:
     }
 
     std::string get_hash_value_by_path(const std::filesystem::path& path) {
+        // `include_parser` is process-wide and the JIT compiles with the GIL released,
+        // so two threads can walk this map at once; an interleaved insert rehashes it
+        // under the other thread's feet. Guard the whole recursive walk.
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+
         // Check whether hit in cache
         // ReSharper disable once CppUseAssociativeContains
         if (cache.count(path) > 0) {
@@ -75,6 +84,7 @@ public:
 
 DG_DECLARE_STATIC_VAR_IN_CLASS(IncludeParser, library_include_path);
 
-static auto include_parser = std::make_shared<IncludeParser>();
+// `inline` so every translation unit shares one parser (see device_runtime.hpp).
+inline auto include_parser = std::make_shared<IncludeParser>();
 
 }  // namespace deep_gemm

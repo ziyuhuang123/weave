@@ -377,7 +377,9 @@ public:
     }
 };
 
-static auto compiler = LazyInit<Compiler>([]() -> std::shared_ptr<Compiler> {
+// `inline` so every translation unit shares one compiler and one JIT cache
+// (see device_runtime.hpp).
+inline auto compiler = LazyInit<Compiler>([]() -> std::shared_ptr<Compiler> {
     if (get_env<int>("WEAVE_JIT_USE_NVRTC", 0)) {
         return std::make_shared<NVRTCCompiler>();
     } else {

@@ -1570,7 +1570,7 @@ sm100_fp8_fp4_mega_moe_inference_impl(
         // NOTES: reuse shared memory from start up to the reduction storage
         constexpr uint32_t kNumHiddenBytes = kHidden * sizeof(nv_bfloat16);
         constexpr uint32_t kNumElemsPerUint4 = sizeof(uint4) / sizeof(nv_bfloat162);
-        constexpr uint32_t kNumMaxRegistersForBuffer = (kIs20Warp or kNumEpilogueRegisters <= 160u) ? 64u : 128u;
+        constexpr uint32_t kNumMaxRegistersForBuffer = (kIs20Warp or kNumEpilogueRegisters < 160u) ? 64u : 128u;
 
         // 2 load stages per warp + shared FP32 RMSNorm weights (output written directly via coalesced global stores)
         constexpr uint32_t kNumRMSWeightsSmemBytes = kWithRMSNorm ? kHidden * sizeof(float) : 0;

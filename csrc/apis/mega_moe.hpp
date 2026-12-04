@@ -11,7 +11,6 @@
 
 #include "../runtime/runtime.hpp"
 #include "../jit_kernels/impls/sm100_bf16_mega_moe.hpp"
-#include "../jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp"
 #include "../jit_kernels/impls/sm100_mega_moe_pre_dispatch.hpp"
 #include "locality_domain.hpp"
 #include "mega_moe_buffer_view.hpp"
@@ -29,8 +28,10 @@ static int get_token_alignment_for_mega_moe(
         return nvfp4::get_token_alignment_for_mega_moe();
     const WeaveLaunchConfig& cfg = launch_config.has_value()
         ? *launch_config : WeaveLaunchConfig::startup_env();
-    if ((mma_type == "fp8xfp4" or mma_type == "fp8xfp8") and mega_v2::is_v2_kernel_base(cfg))
+    if (mma_type == "fp8xfp4" or mma_type == "fp8xfp8") {
+        DG_HOST_ASSERT(mega_v2::is_v2_kernel_base(cfg));
         return mega_v2::get_token_alignment(cfg);
+    }
     int alignment = layout::kLCMCandidateBlockM;
     const auto knobs = weave_knobs::from_config(
         weave::HardwareArch::B300_SM100,
@@ -56,8 +57,10 @@ static int get_block_m_for_mega_moe(
     DG_HOST_ASSERT(num_tokens >= 0);
     const WeaveLaunchConfig& cfg = launch_config.has_value()
         ? *launch_config : WeaveLaunchConfig::startup_env();
-    if ((mma_type == "fp8xfp4" or mma_type == "fp8xfp8") and mega_v2::is_v2_kernel_base(cfg))
+    if (mma_type == "fp8xfp4" or mma_type == "fp8xfp8") {
+        DG_HOST_ASSERT(mega_v2::is_v2_kernel_base(cfg));
         return mega_v2::get_block_m(num_ranks, num_experts, num_max_tokens_per_rank, num_tokens, num_topk, mma_type, cfg);
+    }
     const auto mma_kind = parse_mma_kind(mma_type);
     const auto [cluster_size, block_m, store_block_m_l1, store_block_m_l2, block_k, num_epilogue_threads] =
         get_block_config_for_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens, mma_kind, 0, 0, cfg);
@@ -182,10 +185,12 @@ get_symm_buffer_size_for_mega_moe(
     {
         const WeaveLaunchConfig& cfg_base = launch_config.has_value()
             ? *launch_config : WeaveLaunchConfig::startup_env();
-        if ((mma_type == "fp8xfp4" or mma_type == "fp8xfp8") and mega_v2::is_v2_kernel_base(cfg_base))
+        if (mma_type == "fp8xfp4" or mma_type == "fp8xfp8") {
+            DG_HOST_ASSERT(mega_v2::is_v2_kernel_base(cfg_base));
             return mega_v2::get_symm_buffer_size(
                 num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                 hidden, intermediate_hidden, mma_type, activation, num_shared_experts, cfg_base);
+        }
     }
     DG_HOST_ASSERT(num_ranks > 0 and static_cast<size_t>(num_ranks) <= layout::kNumMaxRanks);
     DG_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
@@ -375,91 +380,41 @@ static void fp8_fp4_mega_moe(
                         std::nullopt, true, false, torch::kInt);
     }
 
-    // Check buffer bytes (prefer allocation-time saved ring layout over env re-derivation)
+    // The v2 inference base owns the symmetric-buffer layout, so it slices the
+    // buffer itself rather than going through the host-side slicer here.
+    (void) use_situ; (void) situ_beta; (void) situ_linear_beta;
+    (void) profiler_buf; (void) profiler_max_records;
     const WeaveLaunchConfig& cfg = launch_config.has_value()
         ? *launch_config : WeaveLaunchConfig::startup_env();
-    if (mega_v2::is_v2_kernel_base(cfg)) {
-        const auto sm_locality_domains = locality_domain::get_balanced_sm_locality_domains();
-        if (arch_major == 10) {
-            mega_v2::fp8_fp4_mega_moe(
-                y,
-                l1_weights, l1_weights_sf,
-                l2_weights, l2_weights_sf,
-                shared_l1_weights, shared_l1_weights_sf,
-                shared_l2_weights, shared_l2_weights_sf,
-                cumulative_local_expert_recv_stats,
-                sym_buffer,
-                sym_buffer_ptrs,
-                sm_locality_domains,
-                rank_idx, num_max_tokens_per_rank,
-                num_experts, num_experts_per_rank,
-                num_shared_experts,
-                num_tokens, num_topk,
-                hidden, intermediate_hidden,
-                activation_clamp, fast_math,
-                num_ring_tokens_opt, num_sf_ring_tokens_opt,
-                cfg);
-        } else {
-            DG_HOST_UNREACHABLE("Unsupported architecture");
-        }
-        if (deep_jit::get_env<int>("WEAVE_COMM_KERNEL_DEBUG"))
-            sym_buffer.zero_();
-        return;
-    }
-    const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
-    const auto num_experts_ = num_experts_per_rank * num_ranks;
-    const std::string mma_type = weight_dtype == torch::kFloat8_e4m3fn ? "fp8xfp8" : "fp8xfp4";
-    const auto [num_required_bytes, slice] = num_ring_tokens_opt.has_value()
-        ? build_mega_moe_buffer_and_slicer(
-              num_ranks, num_experts,
-              num_max_tokens_per_rank, num_topk,
-              hidden, intermediate_hidden,
-              mma_type, activation, num_shared_experts,
-              num_ring_tokens_opt.value(),
-              num_sf_ring_tokens_opt.value_or(0))
-        : get_symm_buffer_size_for_mega_moe(
-              num_ranks, num_experts,
-              num_max_tokens_per_rank, num_topk,
-              hidden, intermediate_hidden,
-              mma_type, activation, num_shared_experts, cfg);
-    DG_HOST_ASSERT(sym_buffer.nbytes() >= static_cast<size_t>(num_required_bytes));
-    DG_HOST_ASSERT(num_experts == num_experts_);
-
-    // Already registered tensors
-    const auto [x, x_sf, topk_idx, topk_weights,
-                shared_l1_acts, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
-                l1_acts, l1_acts_sf, l2_acts, l2_acts_sf] = slice(sym_buffer);
-
-    // Dispatch into different architectures
+    DG_HOST_ASSERT(mega_v2::is_v2_kernel_base(cfg));
     const auto sm_locality_domains = locality_domain::get_balanced_sm_locality_domains();
     if (arch_major == 10) {
-        sm100_fp8_fp4_mega_moe(y,
-                               l1_acts, l1_acts_sf,
-                               l2_acts, l2_acts_sf,
-                               shared_l1_acts, shared_l1_acts_sf,
-                               shared_l2_acts, shared_l2_acts_sf,
-                               l1_weights, l2_weights,
-                               l1_weights_sf, l2_weights_sf,
-                               shared_l1_weights, shared_l2_weights,
-                               shared_l1_weights_sf, shared_l2_weights_sf,
-                               cumulative_local_expert_recv_stats,
-                               sym_buffer_ptrs,
-                               sm_locality_domains,
-                               rank_idx, num_max_tokens_per_rank,
-                               num_experts_per_rank,
-                               num_shared_experts,
-                               num_tokens, num_topk,
-                               hidden, intermediate_hidden,
-                               activation_clamp, fast_math,
-                               use_situ, situ_beta, situ_linear_beta,
-                               cfg, profiler_buf, std::nullopt, 0, profiler_max_records);
+        mega_v2::fp8_fp4_mega_moe(
+            y,
+            l1_weights, l1_weights_sf,
+            l2_weights, l2_weights_sf,
+            shared_l1_weights, shared_l1_weights_sf,
+            shared_l2_weights, shared_l2_weights_sf,
+            cumulative_local_expert_recv_stats,
+            sym_buffer,
+            sym_buffer_ptrs,
+            sm_locality_domains,
+            rank_idx, num_max_tokens_per_rank,
+            num_experts, num_experts_per_rank,
+            num_shared_experts,
+            num_tokens, num_topk,
+            hidden, intermediate_hidden,
+            activation_clamp, fast_math,
+            num_ring_tokens_opt, num_sf_ring_tokens_opt,
+            cfg);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
 
     // Zero the entire symmetric buffer for debug mode
     // NOTES: caller must re-copy inputs into the buffer before each kernel call
-    if (deep_jit::get_env<int>("WEAVE_COMM_KERNEL_DEBUG"))
+    static const bool kCommDebug = deep_jit::get_env<int>("WEAVE_COMM_KERNEL_DEBUG", 0) != 0;
+    if (kCommDebug)
         sym_buffer.zero_();
 }
 
@@ -592,7 +547,8 @@ static void bf16_mega_moe(
 
     // Zero the entire symmetric buffer for debug mode
     // NOTES: caller must re-copy inputs into the buffer before each kernel call
-    if (deep_jit::get_env<int>("WEAVE_COMM_KERNEL_DEBUG"))
+    static const bool kCommDebug = deep_jit::get_env<int>("WEAVE_COMM_KERNEL_DEBUG", 0) != 0;
+    if (kCommDebug)
         sym_buffer.zero_();
 }
 

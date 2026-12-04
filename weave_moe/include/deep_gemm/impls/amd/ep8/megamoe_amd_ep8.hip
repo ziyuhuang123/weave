@@ -632,13 +632,13 @@ __device__ __forceinline__ void v983_mark(unsigned long long* trace,
 #endif
 #define WEAVE_EP8_KERNEL 1
 #define WEAVE_BK64_ARENA_DECLARED 1
-#include "gemm_bk64_winner.hpp"
+#include "gemm_bk64.hpp"
 #define WEAVE_STAGE1_GATHER_IDS(env) \
   (reinterpret_cast<int*>((env).ck.ck_sorted_token_ids))
 #include "direct_gather_and_greedy_tiles.hpp"
-#include "weave_ep8_agpr_champion.hpp"
+#include "weave_ep8_agpr_gemm.hpp"
 #include "weave_ep8_r2x_gemm.hpp"
-#include "weave_comm_4wave_turbo.hpp"
+#include "weave_comm_4wave.hpp"
 #include "sub6_6models_generalize.hpp"
 
 // Communication waves 4..7 execute this routine concurrently with compute

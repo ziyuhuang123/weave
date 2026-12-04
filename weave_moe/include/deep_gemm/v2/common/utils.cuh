@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Verbatim upstream snapshot -- DO NOT EDIT THE BODY.
-// Source: SGLang bundled DeepGEMM (sgl_deep_gemm 0.2.9), include/deep_gemm/common/utils.cuh
-// Upstream DeepGEMM public release 26/11/26 (09e7d8e), MIT License.
+// Source: sgl-project/DeepGEMM dev, include/deep_gemm/common/utils.cuh
+// Upstream commit 6b106787ad0fb9463a1e524083ccbf65169ea929, MIT License.
 // Copied by tools/import_upstream_v2.py; the only change is the include root
 // (<deep_gemm/...> -> <deep_gemm/v2/...>) so this kernel compiles against its own
 // verbatim infrastructure instead of weave's modified headers.

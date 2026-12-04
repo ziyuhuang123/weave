@@ -236,13 +236,14 @@ Decode 阶段运行在 CUDA Graph 内，捕获时 Kernel 函数指针、Grid/Blo
 
 1. **Prefill / Extend（Eager 模式 —— L2 在线按步路由选参）**：
    - Prefill 走 `EagerRunner`，`torch.cuda.is_current_stream_capturing() == False`。
-   - SGLang 调用 `weave_mega_moe(..., site=layer.layer_id)`。统一运行时（`weave_moe/mega/selector.py`）使用固定滞后（`FixedLagFeatureTracker`）+ 跨卡先一致协议（`agreement.agree`）+ 显式不可变 `WeaveConfig`：
-     - 各 rank 通过 `dist.all_reduce(SUM)` 交换固定滞后路由特征，在单公式 `costmodel.select_matrix` 上得到**逐字相同**的编译变体，并以 `WeaveConfig` 显式传入 C++，运行期绝不读写 `os.environ`。
+   - SGLang 调用 `weave_mega_moe(..., site=layer.layer_id, num_global_tokens=<全局 token 总数>)`。统一运行时（`weave_moe/mega/selector.py`）使用周期批量选参（`periodic.PeriodicEngine` + `features.BatchedFeaturePipeline`）+ 跨卡先一致协议（`agreement.agree`）+ 显式不可变 `WeaveConfig`：
+     - 每 `RECOMPUTE_N=16` 步（`periodic.py:40`）各 rank 通过**一次**批量 `dist.all_reduce(SUM)` 交换全部 site 的路由特征，在统一的 `costmodel.select_table_vec`（C++ `CoeffTable` 选择器，未编译扩展时为逐位等价的 flat-table Python 回退）上得到**逐字相同**的编译变体，并以 `WeaveConfig` 显式传入 C++，运行期绝不读写 `os.environ`。非重算步直接返回缓存的 `Selection`：零提取、零 collective、零 D2H。
+     - **`num_global_tokens`（全局 token 总数，各卡同值）必须传**：它把最近一次路由采样按当前步 token 数立即缩放，token 数变化当步生效。不传时选参沿用采样那一步的 token 规模，最多滞后 16 步（一个采样周期）；多卡 cost-model 路径在本卡 token 数与采样步相差超过 20% 时会警告一次。DP-Attention 下各卡本地 token 数不同，**绝不能拿本卡 token 数当全局值传**（各卡会选出不同变体，首次调用的跨卡一致性核对会报错）；各卡本地数确实相同时可传 `tokens_uniform=True`，按「本卡 × 卡数」推导全局值并进入同一核对。
    - **按调用点隔离**：`RuntimeSelector` 通过 `WeakKeyDictionary` 按 `(sym_buffer, site)` 隔离各层状态，多层共用一个对称 buffer 时互不串扰，且随 buffer 回收自动释放。
    - **DP-Attention 不等长与空闲卡（0 token）保护**：
      - 当 `attn_dp_size > 1` 时，不同 EP rank 在同一 Prefill 步可能拥有不同的本地 `num_tokens`（含 `0`）：
        1. `BaseSymmBuffer.stage_inputs()` 在 `t == 0` 时仍执行 0 行 `copy_` 推进 `topk_idx._version`，防止基于版本号的调用方出现空闲卡版本冻结；
-       2. `RuntimeSelector` + `FixedLagFeatureTracker`（`weave_moe/mega/{selector,features}.py` + `csrc/apis/routing_features.hpp`）不依赖 `topk_idx._version` 缓存也不按形状捕图，`num_tokens == 0` 的空闲卡会清零本地直方图并**无条件参与 `agreement.agree` 与每步 `dist.all_reduce(SUM)`**，确保所有 EP rank 发出的 collective 次数严格一致且选出完全相同的编译变体（回归测试见 `tests/test_weave_moe_idle_rank_sync.py`）。
+       2. `RuntimeSelector` + `PeriodicEngine` / `BatchedFeaturePipeline`（`weave_moe/mega/{selector,periodic,features}.py` + `csrc/apis/routing_features.hpp`）不依赖 `topk_idx._version` 缓存也不按形状捕图，`num_tokens == 0` 的空闲卡会清零本地直方图并**无条件参与 `agreement.agree` 与重算步的批量 `dist.all_reduce(SUM)`**（重算步按步号计数触发，每 `RECOMPUTE_N=16` 步一次，与该 rank 当步的 token 数无关），确保所有 EP rank 发出的 collective 次数严格一致且选出完全相同的编译变体（回归测试见 `tests/test_weave_moe_idle_rank_sync.py`，该测试需要真实 NCCL 与已编译的 `weave_moe._C`）。
 2. **Decode（CUDA Graph 捕获与重放 —— 按 `bs` 桶静态 Cost Model 选参 + 设备端 CTA-0）**：
    - **捕图期静态选参（编译期包络旋钮）**：`DecodeCudaGraphRunner` 对每个 `bs ∈ capture_bs`（如 `1, 2, 4, 8, 16, 32, 64, 128`）分别捕获一张独立的 CUDA Graph。捕获时 `is_current_stream_capturing() == True`，Weave 选择器**不触发任何 GPU->Host 同步**，而是针对该桶的全局 Token 数 $S_{\text{global}} = \text{bs} \times \text{EP}$ 构造均衡期望路由特征（每专家期望行数 $m_e = S_{\text{global}} K / E$，远端槽位 $r_{\text{in}} = \text{bs} \cdot K \cdot \frac{\text{EP}-1}{\text{EP}}$），直接代入标定好的 **L1 `OpProfile` 成本模型选出该 `bs` 桶的最优静态变体**（例如小 `bs=1..8` 自动锁定 `bm16`，中大 `bs=64..128` 自动切换 `bm32/bm64`）。重放期 Host 选择开销为 **0 µs**。
    - **重放期图内自适应（设备端 `CTA-0` 旋钮）**：捕图 JIT 编译会将 L0 `HwProfile` 与当前选中变体的 L1 `Variant` 实测系数编译为 `WEAVE_CTA0_*` 宏。在每次 CUDA Graph 重放内部，设备端 `CTA-0` 读取当步真实的 `stored_num_tokens_per_expert` 分布，在**不改变编译包络的前提下**动态调整三项运行期参数（`weave_cost_model.cuh` `cta0_select_policy`）：
@@ -284,8 +285,8 @@ Decode 阶段运行在 CUDA Graph 内，捕获时 Kernel 函数指针、Grid/Blo
    - 查找顺序（从高到低）：
      1. `WEAVE_COSTMODEL_FILE`（指定单个 `op__*.json` 文件）；
      2. `WEAVE_COSTMODEL_DIR`（用户自定义目录）；
-     3. `~/.cache/weave_moe/costmodel/`（`weave_moe` 开源标准缓存目录）、向后兼容目录（`~/.weave_moe/costmodel/`、`~/.deep_gemm/weave_costmodel/`）及包内置 `weave_moe/mega/profiles/` 预置脱敏目录（覆盖 B300 EP4 fp8xfp4/fp4xfp4、H20 EP8 fp8xfp8、MI308X EP8 fp8xfp8 全部 6 个目标模型）；
-   - **严格键匹配与架构指纹规范化**：文件名及 JSON 内容同时校验 `(hw_id, E, K, H, I, num_shared_experts, canonical_mma_type)`，其中 `HardwareFingerprint` 对工程样卡上报名称执行标准公开架构名规范化（如 `sm103_blackwell_148sm_ep4`、`sm90_nvidia_h20_78sm_ep8`、`gfx942_amd_instinct_mi308x_80cu_ep8`），并在精确 `hw_id` 未命中时支持按同 `(arch_family, cc_major, cc_minor, num_sms, ep)` 回退匹配已有标定文件。
+     3. `~/.cache/weave_moe/costmodel/`（`weave_moe` 开源标准缓存目录）、向后兼容目录（`~/.weave_moe/costmodel/`、`~/.deep_gemm/weave_costmodel/`）及包内置 `weave_moe/mega/profiles/` 预置目录（覆盖 B300 EP4 fp8xfp4/fp4xfp4、H20 EP8 fp8xfp8、MI308X EP8 fp8xfp8 全部 6 个目标模型）；
+   - **严格键匹配与架构指纹规范化**：文件名及 JSON 内容同时校验 `(hw_id, E, K, H, I, num_shared_experts, canonical_mma_type)`，其中 `HardwareFingerprint` 对驱动上报的原始设备名执行标准公开架构名规范化（`normalize_device_name`）（如 `sm103_blackwell_148sm_ep4`、`sm90_nvidia_h20_78sm_ep8`、`gfx942_amd_instinct_mi308x_80cu_ep8`），并在精确 `hw_id` 未命中时支持按同 `(arch_family, cc_major, cc_minor, num_sms, ep)` 回退匹配已有标定文件。
 3. **无 Profile 时的安全回退与一次性告警**：
    - 当上述目录均未找到匹配的 `OpProfile` 时：
      - **绝不崩溃或阻塞服务**；
@@ -297,7 +298,7 @@ Decode 阶段运行在 CUDA Graph 内，捕获时 Kernel 函数指针、Grid/Blo
 
 ### 2.7 不支持情况的检测：加载期报错，不做单层回退
 
-**没有回退**（主管评审第 1、2 条）。weave 的 dispatcher 是直通的，每个 rank 只持有自己的专家，且 `post_experts_output_is_complete()` 对 weave 返回 True，后续 all-reduce 被跳过。任何「回退到常规 Runner」的做法都只会算出本地专家的部分和，**静默算错**；按 token 分块则会因为各 rank 启动次数不一致而挂死。因此与 `mega_moe.py` 一致：不支持就在加载阶段报清楚的错误，让用户换 `--moe-a2a-backend`。
+**没有回退**。weave 的 dispatcher 是直通的，每个 rank 只持有自己的专家，且 `post_experts_output_is_complete()` 对 weave 返回 True，后续 all-reduce 被跳过。任何「回退到常规 Runner」的做法都只会算出本地专家的部分和，**静默算错**；按 token 分块则会因为各 rank 启动次数不一致而挂死。因此与 `mega_moe.py` 一致：不支持就在加载阶段报清楚的错误，让用户换 `--moe-a2a-backend`。
 
 `prepare_moe_weights_for_weave` 内的 `_check_weave_layer(layer, precision_mode, has_bias)` 覆盖全部边界条件，任一条不满足即 `raise ValueError`：
 
@@ -321,8 +322,8 @@ Decode 阶段运行在 CUDA Graph 内，捕获时 Kernel 函数指针、Grid/Blo
    - **融合 staging（唯一 CUDA pre-dispatch 内核）**：SM10x 上 `stage_inputs` 对 BF16 激活优先调用单核 CUDA `weave_moe.mega_moe_pre_dispatch` 直接量化+打包写入对称 buffer 切片（fp8xfp4：per-32 UE8M0；fp4xfp4：per-16 E4M3 + RNE E2M1，支持标量 `input_scale_quant`），替代约 40 次逐元素 kernel 启动，CUDA graph 安全；预量化输入、张量尺度、BF16 或非 SM10x 后端回退逐元素路径。
 3. `weave_moe.transform_moe_weights(w13_weight, w2_weight, ...) -> TransformedMoEWeights`
    - **兼容补充说明**：针对 SGLang `ModelOptNvFp4FusedMoEMethod` 的二级缩放因子与输入静态缩放，以及 SM10x 上 FP8-E4M3 权重与 MXFP4 权重的区分，`transform_moe_weights` 在保持原有签名向后兼容的基础上，新增可选关键字参数 `g1_alphas=None, g1_alphas_up=None, g2_alphas=None, w13_input_scale_quant=None, w2_input_scale_quant=None, weight_format="auto"`。
-4. `weave_moe.weave_mega_moe(y, l1_weights, l2_weights=None, sym_buffer=..., ..., num_global_tokens=None, cuda_graph_safe=None, tokens_uniform=True) -> torch.Tensor`
-   - **兼容补充说明**：`site=` 按调用点隔离选参状态；`config=` 显式传入 `WeaveConfig`（或 knob dict）时完全绕过选参。默认运行时使用周期批量选参（`PeriodicEngine`，每 `RECOMPUTE_N=16` 步所有层攒一次 `all_reduce` + D2H，通过统一的 C++ `CoeffTable` 选择器与 fit-error 护栏选参；非重算步零特征提取、零通信、零 D2H；`num_global_tokens <= 128` 的 decode 步直接用无通信固定配置）。`sym_buffer.last_selection` 属性供 SGLang 观测选参来源与变体。
+4. `weave_moe.weave_mega_moe(y, l1_weights, l2_weights=None, sym_buffer=..., ..., num_global_tokens=None, cuda_graph_safe=None, tokens_uniform=None) -> torch.Tensor`
+   - **兼容补充说明**：`site=` 按调用点隔离选参状态；`config=` 显式传入 `WeaveConfig`（或 knob dict）时完全绕过选参。默认运行时使用周期批量选参（`PeriodicEngine`，每 `RECOMPUTE_N=16` 步所有层攒一次 `all_reduce` + D2H，通过统一的 C++ `CoeffTable` 选择器与 fit-error 护栏选参；非重算步零特征提取、零通信、零 D2H；`num_global_tokens <= 128` 的 decode 步直接用无通信固定配置）。`num_global_tokens` 传全局 token 总数（各卡同值）可把采样立即缩放到当前步，不传则 token 数变化最多滞后 16 步并在漂移 >20% 时警告一次；`tokens_uniform=True` 是「各卡本地 token 数相同」的调用者担保，按本卡 × 卡数推导全局值，担保不成立时首次跨卡核对报错。`sym_buffer.last_selection` 属性供 SGLang 观测选参来源与变体。
 5. `weave_moe.exceptions.{WeaveError, WeaveUnsupportedConfigError, WeaveCompilationError, WeaveIPCError, WeaveCalibrationWarning}`。
 6. `weave_moe.precompile_mega_moe_variants(sym_buffer, weights, ...) -> int`（启动期预编译）
    - mega 内核的 JIT key 含自动 token 桶，变体×桶首次使用会在服务中触发 nvcc。SGLang 在 `allocate_weave_moe_buffers` 里每个 buffer 池调一次，通过 `WEAVE_JIT_COMPILE_ONLY=1` 把（全部可选变体 + 编译默认）× 桶代表提前建进持久 JIT 缓存：不发射内核、无 collective、线程池并发编译（每线程绑定 buffer 的 CUDA 设备）；env 仅在一次性启动构建内设置/恢复，热路径不碰。

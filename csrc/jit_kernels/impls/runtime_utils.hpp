@@ -145,7 +145,8 @@ static CUtensorMap make_tma_2d_desc(const torch::Tensor& t,
     const cuuint32_t smem_dims[2] = {static_cast<cuuint32_t>(smem_inner_dim), static_cast<cuuint32_t>(smem_outer_dim)};
     const cuuint64_t gmem_strides[1] = {static_cast<cuuint64_t>(gmem_outer_stride * elem_size), };
     const cuuint32_t elem_strides[2] = {1, 1};
-    if (deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS")) {
+    static const bool kPrintConfigs = deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS", 0) != 0;
+    if (kPrintConfigs) {
         printf("Making TMA desc: global memory: %d %d, shared memory: %d %d, outer stride: %d, swizzle: %d (base: %d), elem size: %d, pointer: %llu\n",
                gmem_inner_dim, gmem_outer_dim, smem_inner_dim, smem_outer_dim,
                gmem_outer_stride, swizzle_mode, swizzle_base, elem_size,
@@ -189,7 +190,8 @@ static CUtensorMap make_tma_3d_desc(const torch::Tensor& t,
     const cuuint32_t smem_dims[3] = {static_cast<cuuint32_t>(smem_dim_0), static_cast<cuuint32_t>(smem_dim_1), static_cast<cuuint32_t>(smem_dim_2)};
     const cuuint64_t gmem_strides[2] = {static_cast<cuuint64_t>(gmem_stride_0 * elem_size), static_cast<cuuint64_t>(gmem_stride_1 * elem_size)};
     const cuuint32_t elem_strides[3] = {1, 1, 1};
-    if (deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS")) {
+    static const bool kPrintConfigs = deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS", 0) != 0;
+    if (kPrintConfigs) {
         printf("Making 3D TMA desc: global memory: %d %d %d, shared memory: %d %d %d, outer stride: %d %d, swizzle: %d, elem size: %d\n",
                gmem_dim_0, gmem_dim_1, gmem_dim_2, smem_dim_0, smem_dim_1, smem_dim_2,
                gmem_stride_0, gmem_stride_1, swizzle_mode, elem_size);

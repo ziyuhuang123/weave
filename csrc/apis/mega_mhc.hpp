@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mutex>
 #include <unordered_map>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 
@@ -27,6 +28,10 @@ static const torch::Tensor& get_split_barriers(const torch::TensorOptions& optio
     const auto stream = at::cuda::getCurrentCUDAStream();
     DG_HOST_ASSERT(options.device() == stream.device());
     static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> split_barriers_by_stream;
+    // The JIT releases the GIL around compile/launch, so two Python threads can reach
+    // this map at once. Nodes are never erased, so the returned reference stays valid.
+    static std::mutex mutex;
+    const std::lock_guard<std::mutex> lock(mutex);
     auto& split_barriers = split_barriers_by_stream[stream];
     if (not split_barriers.defined()) {
         // Warm up each stream before capture so one-time zeroing is not replayed with the graph.

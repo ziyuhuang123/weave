@@ -53,7 +53,8 @@ static void sm100_mega_mhc(
     const auto smem_size = static_cast<int>(sizeof(mhc_layout::SharedStorage));
     DG_HOST_ASSERT(smem_size <= SM100ArchSpec::smem_capacity);
 
-    if (deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS")) {
+    static const bool kPrintConfigs = deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS", 0) != 0;
+    if (kPrintConfigs) {
         printf("Mega %s mHC: T=%d, H=%d, splits=%d, IO/Fn/A stages=%u/%u/%u, "
                "threads=%u, shared memory=%d\n",
                is_shifted ? "shifted" : "normal", num_tokens, hidden, num_splits,

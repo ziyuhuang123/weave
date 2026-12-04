@@ -50,12 +50,15 @@ def a_fused_k_grouped_bf16_gemm_contiguous_tl_impl(a_ptr, b_ptr, d_ptr,
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     for k in range(k_start, k_end, BLOCK_SIZE_K):
         k_range = k + tl.arange(0, BLOCK_SIZE_K)
-        rows = tl.load(k_indices_ptr + k_range).to(tl.int64)
+        # The last tile may reach past k_end into the next group's rows (or past the
+        # end of k_indices for the last group), so every load needs the group mask.
+        k_mask = k_range < k_end
+        rows = tl.load(k_indices_ptr + k_range, mask=k_mask, other=0).to(tl.int64)
         a_ptrs = a_ptr + m_range[:, None] + rows[None, :] * M
-        
+
         b_ptrs = b_ptr + k_range[:, None].to(tl.int64) * N + n_range[None, :]
-        a = tl.load(a_ptrs, mask=(rows >= 0)[None, :] & m_mask, other=0)
-        b = tl.load(b_ptrs, mask=n_mask, other=0)
+        a = tl.load(a_ptrs, mask=(rows >= 0)[None, :] & m_mask & k_mask[None, :], other=0)
+        b = tl.load(b_ptrs, mask=n_mask & k_mask[:, None], other=0)
         acc = tl.dot(a, b, acc)
 
     # Write back

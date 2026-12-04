@@ -884,14 +884,10 @@ def run_static_checks() -> None:
           "weave_knobs.cuh does not shadow the WEAVE_READY_QUEUE alias chain")
     chain = re.compile(r"#ifndef WEAVE_READY_QUEUE\n(?:#\s*(?:if|elif)[^\n]*\n#\s*define WEAVE_READY_QUEUE[^\n]*\n)+"
                        r"#\s*else\n#\s*define WEAVE_READY_QUEUE 0\n#\s*endif\n#endif")
-    for rel in ("weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh",
-                "weave_moe/include/deep_gemm/scheduler/mega_moe.cuh"):
+    for rel in ("weave_moe/include/deep_gemm/scheduler/mega_moe.cuh",):
         text = (ROOT / rel).read_text(encoding="utf-8")
         check(chain.search(text) is not None,
               f"{rel}: the WEAVE_READY_QUEUE alias chain keeps its fallback of 0")
-    impl = (ROOT / "csrc" / "jit_kernels" / "impls" / "sm100_fp8_fp4_mega_moe.hpp").read_text(encoding="utf-8")
-    check("warned_bm128_epi2" in impl and "eff_epi_reg_stages = 1u" in impl,
-          "SM103 BM=128 + EPI>=2 is clamped to EPI=1 in sm100_fp8_fp4_mega_moe.hpp")
     check("Fail closed on the public WEAVE_* values" in
           SM90_HEADER.read_text(encoding="utf-8"),
           "the SM90 spec parser carries its fail-closed range gate")

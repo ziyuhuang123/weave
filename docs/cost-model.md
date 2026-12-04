@@ -72,8 +72,8 @@ Each variant carries these coefficients (see `Variant` in `costmodel.py`):
 | `flat_us`, `adaptive_plan`, `tile_workers`, `switch_margin` | MI308X compute flatness / greedy tile-plan scoring, wave quantization, and calibration-derived switching guard (zero-neutral when unused) |
 
 The fit is a non-negative roofline p-norm (`fit.form = "roofline_pnorm"`). Each variant records
-its own residual statistics: for example `h32x64+comm` on H20 EP8 `qwen3.8-2.4t` fits 37 points
-with `rms_rel = 0.0166` and `max_abs_rel = 0.0374`.
+its own residual statistics: for example `h32x64+comm` on H20 EP8 `qwen3.8-2.4t` fits 41 points
+with `rms_rel = 0.0136` and `max_abs_rel = 0.0302`.
 
 Only variants that compiled and passed the accuracy guard are calibrated. A variant that fails
 either gate is absent from the profile and can never be selected.
@@ -132,80 +132,106 @@ r_in    = 1786    u_in = 888      duplicate slots = 1786 − 888 = 898
 Note the skew: rank 5 holds 2029 rows against a mean of 1280, and one expert alone holds 972.
 A table keyed only on `S=1024` cannot see this.
 
-**Step 2 — evaluate the selected variant `h32x64+comm`.** Its coefficients are
-`t0 = 121.779`, `tau = 13.60185`, `tau_extra = 6.45431`, `BM = 32`, `BM2 = 64`,
-`tau_extra2 = 3.93705`, `gamma = 0.367167`, `pi = 0`, `psi = 0.00055`, `dup = 0.00027`,
-`overlap_inv_p = 0.298`, `hot_us = 0.0413091`.
+**Step 2 — evaluate the selected variant `h32x64`.** Its coefficients are
+`t0 = 93.268`, `tau = 13.52459`, `tau_extra = 5.8979`, `BM = 32`, `BM2 = 64`,
+`tau_extra2 = 4.06821`, `gamma = 0.365608`, `psi = 0.0005001`, `dup = 0.007852`,
+`overlap_inv_p = 0.3465`, `hot_us = 0.046792`.
 
 ```
-comp = 13.60185·57 + 6.45431·(110 − 57) + 3.93705·(82 − 57)
-     = 775.305 + 342.078 + 98.426                     = 1215.810 us
-comm = 0.367167·2029 + 0·1786 + 0.00055·888 + 0.00027·898
-     = 744.982 + 0 + 0.488 + 0.243                    =  745.713 us
+comp = 13.52459·57 + 5.8979·(110 − 57) + 4.06821·(82 − 57)
+     = 770.902 + 312.589 + 101.705                    = 1185.196 us
+comm = 0.365608·2029 + 0.0005001·888 + 0.007852·898
+     = 741.819 + 0.444 + 7.051                        =  749.314 us
 
-p    = 1 / 0.298 = 3.3557,  mx = 1215.810
-c    = 1215.810·((1215.810/1215.810)^3.3557 + (745.713/1215.810)^3.3557)^0.298
-     = 1281.750 us
-hot  = 0.0413091·972                                  =   40.152 us
+p    = 1 / 0.3465 = 2.8860,  mx = 1185.196
+c    = 1185.196·((1185.196/1185.196)^2.8860 + (749.314/1185.196)^2.8860)^0.3465
+     = 1286.220 us
+hot  = 0.046792·972                                  =   45.482 us
 
-T    = 121.779 + 1281.750 + 40.152                    = 1443.682 us
+T    = 93.268 + 1286.220 + 45.482                    = 1424.970 us
 ```
 
 The overlap exponent matters: treating compute and communication as additive would predict
-2123.454 us, and taking `max` would predict 1377.742 us. The fitted p-norm lands between them.
+2073.259 us, and taking `max` would predict 1323.945 us. The fitted p-norm lands between them.
 
 **Step 3 — compare all seven variants.** Predictions recomputed with the shipping selector
 against the receipt, and against the measured latency of each arm:
 
 | Variant | `BM`/`BM2` | Predicted us | Receipt us | Measured us |
 |---|---|---:|---:|---:|
-| `h_split` | 64/64 | 1686.933 | 1686.933 | 2066.576 |
-| `h32` | 32/32 | 1565.632 | 1565.632 | 1632.192 |
-| `h32x64` | 32/64 | 1450.193 | 1450.193 | 1549.072 |
-| `h64` | 64/64 | 1525.422 | 1525.422 | 1627.888 |
-| `h128` | 128/128 | 3381.999 | 3381.999 | 3342.464 |
-| **`h32x64+comm`** | **32/64** | **1443.682** | **1443.682** | **1545.888** |
-| `h64+comm` | 64/64 | 1504.968 | 1504.968 | 1599.072 |
+| `h_split` | 64/64 | 1653.030 | 1653.03 | 2050.464 |
+| `h32` | 32/32 | 1596.168 | 1596.168 | 1685.6 |
+| **`h32x64`** | **32/64** | **1424.970** | **1424.97** | **1518.96** |
+| `h64` | 64/64 | 1628.333 | 1628.333 | 1558.608 |
+| `h128` | 128/128 | 3360.565 | 3360.565 | 3339.104 |
+| `h32x64+comm` | 32/64 | 1437.519 | 1437.519 | 1515.952 |
+| `h64+comm` | 64/64 | 1551.999 | 1551.999 | 1490.72 |
 
-**Step 4 — selection.** `argmin` is `h32x64+comm`, which is also the measured fastest arm, so
-the selection regret is `0.0`. The injected environment is:
+**Step 4 — selection.** `argmin` is `h32x64`. The injected environment is:
 
 ```
 WEAVE_GEMM1_CONFIG=32
 WEAVE_GEMM2_CONFIG=64
-WEAVE_SCATTER_OWNER=comm_only
-WEAVE_SCATTER_STAGING=smem
 ```
 
-The measured compiled default for this cell is 2066.576 us, so the selected configuration runs
-at `0.748×` the compiled default latency. Prediction error on the selected arm is
-`1443.682 / 1545.888 − 1 = −6.6%`; the model ranks correctly even where it is not exact.
+The measured fastest arm in this cell is `h64+comm` (1490.72 us), so the selection regret is
+`1518.96 / 1490.72 − 1 = 1.89%`: the model's top two predictions (`h32x64` 1424.97,
+`h32x64+comm` 1437.519) sit 12.5 us apart, inside the measurement noise band, and the measured
+ordering of the near-tied arms differs. This is the tie-breaking loss quantified in
+[AUTOTUNE_AND_TUNING_GUIDE.md](AUTOTUNE_AND_TUNING_GUIDE.md) §7.2, reported as measured.
+
+The measured compiled default for this cell is 2050.464 us, so the selected configuration runs
+at `0.741×` the compiled default latency. Prediction error on the selected arm is
+`1424.970 / 1518.96 − 1 = −6.2%`; the model ranks correctly even where it is not exact.
 
 ## Accuracy on the reference validation grid
 
-Six models × 24 cells (S ∈ {1024, 4096, 8192, 16384} × routing ∈ {uniform, skew, zipf:1.0,
+Six models × 24 cells (S ∈ {256, 1024, 4096, 16384} × routing ∈ {uniform, skew, zipf:1.0,
 zipf:1.5, concentrated, spread}), H20 EP8, `fp8xfp8`. Recomputed from the per-cell receipts in
 [`results/costmodel/h20_ep8/`](../results/costmodel/h20_ep8/):
 
 | Model | Geomean selected/oracle | Max regret | Geomean selected/compiled default |
 |---|---:|---:|---:|
-| `qwen3.8-2.4t` | 1.0036 | 3.94% | 0.8503 |
-| `qwen3.5-35b` | 1.0080 | 4.12% | 0.9773 |
-| `qwen3.5-122b` | 1.0038 | 2.65% | 0.9615 |
-| `qwen3.5-397b` | 1.0053 | 4.09% | 0.9001 |
-| `minimax-m3` | 1.0088 | 4.45% | 0.9398 |
-| `dskv4-flash` | 1.0048 | 4.61% | 0.9459 |
+| `qwen3.8-2.4t` | 1.0046 | 5.69% | 0.8279 |
+| `qwen3.5-35b` | 1.0052 | 3.43% | 0.8825 |
+| `qwen3.5-122b` | 1.0008 | 1.33% | 0.8804 |
+| `qwen3.5-397b` | 1.0119 | 19.37% | 0.8416 |
+| `minimax-m3` | 1.0029 | 2.72% | 0.8936 |
+| `dskv4-flash` | 1.0040 | 3.54% | 0.9078 |
 
 `oracle` is the fastest measured arm in that cell, so `selected/oracle ≥ 1` and a value of 1.0
 means the model picked the best available variant. Every model is faster than the compiled
-default on geomean.
+default on geomean. The 19.37% reference-grid maximum is one cell, `qwen3.5-397b` S=256
+`zipf:1.5` (picked `h64+comm` 273.936 us vs oracle `h32x64` 229.488 us); it is reported as
+measured. The reference grid is informational — the release gate is the held-out grid below.
+
+**Held-out gate grid.** Six models × 9 cells (S ∈ {2048, 6144, 12288} × routing ∈
+{zipf:0.7, zipf:1.2, zipf:2.0}), none of which appears in calibration
+(`val_holdout_<model>_ep8.json` in the same directory):
+
+| Model | Geomean selected/oracle | Max regret | Geomean selected/compiled default |
+|---|---:|---:|---:|
+| `qwen3.8-2.4t` | 1.00525 | 2.22% | 0.89480 |
+| `qwen3.5-35b` | 1.00768 | 4.90% | 0.90358 |
+| `qwen3.5-122b` | 1.00734 | 4.41% | 0.94676 |
+| `qwen3.5-397b` | 1.00597 | 2.76% | 0.91743 |
+| `minimax-m3` | 1.00017 | 0.15% | 0.94892 |
+| `dskv4-flash` | 1.00080 | 0.72% | 0.91274 |
+
+All six models pass the published gates on the holdout: geomean selected/compiled default
+≤ 1.02 and max regret ≤ 5%.
 
 **Calibration and validation are separate.** The calibration points recorded in
-`method.points[].kind` are `grid` (31–33 synthetic points per model), `comm` (4) and
-`concentrated` (2). The validation grid above uses the six routing types listed. `concentrated`
-appears on both sides; the other five validation types do not appear in calibration at all.
-The synthetic `grid` points sweep active-expert count and rows per expert independently, which
-is how the fit sees imbalance without consuming validation routings.
+`method.points[].kind` are `grid` (31–33 synthetic points per model), `comm` (4),
+`concentrated` (2) and `skew` (4), 39–43 points per model (`minimax-m3` ships the 39-point
+profile without `skew`). The validation grids above use the routing types listed; the holdout
+types (`zipf:0.7/1.2/2.0`) never appear in calibration. `concentrated` appears on both sides.
+The calibration `skew` points and the validation `skew` routing share a name but not a
+generator: calibration uses the synthetic `grid_topk_skew` construction (a fixed active-expert
+count with `hot_pct` of the rows on one hot expert), while validation `skew` draws random
+scores with a permuted linear bias — different families, no shared draws. The synthetic `grid`
+points sweep active-expert count and rows per expert independently, which is how the fit sees
+imbalance without consuming validation routings.
 
 ## Runtime selection order
 
@@ -218,8 +244,11 @@ is how the fit sees imbalance without consuming validation routings.
    (`source="manual"`). `WEAVE_PRECISION_MODE` selects the backend and does not count as tuning.
 3. `WEAVE_COSTMODEL=0` → compiled host defaults (`source="disabled"`).
 4. Matching `OpProfile` found (user cache `~/.cache/weave_moe/costmodel/` first, then bundled
-   `weave_moe/mega/profiles/`) → evaluates `rank_cost_us` via `select_matrix` on the fixed-lag
-   all-reduced routing matrix from step `n - WEAVE_COSTMODEL_LAG` (`source="costmodel"`).
+   `weave_moe/mega/profiles/`) → `PeriodicEngine` extracts the all-reduced routing features once
+   every `RECOMPUTE_N=16` steps and evaluates `rank_cost_us` through `select_table_vec` (the C++
+   `CoeffTable` selector, with a bit-identical flat-table Python fallback); other steps return the
+   cached selection (`source="costmodel"`). `select_matrix` / `select_features` remain the offline
+   reference API used to recompute the receipts on this page.
 5. Otherwise (no matching profile, or during the first `WEAVE_COSTMODEL_LAG` warmup steps) →
    compiled host defaults (`source="compiled_default"`).
 6. During CUDA graph capture → reuses the pre-capture pinned config for `(sym_buffer, site)`

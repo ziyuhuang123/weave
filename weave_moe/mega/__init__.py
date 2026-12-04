@@ -94,6 +94,12 @@ class SymmBuffer:
         self._explicit_kernel_base = explicit_kb is not None and str(explicit_kb).strip() != ""
         raw_kb = explicit_kb if self._explicit_kernel_base else os.environ.get("WEAVE_KERNEL_BASE", "v2")
         resolved_kb = _normalize_kernel_base(raw_kb, default="v2")
+        if mma_type == "fp8xfp4" and resolved_kb == "v1":
+            raise ValueError(
+                "WEAVE_KERNEL_BASE=v1 is no longer supported for fp8xfp4: the legacy "
+                "sm100_fp8_fp4_mega_moe kernel was removed after the v2 inference base beat it "
+                "on all 30 B200 EP4 ShareGPT cells. Use WEAVE_KERNEL_BASE=v2 (the default). "
+                "fp4xfp4 and bf16 still accept v1.")
         # Only fp8xfp4 / fp8xfp8 route through mega_v2 inside SymmBuffer; bf16xbf16 and
         # direct SymmBuffer(mma_type='fp4xfp4') use v1 (v2 NVFP4 uses SymmBufferV2).
         self.kernel_base = resolved_kb if mma_type in ("fp8xfp4", "fp8xfp8") else "v1"
@@ -199,6 +205,14 @@ class SymmBuffer:
                 self.group.barrier()
 
     def destroy(self):
+        """Release this rank's symmetric buffer and its views.
+
+        Must be called on **every** rank of the group, after that rank's last MegaMoE
+        launch has completed. Peers map this allocation, so freeing it while another
+        rank is still launching reads freed memory. Only the local device is
+        synchronized here; there is no cross-rank barrier, because a rank that never
+        calls destroy would then hang the ones that do.
+        """
         if self.buffer is not None and getattr(self.buffer, 'is_cuda', False):
             torch.cuda.synchronize()
         self.handle = None
@@ -213,7 +227,9 @@ class SymmBuffer:
         self.group = None
 
 
-# TODO: remove this function
+# Legacy entry point kept for backward compatibility: it derives `mma_type` from the
+# deprecated `use_fp8_dispatch` flag and forwards to SymmBuffer. New code should call
+# SymmBuffer directly, or create_sm100_symm_buffer to select a kernel base.
 def get_symm_buffer_for_mega_moe(group: dist.ProcessGroup,
                                  num_experts: int,
                                  num_max_tokens_per_rank: int, num_topk: int,
@@ -261,8 +277,9 @@ def create_sm100_symm_buffer(
     """Unified SM10x buffer factory sharing ``WEAVE_KERNEL_BASE`` across precisions.
 
     - ``fp8xfp4``: ``v2`` (default) -> ``SymmBuffer`` on the v2_inference base
-      (DeepGEMM 09e7d8e + verified v2-Opt); ``v1``/``legacy`` -> legacy v1;
-      ``v2_sgl`` -> ``SymmBufferV2`` (sgl_deep_gemm 0.2.9 parity base).
+      (DeepGEMM 09e7d8e + verified v2-Opt); ``v2_sgl`` -> ``SymmBufferV2``
+      (sgl_deep_gemm 0.2.9 parity base). ``v1``/``legacy`` is rejected: the legacy
+      fp8xfp4 kernel was removed after v2 beat it on all 30 B200 EP4 ShareGPT cells.
     - ``fp4xfp4``: ``v1`` (default) -> ``SymmBuffer(mma_type='fp4xfp4')``; ``v2`` ->
       ``SymmBufferV2`` (``nvfp4xnvfp4`` on ``_C.v2``), experimental: input staging does not
       write the per-token ``x_scales`` yet, so real quantized checkpoints give wrong outputs.
@@ -278,6 +295,13 @@ def create_sm100_symm_buffer(
         kb_raw = os.environ.get("WEAVE_KERNEL_BASE")
     default_kb = "v1" if canonical_precision == "fp4xfp4" else "v2"
     kb = _normalize_kernel_base(kb_raw, default=default_kb, allow_sgl=True)
+
+    if canonical_precision == "fp8xfp4" and kb == "v1":
+        raise ValueError(
+            "WEAVE_KERNEL_BASE=v1 is no longer supported for fp8xfp4: the legacy "
+            "sm100_fp8_fp4_mega_moe kernel was removed after the v2 inference base beat it "
+            "on all 30 B200 EP4 ShareGPT cells. Use WEAVE_KERNEL_BASE=v2 (the default), or "
+            "v2_sgl for the sgl_deep_gemm 0.2.9 parity base. fp4xfp4 and bf16 still accept v1.")
 
     if canonical_precision == "bf16":
         return SymmBuffer(
@@ -334,8 +358,8 @@ def transform_sm100_mega_moe_weights(
     """Route SM10x weight transforms to match the buffer's kernel base.
 
     For ``fp4xfp4`` on v2 (``SymmBufferV2`` / ``kernel_base='v2'``), upstream reads
-    the 16-row packed-FP4 gate/up interleave rather than legacy gran-8. For
-    ``fp8xfp4`` and ``bf16``, both v1 and v2 use the same gran-8 interleave.
+    the 16-row packed-FP4 gate/up interleave rather than legacy gran-8. ``fp8xfp4``
+    (v2 inference base only) and ``bf16`` both use the gran-8 interleave.
     """
     inner = getattr(sym_buffer, "_inner", sym_buffer) if sym_buffer is not None else None
     if canonical_precision == "fp4xfp4":
@@ -467,6 +491,9 @@ def _validate_nvfp4_weights(buffer, l1, l2):
             raise ValueError(f'{name} must be on the symmetric buffer device')
 
 
+_EFF_CFG_CACHE: dict = {}
+
+
 def fp8_fp4_mega_moe(y: torch.Tensor,
                      l1_weights: Tuple[torch.Tensor, torch.Tensor],
                      l2_weights: Tuple[torch.Tensor, torch.Tensor],
@@ -487,21 +514,31 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         raise ValueError('Main MegaMoE requires a SymmBuffer')
     if sym_buffer.mma_type == 'fp4xfp4':
         raise ValueError('FP8/FP4 MegaMoE cannot use an NVFP4 symmetric buffer')
-    if activation == 'situ':
-        raise NotImplementedError("activation='situ' is not implemented in MegaMoE kernels; only 'swiglu' is supported")
     if activation != 'swiglu':
+        if activation == 'situ':
+            raise NotImplementedError("activation='situ' is not implemented in MegaMoE kernels; only 'swiglu' is supported")
         raise ValueError(f"Only 'swiglu' activation is supported, got `{activation}`")
     if situ_beta is not None or situ_linear_beta is not None:
         raise NotImplementedError("situ_beta/situ_linear_beta are not supported; only 'swiglu' is implemented")
-    _validate_shared_weights(sym_buffer, shared_l1_weights, shared_l2_weights, scaled=True)
-    layout_kwargs = {}
-    if getattr(sym_buffer, 'num_ring_tokens', None) is not None:
-        layout_kwargs['num_ring_tokens'] = sym_buffer.num_ring_tokens
-        layout_kwargs['num_sf_ring_tokens'] = getattr(sym_buffer, 'num_sf_ring_tokens', None)
+    if shared_l1_weights is not None or shared_l2_weights is not None:
+        _validate_shared_weights(sym_buffer, shared_l1_weights, shared_l2_weights, scaled=True)
     eff_config = config
     buf_kb = getattr(sym_buffer, 'kernel_base', None)
     if buf_kb in ('v1', 'v2'):
-        if eff_config is None:
+        if type(eff_config) is WeaveConfig:
+            ck = (eff_config, buf_kb)
+            cached_eff = _EFF_CFG_CACHE.get(ck)
+            if cached_eff is None:
+                if 'WEAVE_KERNEL_BASE' in eff_config.to_env_dict():
+                    cached_eff = eff_config
+                else:
+                    cached_eff = eff_config.merge(
+                        WeaveConfig.from_env({'WEAVE_KERNEL_BASE': buf_kb}, allow_extra=True)
+                    )
+                if len(_EFF_CFG_CACHE) < 1024:
+                    _EFF_CFG_CACHE[ck] = cached_eff
+            eff_config = cached_eff
+        elif eff_config is None:
             if getattr(sym_buffer, '_explicit_kernel_base', False):
                 eff_config = get_startup_env().manual_config.merge(
                     WeaveConfig.from_env({'WEAVE_KERNEL_BASE': buf_kb}, allow_extra=True)
@@ -510,23 +547,43 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
             eff_config = {**eff_config, 'WEAVE_KERNEL_BASE': buf_kb}
         elif isinstance(eff_config, WeaveConfig) and 'WEAVE_KERNEL_BASE' not in eff_config.to_env_dict():
             eff_config = eff_config.merge(WeaveConfig.from_env({'WEAVE_KERNEL_BASE': buf_kb}, allow_extra=True))
-    _C.fp8_fp4_mega_moe(
-        y,
-        l1_weights, l2_weights,
-        shared_l1_weights, shared_l2_weights,
-        cumulative_local_expert_recv_stats,
-        sym_buffer.buffer,
-        sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
-        sym_buffer.num_max_tokens_per_rank,
-        sym_buffer.num_experts, sym_buffer.num_topk,
-        recipe,
-        activation, activation_clamp,
-        fast_math, situ_beta, situ_linear_beta,
-        profiler_buf=profiler_buf,
-        profiler_max_records=profiler_max_records,
-        config=to_cpp_config(eff_config),
-        **layout_kwargs
-    )
+    n_ring = getattr(sym_buffer, 'num_ring_tokens', None)
+    if n_ring is not None:
+        _C.fp8_fp4_mega_moe(
+            y,
+            l1_weights, l2_weights,
+            shared_l1_weights, shared_l2_weights,
+            cumulative_local_expert_recv_stats,
+            sym_buffer.buffer,
+            sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
+            sym_buffer.num_max_tokens_per_rank,
+            sym_buffer.num_experts, sym_buffer.num_topk,
+            recipe,
+            activation, activation_clamp,
+            fast_math, situ_beta, situ_linear_beta,
+            profiler_buf=profiler_buf,
+            profiler_max_records=profiler_max_records,
+            config=to_cpp_config(eff_config),
+            num_ring_tokens=n_ring,
+            num_sf_ring_tokens=getattr(sym_buffer, 'num_sf_ring_tokens', None),
+        )
+    else:
+        _C.fp8_fp4_mega_moe(
+            y,
+            l1_weights, l2_weights,
+            shared_l1_weights, shared_l2_weights,
+            cumulative_local_expert_recv_stats,
+            sym_buffer.buffer,
+            sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
+            sym_buffer.num_max_tokens_per_rank,
+            sym_buffer.num_experts, sym_buffer.num_topk,
+            recipe,
+            activation, activation_clamp,
+            fast_math, situ_beta, situ_linear_beta,
+            profiler_buf=profiler_buf,
+            profiler_max_records=profiler_max_records,
+            config=to_cpp_config(eff_config),
+        )
 
 def bf16_mega_moe(y: torch.Tensor,
                   l1_weights: torch.Tensor,
@@ -688,6 +745,14 @@ class SM90SymmBuffer:
          self.l2_acts, self.l2_acts_sf) = slice_input_buffers(self.buffer)
 
     def destroy(self):
+        """Release this rank's symmetric buffer and its views.
+
+        Must be called on **every** rank of the group, after that rank's last MegaMoE
+        launch has completed. Peers map this allocation, so freeing it while another
+        rank is still launching reads freed memory. Only the local device is
+        synchronized here; there is no cross-rank barrier, because a rank that never
+        calls destroy would then hang the ones that do.
+        """
         if self.buffer is not None and getattr(self.buffer, 'is_cuda', False):
             torch.cuda.synchronize()
         self.handle = None
@@ -828,7 +893,11 @@ def _buffer_precision(sym_buffer) -> Optional[str]:
     if isinstance(sym_buffer, SymmBufferV2):
         return sym_buffer.weave_precision
     if isinstance(sym_buffer, SymmBuffer):
-        return _precision.symm_buffer_precision(sym_buffer.mma_type)
+        buf_prec = getattr(sym_buffer, "_cached_precision", None)
+        if buf_prec is None:
+            buf_prec = _precision.symm_buffer_precision(sym_buffer.mma_type)
+            sym_buffer._cached_precision = buf_prec
+        return buf_prec
     return None
 
 
@@ -844,7 +913,7 @@ def weave_mega_moe(y: torch.Tensor,
                    routing_stats: Optional[Any] = None,
                    num_global_tokens: Optional[int] = None,
                    cuda_graph_safe: Optional[bool] = None,
-                   tokens_uniform: bool = True,
+                   tokens_uniform: Optional[bool] = None,
                    **kwargs):
     """Unified MegaMoE entry point for B300 / H20 / MI308X.
 
@@ -854,7 +923,7 @@ def weave_mega_moe(y: torch.Tensor,
     =====================  =====================================================
     mma_type               dispatched kernel
     =====================  =====================================================
-    ``fp8xfp4`` [0]        SM10x (SM100 / SM103) ``sm100_fp8_fp4_mega_moe.cuh``
+    ``fp8xfp4`` [0]        SM10x (SM100 / SM103) ``sm100_fp8_fp4_mega_moe_inference.cuh``
     ``fp4xfp4`` [1]        SM10x NVFP4 ``sm100_fp4_fp4_mega_moe.cuh`` (alias ``nvfp4``)
     ``fp8xfp8`` [2]        H20 SM90 ``sm90_fp8_mega_moe.cuh`` / gfx942 EP8 ``.co``
     ``bf16`` [3]           SM10x BF16 ``sm100_bf16_mega_moe.cuh`` (alias ``bf16xbf16``)
@@ -871,11 +940,23 @@ def weave_mega_moe(y: torch.Tensor,
         fixed-lag all-reduced routing features (independent per ``(sym_buffer, site)``)
         and passes the resulting immutable ``WeaveConfig`` directly to C++ without
         ever mutating ``os.environ``.
+
+    ``num_global_tokens`` (the token count summed over all ranks, identical on every
+    rank) rescales the periodic routing sample to the current step, so a token-count
+    change takes effect immediately instead of at the next extract (up to
+    ``RECOMPUTE_N=16`` steps later). Without it, multi-rank cost-model selection warns
+    once when this rank's token count drifts >20% from the sampled step. Never pass a
+    rank-local count as ``num_global_tokens``: ranks would select different variants
+    and the first-call agreement check raises. ``tokens_uniform=True`` derives the hint
+    as ``local x world`` under the caller's guarantee that all ranks hold the same local
+    count; a wrong guarantee fails that same check.
     """
-    # routing_stats / cuda_graph_safe / tokens_uniform are accepted for API
-    # compatibility. num_global_tokens (globally consistent across ranks) drives
-    # the collective-free fixed decode config in periodic.py.
-    _ = (routing_stats, cuda_graph_safe, tokens_uniform)
+    # routing_stats / cuda_graph_safe are accepted for API compatibility.
+    # num_global_tokens (globally consistent across ranks) drives the collective-free
+    # fixed decode config in periodic.py and rescales the periodic routing sample to the
+    # current step; without it, selection can lag up to RECOMPUTE_N=16 steps behind a
+    # token-count change (a one-time warning fires when the drift exceeds 20%).
+    _ = (routing_stats, cuda_graph_safe)
 
     # Unwrap high-level BaseSymmBuffer / TransformedMoEWeights from weave_moe.ops if passed.
     outer_buf = None
@@ -909,8 +990,37 @@ def weave_mega_moe(y: torch.Tensor,
                 raise ValueError(
                     f"mma_type={mma_type!r} conflicts with the v2 buffer's {sym_buffer.mma_type!r}; "
                     f"the precision is fixed when the buffer is allocated")
+        # fp4xfp4 still has a tunable v1 base; fp8xfp4's was removed, so the only
+        # way to run it is without knobs.
+        tune_hint = ("drop the config; fp8xfp4 has no tunable v1 base any more."
+                     if mode == "fp8xfp4" else
+                     "allocate the buffer with WEAVE_KERNEL_BASE=v1 to tune this layer.")
+        if config is not None:
+            req = (config if isinstance(config, WeaveConfig) else
+                   WeaveConfig.from_env(config, allow_extra=True, allow_precision=True))
+            if not req.is_empty():
+                raise ValueError(
+                    "The v2 MegaMoE base (SymmBufferV2) reads no WEAVE_* knobs, so "
+                    f"config={sorted(req.to_env_dict())} cannot be honored; {tune_hint}")
+        startup_keys = tuple(get_startup_env().manual_keys)
+        if startup_keys:
+            _selector._warn_once(
+                "WEAVE_* tuning knobs " + ", ".join(sorted(startup_keys)) + " are ignored by "
+                "the v2 MegaMoE base (SymmBufferV2), which reads no WEAVE_* environment; "
+                + tune_hint)
+        if outer_buf is not None:
+            outer_buf.last_selection = _selector.Selection(
+                config=COMPILED_DEFAULT_CONFIG, source="v2_fixed")
         _weave_dispatch(mode, y, l1_weights, l2_weights, sym_buffer, None, kwargs)
         return y
+
+    # tokens_uniform=True is the caller's guarantee that every rank holds the same local
+    # token count; derive the globally consistent hint from it (local x world). An explicit
+    # num_global_tokens always wins. If the guarantee is wrong, the derived hints differ
+    # across ranks and the first-call cross-rank agreement check raises RuntimeError rather
+    # than letting ranks launch different variants.
+    if num_global_tokens is None and tokens_uniform:
+        num_global_tokens = int(y.shape[0]) * int(sym_buffer.group.size())
 
     cfg = (
         None if config is None else
@@ -929,6 +1039,7 @@ def weave_mega_moe(y: torch.Tensor,
         selection = _selector.select_launch_config(
             sym_buffer, int(y.shape[0]), mode, site=site, config=cfg,
             num_global_tokens=num_global_tokens, defer_sample=True)
+        sym_buffer.last_selection = selection
         if outer_buf is not None:
             outer_buf.last_selection = selection
         out = _amd_ep8.weave_mega_moe(
@@ -942,6 +1053,7 @@ def weave_mega_moe(y: torch.Tensor,
         selection = _selector.select_launch_config(
             sym_buffer, int(y.shape[0]), mode, site=site, config=cfg,
             num_global_tokens=num_global_tokens, defer_sample=True)
+        sym_buffer.last_selection = selection
         if outer_buf is not None:
             outer_buf.last_selection = selection
         launch_cfg = selection.config
@@ -966,7 +1078,8 @@ def _weave_dispatch(mode, y, l1_weights, l2_weights, sym_buffer, config, kwargs)
         if v2_kwargs.get("x_bf16") is not None:
             raise ValueError(
                 "The v2 MegaMoE base has no fused BF16 shared-expert path; pass quantized "
-                "`shared_l1_weights` / `shared_l2_weights` instead, or use WEAVE_KERNEL_BASE=v1")
+                "`shared_l1_weights` / `shared_l2_weights` instead"
+                + ("" if mode == "fp8xfp4" else ", or use WEAVE_KERNEL_BASE=v1"))
         if float(v2_kwargs.get("routed_scaling_factor", 1.0)) != 1.0:
             raise ValueError(
                 "The v2 MegaMoE base applies no in-kernel routed scaling; fold "
@@ -1020,6 +1133,12 @@ def precompile_mega_moe_variants(sym_buffer: Any,
                                  max_workers: int = 8) -> int:
     """JIT-build every selectable (variant, token-bucket) kernel without launching.
 
+    Covers ``SymmBuffer`` (SM10x, both the v1 and the ``v2`` inference base) and
+    ``SM90SymmBuffer``. gfx942 EP8 ships precompiled ``.co`` artifacts, so it needs no
+    JIT. ``SymmBufferV2`` (the ``v2_sgl`` verbatim-upstream base) cannot be precompiled:
+    its host snapshot never calls deep_jit's ``compile_without_load``, so it warns once
+    and returns 0.
+
     Builds the whole selectable envelope into the persistent JIT cache via
     ``WEAVE_JIT_COMPILE_ONLY=1`` (no kernel launch, no collectives); the env var
     is set and restored around this one-shot startup build, never on the hot path.
@@ -1032,7 +1151,23 @@ def precompile_mega_moe_variants(sym_buffer: Any,
     outer_buf = sym_buffer if isinstance(sym_buffer, BaseSymmBuffer) else None
     if outer_buf is not None:
         sym_buffer = outer_buf._inner
-    if not isinstance(sym_buffer, SymmBuffer):
+    if isinstance(sym_buffer, Gfx942Ep8Buffer):
+        return 0  # gfx942 EP8 ships precompiled .co artifacts; there is nothing to JIT
+    if isinstance(sym_buffer, SymmBufferV2):
+        # deep_jit does offer compile_without_load, and weave's own hosts call it under
+        # WEAVE_JIT_COMPILE_ONLY (csrc/jit/compiler.hpp, csrc/apis/mega_moe_v2.cpp,
+        # sm100_fp4_fp4_mega_moe.hpp, sm100_bf16_mega_moe.hpp). The v2_sgl host is a
+        # verbatim upstream snapshot that only calls jit->compile() from inside its
+        # launch path, and must not be edited, so there is no compile-only entry to reach.
+        _selector._warn_once(
+            "precompile_mega_moe_variants: the verbatim-upstream v2_sgl MegaMoE base "
+            "(SymmBufferV2) exposes no compile-only entry, so its kernels are JIT-compiled "
+            "on first launch instead of at startup. Warm up with real inputs before serving "
+            "traffic. On SM10x fp8xfp4 the default WEAVE_KERNEL_BASE=v2 inference base does "
+            "precompile; fp4xfp4 defaults to v1, so only an explicit WEAVE_KERNEL_BASE=v2 "
+            "(v2_sgl) opt-in is affected.")
+        return 0
+    if not isinstance(sym_buffer, (SymmBuffer, SM90SymmBuffer)):
         return 0
 
     mode = _precision.resolve_weave_precision(

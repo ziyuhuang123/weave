@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Acceptance harness for the v2 MegaMoE base: weave `WEAVE_KERNEL_BASE=v2` vs upstream.
 
-The reference arm is the *installed* upstream itself (`deep_gemm`, sgl_deep_gemm 0.2.9),
-not a re-implementation, so "same as upstream" is measured against the real thing.
+The reference arm is the *real* upstream package (`import deep_gemm`), not a
+re-implementation, so "same as upstream" is measured against the real thing.  Which
+upstream it is depends on `sys.path`: put the `sgl-project/DeepGEMM` `dev` checkout
+first on `PYTHONPATH` to compare against `dev` (6b10678), which is the fp4xfp4 control
+group from GOAL_ABSORB onwards; otherwise the installed `sgl_deep_gemm` 0.2.9 wheel is
+used.  The resolved identity is recorded in every row (`upstream_version` /
+`upstream_path`) so a run can never be mistaken for the other baseline.
+
 Both arms get byte-identical weights and byte-identical staged inputs; only the host
 path differs (weave's `csrc/v2` snapshot vs upstream's own).
 
@@ -61,6 +67,22 @@ def _public_gpu_name() -> str:
     return f"sm{major}{minor}"
 
 
+def _reference_identity() -> dict:
+    """Which upstream the reference arm actually resolved to (never an internal path)."""
+    path = os.path.dirname(os.path.abspath(deep_gemm.__file__))
+    # A source checkout is identified by its git HEAD; an installed wheel by its version.
+    commit = ""
+    try:
+        import subprocess
+        commit = subprocess.check_output(
+            ["git", "-C", path, "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+    except Exception:
+        pass
+    return dict(upstream_version=str(getattr(deep_gemm, "__version__", "?")),
+                upstream_commit=commit,
+                upstream_source=("checkout" if commit else "wheel"))
+
+
 def _stage(buf, x_q, x_sf, topk_idx, topk_weights, num_tokens: int) -> None:
     """Write identical bytes into both arms' symmetric slots."""
     buf.x[:num_tokens].copy_(x_q)
@@ -85,6 +107,28 @@ def _quantize_weights(bf16: torch.Tensor, precision: str):
     for i in range(num_groups):
         w[i], sf[i] = per_token_cast_to_nvfp4(bf16[i], gran_k=16, use_packed_ue4m3=False)
     return w, transform_ue4m3_sf_into_required_layout(sf, n)
+
+
+def _reference_api(upstream: str):
+    """Entry-point names differ between the two upstreams.
+
+    sgl-project/DeepGEMM (v0.2.9 and dev) spells them `*_mega_moe`; official
+    DeepSeek-AI/DeepGEMM 09e7d8e spells them `*_mega_moe_inference`, takes no
+    `mma_type` in the weight transform, and has no NVFP4 mode at all -- so it can
+    only ever be an fp8xfp4 reference, and a comparison against our fp4xfp4 arm is
+    cross-precision (timing only, never a bitwise gate).
+    """
+    if upstream == "official":
+        return dict(
+            buffer=deep_gemm.get_symm_buffer_for_mega_moe_inference,
+            transform=lambda l1, l2, mma_type: deep_gemm.transform_weights_for_mega_moe_inference(l1, l2),
+            launch=deep_gemm.fp8_fp4_mega_moe_inference,
+            precisions=("fp8xfp4",))
+    return dict(
+        buffer=deep_gemm.get_symm_buffer_for_mega_moe,
+        transform=lambda l1, l2, mma_type: deep_gemm.transform_weights_for_mega_moe(l1, l2, mma_type=mma_type),
+        launch=deep_gemm.fp8_fp4_mega_moe,
+        precisions=("fp8xfp4", "fp4xfp4"))
 
 
 def _time_call(fn, num_iters: int) -> float:
@@ -114,6 +158,16 @@ def run(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> None
     precision = args.precision
     mma_type = "nvfp4xnvfp4" if precision == "fp4xfp4" else "fp8xfp4"
     recipe = (1, 1, 16) if precision == "fp4xfp4" else (1, 1, 32)
+    api = _reference_api(args.upstream)
+    if precision not in api["precisions"] and args.upstream == "official":
+        # Official has no NVFP4: keep our arm at the requested precision and run the
+        # reference at fp8xfp4.  The comparison is then cross-precision by construction.
+        ref_precision = "fp8xfp4"
+    else:
+        ref_precision = precision
+    cross_precision = ref_precision != precision
+    ref_mma_type = "nvfp4xnvfp4" if ref_precision == "fp4xfp4" else "fp8xfp4"
+    ref_recipe = (1, 1, 16) if ref_precision == "fp4xfp4" else (1, 1, 32)
 
     # One set of operands, shared by both arms
     x = torch.randn((num_tokens, hidden), device="cuda", dtype=torch.bfloat16) * 0.1
@@ -126,16 +180,27 @@ def run(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> None
         x_q, x_sf = per_token_cast_to_fp8(x, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
     l1_weights = _quantize_weights(l1_bf16, precision)
     l2_weights = _quantize_weights(l2_bf16, precision)
-    l1_t, l2_t = deep_gemm.transform_weights_for_mega_moe(l1_weights, l2_weights, mma_type=mma_type)
+    l1_t, l2_t = api["transform"](l1_weights, l2_weights, mma_type)
+    if cross_precision:
+        # The reference needs its own precision's operands; the BF16 source is the same.
+        if ref_precision == "fp4xfp4":
+            ref_x_q, ref_x_sf = per_token_cast_to_nvfp4(x, gran_k=16, use_packed_ue4m3=True)
+            ref_x_q = ref_x_q.view(torch.uint8)
+        else:
+            ref_x_q, ref_x_sf = per_token_cast_to_fp8(x, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+        ref_l1_t, ref_l2_t = api["transform"](
+            _quantize_weights(l1_bf16, ref_precision), _quantize_weights(l2_bf16, ref_precision), ref_mma_type)
+    else:
+        ref_x_q, ref_x_sf, ref_l1_t, ref_l2_t = x_q, x_sf, l1_t, l2_t
 
     topk_idx = torch.topk(torch.rand((num_tokens, num_experts), device="cuda"), num_topk, dim=-1).indices.to(torch.int64)
     topk_weights = torch.rand((num_tokens, num_topk), device="cuda", dtype=torch.float32)
     topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
 
-    # Reference arm: the installed upstream
-    up_buf = deep_gemm.get_symm_buffer_for_mega_moe(
+    # Reference arm: the real upstream package
+    up_buf = api["buffer"](
         group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate,
-        num_shared_experts=0, mma_type=mma_type)
+        num_shared_experts=0, mma_type=ref_mma_type)
     # weave arm: the public entry with WEAVE_KERNEL_BASE=v2
     # (fp4xfp4 uses SymmBufferV2 by default under v2; fp8xfp4 defaults to the v2_inference
     # base, so pass kernel_base="v2_sgl" here when comparing sgl_deep_gemm fp8 parity).
@@ -159,14 +224,14 @@ def run(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> None
         a.shape == b.shape and a.stride() == b.stride() and a.dtype == b.dtype and torch.equal(a, b)
         for a, b in ((wv_l1[0], l1_t[0]), (wv_l1[1], l1_t[1]), (wv_l2[0], l2_t[0]), (wv_l2[1], l2_t[1])))
 
-    _stage(up_buf, x_q, x_sf, topk_idx, topk_weights, num_tokens)
+    _stage(up_buf, ref_x_q, ref_x_sf, topk_idx, topk_weights, num_tokens)
     _stage(wv_buf, x_q, x_sf, topk_idx, topk_weights, num_tokens)
     y_up = torch.empty((num_tokens, hidden), device="cuda", dtype=torch.bfloat16)
     y_wv = torch.empty((num_tokens, hidden), device="cuda", dtype=torch.bfloat16)
 
     def call_upstream():
-        deep_gemm.fp8_fp4_mega_moe(
-            y_up, l1_t, l2_t, up_buf, recipe=recipe, activation="swiglu", fast_math=True)
+        api["launch"](
+            y_up, ref_l1_t, ref_l2_t, up_buf, recipe=ref_recipe, activation="swiglu", fast_math=True)
 
     def call_weave():
         weave_moe.weave_mega_moe(
@@ -214,6 +279,9 @@ def run(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> None
         num_max_tokens_per_rank=num_max_tokens_per_rank,
         experts=num_experts, topk=num_topk, hidden=hidden, intermediate=intermediate,
         gpu=_public_gpu_name(),
+        **_reference_identity(),
+        upstream=args.upstream, reference_precision=ref_precision,
+        cross_precision=bool(cross_precision),
         transform_identical=bool(transform_identical),
         buffer_bytes_upstream=buffer_bytes_up, buffer_bytes_weave=buffer_bytes_wv,
         buffer_bytes_match=bool(buffer_bytes_up == buffer_bytes_wv),
@@ -225,8 +293,17 @@ def run(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> None
         noisy=bool(noisy), rounds=args.rounds, iters=args.iters,
         rounds_up=t_up, rounds_weave=t_wv, rounds_weave_direct=t_direct,
     )
-    ok = cos > args.min_cos and abs(record["ratio"] - 1.0) <= args.max_time_delta
+    # Cross-precision (our fp4xfp4 vs official's fp8xfp4) is a timing comparison only:
+    # the two arms quantize differently, so bitwise / transform / buffer-size equality
+    # are not meaningful and must not gate the verdict.  cos is still reported.
+    ok = abs(record["ratio"] - 1.0) <= args.max_time_delta if cross_precision else \
+        (cos > args.min_cos and abs(record["ratio"] - 1.0) <= args.max_time_delta)
     record["pass"] = bool(ok)
+    if args.reference_commit and not record["upstream_commit"].startswith(args.reference_commit):
+        raise SystemExit(
+            f"FAIL: reference arm is {record['upstream_version']} "
+            f"({record['upstream_commit'] or 'wheel'}), expected {args.reference_commit}; "
+            f"point PYTHONPATH at that checkout")
     dist_print(json.dumps(record), once_in_node=True)
     if args.json and rank == 0:
         with open(args.json, "a") as f:
@@ -244,6 +321,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="Qwen3.5-35B-A3B", choices=tuple(MODELS))
     ap.add_argument("--precision", default="fp4xfp4", choices=("fp8xfp4", "fp4xfp4"))
+    ap.add_argument("--upstream", default="sgl", choices=("sgl", "official"),
+                    help="sgl = sgl-project/DeepGEMM (v0.2.9 wheel or dev checkout); "
+                         "official = DeepSeek-AI/DeepGEMM 09e7d8e (fp8xfp4 only, so a "
+                         "fp4xfp4 arm is compared cross-precision)")
     ap.add_argument("--num-processes", type=int, default=4)
     ap.add_argument("--num-tokens", type=int, default=1024)
     ap.add_argument("--num-max-tokens-per-rank", type=int, default=0)
@@ -254,6 +335,9 @@ if __name__ == "__main__":
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--min-cos", type=float, default=0.99999)
     ap.add_argument("--max-time-delta", type=float, default=0.01)
+    ap.add_argument("--reference-commit", default="",
+                    help="fail unless the reference arm resolves to this upstream commit "
+                         "(e.g. 6b10678 for sgl-project/DeepGEMM dev)")
     ap.add_argument("--json", default="")
     args = ap.parse_args()
     torch.multiprocessing.spawn(run, args=(args.num_processes, args), nprocs=args.num_processes)

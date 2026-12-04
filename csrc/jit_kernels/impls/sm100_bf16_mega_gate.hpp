@@ -48,7 +48,8 @@ static void sm100_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& we
                                                    load_block_n, mega_gate_layout::BLOCK_K,
                                                    static_cast<int>(weight.stride(0)), 1, 128);
 
-    if (deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS")) {
+    static const bool kPrintConfigs = deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS", 0) != 0;
+    if (kPrintConfigs) {
         printf("Mega gate: T=%d, H=%d, E=%d, block_tokens=%d, mma_ctas=%d, split_k=%d, expert_groups=%d, "
                "stages=%d, gate_warpgroups=%d, threads=%d, shared memory=%d\n",
                num_tokens, hidden, num_routed_experts, config.block_tokens, config.num_mma_ctas,

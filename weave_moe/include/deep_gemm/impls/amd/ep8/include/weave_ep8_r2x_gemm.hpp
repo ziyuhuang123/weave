@@ -7,7 +7,7 @@
 // so GCNHazardRecognizer & SIInsertWaitcnts track every dependency cleanly
 // (0 VGPR spills, 0 scratch, s_barrier == 1).
 //
-// Key improvements over weave_ep8_agpr_champion.hpp:
+// Key improvements over weave_ep8_agpr_gemm.hpp:
 //   1. Native address_space(4) scalar `s_load_dword` for per-K128 B scales
 //   2. 3-stage A-LDS ring buffer (26,368 B/group -> 2 groups = 52,736 B < 65,440 B)
 //   3. MFMA-interleaved B-weight prefetch in BOTH GEMM1 & GEMM2 (BN=256 & BN=128),

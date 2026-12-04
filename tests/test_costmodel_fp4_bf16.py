@@ -140,7 +140,7 @@ class CostModelFp4Bf16Tests(unittest.TestCase):
             for name, (e, k, _h, _i) in fp.MODEL_PRESETS.items():
                 pts = cc.design_roofline(e, k, 4, 16384, mma_type=mma)
                 kinds = {p["kind"] for p in pts}
-                self.assertTrue(kinds <= {"grid", "spread", "comm", "concentrated", "imbalanced", "k_hot"}, (mma, name, kinds))
+                self.assertTrue(kinds <= {"grid", "spread", "comm", "concentrated", "imbalanced", "k_hot", "skew"}, (mma, name, kinds))
                 self.assertIn("imbalanced", kinds, (mma, name))
                 self.assertIn("k_hot", kinds, (mma, name))
                 self.assertFalse(any("routing" in p or "rseed" in p for p in pts), (mma, name))

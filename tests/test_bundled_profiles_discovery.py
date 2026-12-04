@@ -33,6 +33,9 @@ SIX_MODELS = (
 )
 
 PLATFORMS = (
+    ("b200_ep4_fp8xfp4",
+     fp.HardwareFingerprint(10, 0, "NVIDIA B200", 152, 233472, 126 * 2 ** 20, 4),
+     "fp8xfp4"),
     ("b300_ep4_fp8xfp4",
      fp.HardwareFingerprint(10, 3, "NVIDIA B300", 148, 233472, 126 * 2 ** 20, 4),
      "fp8xfp4"),
@@ -63,6 +66,11 @@ class BundledProfileDiscoveryTests(unittest.TestCase):
                     E, K, H, I = fp.MODEL_PRESETS[model_name]
                     buf = FakeBuffer(_skewed_topk(64, E, K), E, hw.ep, 0,
                                      hidden=H, intermediate_hidden=I)
+                    # The bundled B200 and B300 fp8xfp4 profiles were measured on the v2
+                    # inference base (model.kernel_base="v2"); production fp8xfp4 buffers
+                    # default to v2, so the double must launch on v2 for the gate to match.
+                    if tag in ("b200_ep4_fp8xfp4", "b300_ep4_fp8xfp4"):
+                        buf.kernel_base = "v2"
                     with install(all_reduce=lambda v, op=None, group=None: None):
                         got = selector.select(buf, 64, mma, site=model_name)
                     self.assertEqual(

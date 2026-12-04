@@ -53,11 +53,16 @@ clear message on other architectures. For H20, MI308X, and the quantized `fp8xfp
   non-exempt `WEAVE_*` variable as hand tuning, so a preset run reports
   `Selection.source = "manual"` and the cost model does not participate. To exercise automatic
   selection, do not source these presets.
-- **The H20 preset does not run the shape its filename names.**
-  `h20_qwen38max_ep8_s1024.sh` defaults to `H20_FILTER=L3.h200_pro_m128`, which runs the SM90
-  shape-coverage case with `hidden=7168`, `intermediate_hidden=3072`, `E=48×ranks`, `K=6` and 128
-  tokens per rank — not Qwen3.8-Max (`E=512, K=10, H=8192, I=2048`) at `S=1024`. Override
-  `H20_FILTER` to select a different case.
+- **Two presets do not run the shape their filename names.**
+  - Both `h20_qwen38max_ep8_s1024.sh` and `h20_qwen38max_ep4_s1024.sh` default to
+    `H20_FILTER=L3.h200_pro_m128`, which runs the SM90 shape-coverage case with `hidden=7168`,
+    `intermediate_hidden=3072`, `E=48×ranks`, `K=6` and 128 tokens per rank
+    (`tests/test_mega_moe_sm90.py:402`) — not Qwen3.8-Max (`E=512, K=10, H=8192, I=2048`) at
+    `S=1024`. Override `H20_FILTER` to select a different case.
+  - `sm103_qwen38max_ep4_s1024.sh` passes `--num-experts 256 --num-topk 8 --hidden 7168
+    --intermediate-hidden 2048`, i.e. `E=256, K=8, H=7168, I=2048`, not Qwen3.8-Max. Its own
+    header comment states that shape. `sm103_qwen38max_ep8_s1024.sh` does run Qwen3.8-Max
+    (`E=512, K=10, H=8192, I=2048`), and the MI308X presets pass `--model qwen38max`.
 - The presets are **hand-tuning examples**, not the reproduction entry point for the published
   tables. For reproduction see [../docs/benchmarks.md](../docs/benchmarks.md).
 

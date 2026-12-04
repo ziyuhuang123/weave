@@ -220,7 +220,7 @@ class RecalibratePipelineTests(unittest.TestCase):
                 stages=["calibrate", "report"],
             )
 
-            # 1. Calibration outputting a 'natural' point MUST fail COMMON_RULES #12 gate
+            # 1. Calibration outputting a 'natural' point MUST fail the synthetic-only gate
             def bad_natural_runner(cmd, timeout_s, cwd=None):
                 out_p = Path(cmd[list(cmd).index("--out") + 1])
                 cm.save_json(_fake_op_doc(hw, "qwen3.5-35b", "fp8xfp8",
@@ -239,13 +239,15 @@ class RecalibratePipelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rc._canonicalize_for_bundle(wrong_hw_doc, hw)
 
+            # Split literals so the leak fixtures carry the forbidden text at runtime
+            # without spelling it in shipped source (same convention as scripts/release.py).
             leaky_doc = _fake_op_doc(hw, "qwen3.5-35b", "fp8xfp8",
-                                     extra_method={"note": "/home/alice/secret_run"})
+                                     extra_method={"note": "/home/" + "alice/secret_run"})
             with self.assertRaises(ValueError):
                 rc._canonicalize_for_bundle(leaky_doc, hw)
 
             sku_leak = _fake_op_doc(hw, "qwen3.5-35b", "fp8xfp8",
-                                    extra_method={"note": "L20" + "X_sample"})
+                                    extra_method={"note": "L" + "20X_sample"})
             with self.assertRaises(ValueError):
                 rc._canonicalize_for_bundle(sku_leak, hw)
 
@@ -256,6 +258,82 @@ class RecalibratePipelineTests(unittest.TestCase):
                 "--models", "oss", "--work-dir", tmp, "--dry-run",
             ])
             self.assertEqual(code, 0)
+
+    def test_validation_fails_closed_when_the_bench_harness_is_not_installed(self):
+        # tests/ is pruned from the sdist and excluded from the wheel, so an installed
+        # copy resolves repo_root to site-packages and has no bench_costmodel_e2e.py.
+        hw = rc.default_fingerprint_for_target("blackwell", 4)
+        kw = dict(hw=hw, models=["qwen3.5-35b"], precisions=["fp8xfp4"])
+        with tempfile.TemporaryDirectory() as tmp:
+            site_packages = Path(tmp) / "site-packages"
+            site_packages.mkdir()
+            for stages in (None, ["hwprobe", "calibrate", "validate_holdout"],
+                           ["validate_ref"]):
+                with self.assertRaises(FileNotFoundError) as caught:
+                    rc.build_plan(work_dir=Path(tmp) / "w", bundle_dir=Path(tmp) / "b",
+                                  repo_root=site_packages, stages=stages, **kw)
+                msg = str(caught.exception)
+                self.assertIn("bench_costmodel_e2e.py", msg)
+                self.assertIn("--repo-root", msg)
+                self.assertIn("--stages", msg)
+
+            # Calibration-only planning must still work from an installed copy.
+            plan = rc.build_plan(work_dir=Path(tmp) / "w", bundle_dir=Path(tmp) / "b",
+                                 repo_root=site_packages,
+                                 stages=["hwprobe", "calibrate", "report", "bundle"], **kw)
+            self.assertEqual([s.stage for s in plan.segments], ["hwprobe", "calibrate"])
+
+            # --repo-root pointing at a checkout restores the validation segments.
+            plan = rc.build_plan(work_dir=Path(tmp) / "w", bundle_dir=Path(tmp) / "b",
+                                 repo_root=REPO, stages=["validate_holdout"], **kw)
+            self.assertEqual([s.stage for s in plan.segments], ["validate_holdout"])
+            self.assertIn(str(REPO / "tests" / "bench_costmodel_e2e.py"),
+                          plan.segments[0].cmd)
+
+    def test_holdout_gate_separates_unmeasured_from_overshoot(self):
+        good = rc.evaluate_holdout_gate(_fake_val_doc(9, 1.01, 0.04, 0.99))
+        self.assertTrue(good["pass"], good["reasons"])
+
+        over = rc.evaluate_holdout_gate(_fake_val_doc(9, 1.05, 0.04, 0.99))
+        self.assertFalse(over["pass"])
+        self.assertIn("geomean_model_over_oracle=1.05 > 1.02", over["reasons"])
+
+        # An unmeasured metric must still fail closed, but not claim an overshoot.
+        missing = rc.evaluate_holdout_gate({"summary": {"n_cells": 9}})
+        self.assertFalse(missing["pass"])
+        self.assertEqual(len(missing["reasons"]), 3)
+        for name in ("geomean_model_over_oracle", "max_regret",
+                     "geomean_model_over_compiled_default"):
+            hit = [r for r in missing["reasons"] if r.startswith(name)]
+            self.assertEqual(len(hit), 1, missing["reasons"])
+            self.assertIn("not measured", hit[0])
+            self.assertNotIn(">", hit[0])
+
+    def test_cli_recalibrate_accepts_repo_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = weave_cli.main([
+                "recalibrate", "--family", "blackwell", "--ep", "4",
+                "--models", "qwen3.5-35b", "--precisions", "fp8xfp4",
+                "--work-dir", tmp, "--dry-run", "--repo-root", str(REPO),
+            ])
+            self.assertEqual(code, 0)
+
+    def test_cli_recalibrate_reports_a_missing_harness_without_a_traceback(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            site_packages = Path(tmp) / "site-packages"
+            site_packages.mkdir()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = weave_cli.main([
+                    "recalibrate", "--family", "blackwell", "--ep", "4",
+                    "--models", "qwen3.5-35b", "--precisions", "fp8xfp4",
+                    "--work-dir", tmp, "--dry-run", "--repo-root", str(site_packages),
+                ])
+            self.assertEqual(code, 2)
+            self.assertIn("--repo-root", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
 
 
 if __name__ == "__main__":

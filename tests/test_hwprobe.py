@@ -121,9 +121,13 @@ class HwProbeTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"torch": fake_torch}):
             self.assertEqual(hp.select_backend("auto"), "hip")
         fake_torch.version.hip = None
+        # Patch the compiler lookup, not just shutil.which: _find_compiler also
+        # probes CUDA_HOME/bin/nvcc, so mocking which() alone still finds a real
+        # nvcc on any CUDA host and the assertion below fails there.
         with mock.patch.dict(sys.modules, {"torch": fake_torch}), \
-                mock.patch.object(hp.shutil, "which",
-                                  side_effect=lambda name: "/opt/rocm/bin/hipcc" if name == "hipcc" else None):
+                mock.patch.object(hp, "_find_compiler",
+                                  side_effect=lambda env_var, default_name, extra_candidates:
+                                  "/opt/rocm/bin/hipcc" if default_name == "hipcc" else None):
             self.assertEqual(hp.select_backend("auto"), "hip")
 
     def test_run_forwards_all_pairs_and_default_includes_p2p_write(self):

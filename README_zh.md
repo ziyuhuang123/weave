@@ -29,7 +29,7 @@ Weave 先把每个候选配置实测一次，再在实时路由上求值一个�
 
 | 平台 | 架构 | 语言 | 精度（`WEAVE_PRECISION_MODE`） |
 |---|---|---|---|
-| NVIDIA SM100 / SM103 | 148 SM | CUDA C++ | `0` = `fp8xfp4`（默认）、`1` = `fp4xfp4`（NVFP4）、`3` = `bf16` |
+| NVIDIA SM100 / SM103 | Blackwell；SM 数从设备读取（实测 SM103 为 148） | CUDA C++ | `0` = `fp8xfp4`（默认）、`1` = `fp4xfp4`（NVFP4）、`3` = `bf16` |
 | NVIDIA H20 | SM90，78 SM | CUDA C++ | `2` = `fp8xfp8` |
 | AMD MI308X | CDNA3 gfx942，80 CU | HIP C++ | FP8，单机 EP8 与双机 EP16 |
 
@@ -98,6 +98,11 @@ pip install --no-build-isolation .
 AMD EP16 内核走独立的构建器
 `weave_moe/include/deep_gemm/impls/amd/ep16/build_port.py`，需要 ROCm 工具链。
 
+sdist 与 wheel 只包含运行时包。`scripts/`、`tests/`、`examples/`、`docs/`、`results/`、
+`data/`、`ablation/`、`baselines/` 在 git 仓库里，但已从发行包中裁掉（见
+[MANIFEST.in](MANIFEST.in)）。因此下文凡是点到这些目录的命令和 receipt 链接，都需要
+[git checkout](https://github.com/ziyuhuang123/weave)，装好的包里没有。
+
 ### 验证安装
 
 以下命令请在源码目录之外执行：
@@ -129,7 +134,11 @@ tokens = 128                       # 本卡 token 容量
 buf = SymmBuffer(dist.group.WORLD, E, tokens, K, H, I, mma_type="fp8xfp4")
 
 # y 是输出张量；l1_weights / l2_weights 是后端要求的权重元组。
-weave_mega_moe(y, l1_weights, l2_weights, buf, mma_type="fp8xfp4", site=0)
+# num_global_tokens 是全部 rank 的 token 总数（各卡必须传同一个值）。
+# 它让运行时选参把路由采样立即缩放到当前步；不传则每 16 步才重采样一次，
+# token 数变化时选参最多滞后 16 步。
+weave_mega_moe(y, l1_weights, l2_weights, buf, mma_type="fp8xfp4", site=0,
+               num_global_tokens=tokens * world)
 ```
 
 面向推理框架（如 SGLang，详见 [docs/SGLANG_INTEGRATION.md](docs/SGLANG_INTEGRATION.md)）的
@@ -141,12 +150,16 @@ weave_mega_moe(y, l1_weights, l2_weights, buf, mma_type="fp8xfp4", site=0)
 ```python
 weave_mega_moe(y, l1_weights, l2_weights, sym_buffer, mma_type=None, *,
                precision_mode=None, routing_stats=None, num_global_tokens=None,
-               site=None, config=None, **kwargs)
+               tokens_uniform=None, site=None, config=None, **kwargs)
 ```
 
-其余关键字参数原样转发给所选后端。`site` 用于在多层共享同一对称 buffer 时按层隔离固定滞后选择器
-状态；`config` 可直接传入不可变 `WeaveConfig` 到 C++，不修改 `os.environ`。当各 rank 的 token
-数不同时，用 `num_global_tokens` 覆盖 `tokens × EP`（所有 rank 必须传同一个值）。
+其余关键字参数原样转发给所选后端。`site` 用于在多层共享同一对称 buffer 时按层隔离选择器
+状态；`config` 可直接传入不可变 `WeaveConfig` 到 C++，不修改 `os.environ`。`num_global_tokens`
+是全部 rank 的 token 总数（所有 rank 必须传同一个值）：它把周期路由采样立即缩放到当前步，
+token 数变化当步生效，而不是等到下一次采样（采样周期 16 步）。不传时，多卡 cost-model 选参
+在本卡 token 数与采样那一步相差超过 20% 时会警告一次。**不要把本卡 token 数当全局值传**：
+各卡会选出不同变体，首次调用的跨卡一致性核对会直接报错。`tokens_uniform=True` 表示调用者
+担保各卡本地 token 数相同，按「本卡 token 数 × 卡数」推导全局值；担保不成立时同样触发该核对报错。
 
 上面那段是示意代码：`y`、`l1_weights`、`l2_weights` 由你的框架提供。包含权重构造、PyTorch
 参考实现与正确性校验的**完整可运行程序**，请先看 [`examples/`](examples/README.md)：
@@ -205,6 +218,12 @@ python tests/bench_h20_ep8.py --num-processes 8
 | H20（SM90），EP8 | 30 | **1.212×** | **1.61×** | 53.6% | 85.5% | 30 / 30 |
 | MI308X（CDNA3），双机 EP16 | 30 | **1.875×** | **2.87×** | 16.1% | 81.5% | 30 / 30 |
 
+**MI308X EP16 这一行是三个 Weave 内核构建逐格取最优的结果，不是同一个构建。** 它的来源 CSV
+里 18 格标 `v70`、11 格标 `v30`、1 格标 `v31`；在这 12 个非 `v70` 格上，champion `v70` 内核
+**全部更慢**（−40.31 % 到 −4.15 %）。细节、一格与两份回执都对不上的数字、以及 champion 回执
+排除掉的那一列基线，见
+[docs/benchmarks.md](docs/benchmarks.md#mi308x-ep16-the-30-published-cells-are-a-per-cell-best-of-across-three-kernel-builds)。
+
 ![6 模型 × 5 batch size 的三硬件端到端加速比](docs/figures/weave_eval_3hw_speedup.png)
 
 ![同样 90 格上的瓶颈资源利用率](docs/figures/weave_bound_utilization_3hw.png)
@@ -212,7 +231,7 @@ python tests/bench_h20_ep8.py --num-processes 8
 **同精度**对比见 [docs/benchmarks.md](docs/benchmarks.md) 的 GC-MoE EP4 表：H20 上 FP8 × FP8、
 SM103 上 FP8 × MXFP4，回文配对窗口，`num_shared_experts = 0`。
 
-不用显卡即可复算上面每一个数字：
+在 git checkout 里，不用显卡即可复算上面每一个数字：
 
 ```bash
 python scripts/verify_docs_numbers.py
@@ -221,9 +240,10 @@ python scripts/verify_docs_numbers.py
 ## 代价模型怎么用
 
 选参在全部四种精度（`fp8xfp4`、`fp4xfp4`、`fp8xfp8`、`bf16`）上自动生效。只要启动时未设置
-`WEAVE_*` 调参变量且未显式传入 `config=`，`weave_mega_moe` 就会基于固定滞后全规约路由特征
-（`WEAVE_COSTMODEL_LAG`，默认 `1`）求值实测代价模型，并把不可变 `WeaveConfig` 直接传给 C++
-（绝不改写 `os.environ`）。
+`WEAVE_*` 调参变量且未显式传入 `config=`，`weave_mega_moe` 就会基于全规约路由特征求值实测
+代价模型，并把不可变 `WeaveConfig` 直接传给 C++（绝不改写 `os.environ`）。特征由
+`PeriodicEngine` 每 `RECOMPUTE_N=16` 步批量重取一次，非重算步直接返回缓存结果：
+零 collective、零 D2H。
 
 包内 `weave_moe/mega/profiles/` 已内置 6 个参考模型在 SM103 EP4（`fp8xfp4`、`fp4xfp4` 及 2 个
 `bf16`）、H20 EP8（`fp8xfp8`）与 MI308X EP8（`fp8xfp8`）上的标定 profile。遇到新的 GPU 型号、
@@ -238,8 +258,12 @@ weave-moe calibrate --model qwen3.8-2.4t --ep 8 \
     --hw-profile ~/.cache/weave_moe/costmodel/hw__<hw_id>.json
 ```
 
-`--model` 接受 `qwen3.8-2.4t`、`qwen3.5-35b`、`qwen3.5-122b`、`qwen3.5-397b`、`minimax-m3`、
-`dskv4-flash` 及其别名；也支持 `--hf-config` 读取 HuggingFace `config.json`，或显式传
+`--model` 接受 `weave_moe.mega.fingerprint.MODEL_PRESETS` 里的全部 12 个预设：6 个参考形状
+`qwen3.8-2.4t`、`qwen3.5-35b`、`qwen3.5-122b`、`qwen3.5-397b`、`minimax-m3`、`dskv4-flash`，
+以及 6 个公开模型形状 `qwen3-235b`、`qwen3-30b-a3b`、`qwen2-57b`、`deepseek-v3`、`glm-4.5`、
+`minimax-m2`。别名（`qwen3.8-max`、`dsv3`、`glm4.5` 等）与 `_`/空格写法都归到同一形状，也接受
+显式的 `E<数>_K<数>_H<数>_I<数>` 元组。名字不认识时抛 `KeyError` 并列出全部合法预设。
+也支持 `--hf-config` 读取 HuggingFace `config.json`，或显式传
 `--num-experts / --top-k / --hidden-size / --intermediate-size`。
 
 用户标定 profile 写入 `~/.cache/weave_moe/costmodel/`（优先于包内 `weave_moe/mega/profiles/`
@@ -250,17 +274,34 @@ weave-moe calibrate --model qwen3.8-2.4t --ep 8 \
 1. 显式传入 `config=WeaveConfig(...)` → 原样使用（`source="explicit"`）。
 2. 启动环境中设置了任何 `WEAVE_*` 调参变量 → 手动模式（`source="manual"`）。
 3. `WEAVE_COSTMODEL=0` → 编译默认值（`source="disabled"`）。
-4. 存在匹配的 `OpProfile`（用户目录或包内置）→ 按 `n - WEAVE_COSTMODEL_LAG` 步路由特征代价模型选参
-   （`source="costmodel"`）。
+4. 存在匹配的 `OpProfile`（用户目录或包内置）→ 代价模型选参（`source="costmodel"`）。
+   路由特征由 `PeriodicEngine` 每 `RECOMPUTE_N=16` 步重取一次，其余步返回缓存选参，
+   不发 collective、不做 D2H。
 5. 否则使用编译默认配置（`source="compiled_default"`）。
 6. CUDA Graph 捕获阶段 → 复用 `(sym_buffer, site)` 捕获前固定的配置（`source="graph_pinned"`），
    不发 collective。
 
-在 H20 EP8 参考网格（6 模型 × 24 格）上，所选臂与实测最优臂之比的几何平均为 1.0036–1.0088，
-单格最大 regret 为 4.61%。在 SM103 EP4 留出集上，`fp8xfp4` 54 格几何平均 1.01159 / 最大 regret
+在 H20 EP8 参考网格（6 模型 × 24 格）上，所选臂与实测最优臂之比的几何平均为 1.0008–1.0119，
+单格最大 regret 为 19.37%（单格 `qwen3.5-397b` S=256 `zipf:1.5`，照实列出）。在 H20 留出集
+（6 模型 × 9 格，S ∈ {2048, 6144, 12288} × zipf ∈ {0.7, 1.2, 2.0}，标定从未使用）上，六个模型
+全部通过「几何平均 ≤ 1.02、最大 regret ≤ 5%」（实测 0.15%–4.90%）。在 SM103 EP4 留出集上，`fp8xfp4` 54 格几何平均 1.01159 / 最大 regret
 4.94%（[`results/costmodel/knobs_b300/`](results/costmodel/knobs_b300/)），`fp4xfp4`/`bf16`
-8/8 全部通过（[`results/costmodel/b300_ep4_fp4/`](results/costmodel/b300_ep4_fp4/)）。公式与一个
-完整真实算例见 [docs/cost-model.md](docs/cost-model.md)。
+8/8 全部通过「几何平均 ≤ 1.02、regret ≤ 5%、不比 `compiled_default` 慢」这三条
+（[`results/costmodel/b300_ep4_fp4/`](results/costmodel/b300_ep4_fp4/)）。同一批回执里更宽的
+24 格参考网格上是 **6/8**，其中两组几何平均略慢于编译默认，详见
+[docs/benchmarks.md](docs/benchmarks.md#sm103-ep4-quantized-modes-the-reference-grid-is-weaker-than-the-holdout-grid)。
+这些是**离线成本模型**口径：用该格自身的路由选出臂，再与实测各臂比较；不是对运行期实际发射
+臂的断言——运行期用的是上一个重算步的特征，实测差距见
+[docs/benchmarks.md](docs/benchmarks.md#runtime-vs-offline-selection-on-the-holdout-grids)。
+`fp8xfp4` 的 54 格留出集中有 8 格比 `compiled_default` 慢（整体几何平均 0.97178，即平均更快）。
+
+**MI308X EP8 没有达到这个标准。** 它的内置 profile 照常发布与使用，但两份验证报告都记录
+`all_pass: false`：预测与实测的排序相关性（Spearman）在两个网格的全部模型上都低于 0.8，
+单格 regret 留出集最高 9.35%、参考集最高 17.69%。几何平均上没有任何模型比
+`compiled_default` 慢。详见
+[docs/benchmarks.md](docs/benchmarks.md#mi308x-ep8-cost-model-validation-does-not-pass-the-published-gates)。
+
+公式与一个完整真实算例见 [docs/cost-model.md](docs/cost-model.md)。
 
 ## 调度维度
 
@@ -277,48 +318,50 @@ Weave 暴露 14 个公开 `WEAVE_*` 参数，分属三个正交维度：
 
 ## 14 个 WEAVE_* 参数
 
-Weave 通过统一的 **14 个参数（空间 5 / 时间 3 / 实现 6）** 控制跨卡、跨 SM/CU、单 SM/CU 内配比，以及时间角色切换与四算子独立实现。未设置任何 `WEAVE_*` 调参变量且未显式传入 `WeaveConfig` 时，`RuntimeSelector` 会依据内置或本机标定 profile 与固定滞后路由特征，为 `fp8xfp4`、`fp4xfp4`、`fp8xfp8` 与 `bf16` 自动确定参数；启动前设置任何 `WEAVE_*` 调参变量或传入 `config=WeaveConfig(...)` 都会切换到显式配置。完整说明见 [docs/TUNABLE_PARAMETERS.md](docs/TUNABLE_PARAMETERS.md) 与 [docs/cost-model.md](docs/cost-model.md)。
+Weave 通过统一的 **14 个参数（空间 5 / 时间 3 / 实现 6）** 控制跨卡、跨 SM/CU、单 SM/CU 内配比，以及时间角色切换与四算子独立实现。未设置任何 `WEAVE_*` 调参变量且未显式传入 `WeaveConfig` 时，`RuntimeSelector` 会依据内置或本机标定 profile 与周期批量提取的路由特征，为 `fp8xfp4`、`fp4xfp4`、`fp8xfp8` 与 `bf16` 自动确定参数；启动前设置任何 `WEAVE_*` 调参变量或传入 `config=WeaveConfig(...)` 都会切换到显式配置。完整说明见 [docs/TUNABLE_PARAMETERS.md](docs/TUNABLE_PARAMETERS.md) 与 [docs/cost-model.md](docs/cost-model.md)。
 
 ### 空间维度（Spatial）
 
 | 参数 | 分类 | 取值（`0` = 自动） | 作用机制 | 代码位置（`Host` / `Kernel`） |
 |---|---|---|---|---|
-| `WEAVE_DISPATCH_ACTIVE_SMS` | 空间 | `0=auto`，`D=1..N`（与 `K` 独立） | 跨 SM/CU 独立控制参与远端拉取的 SM/CU 数，其余单元立即预取并启动计算 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:235` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:4119` |
-| `WEAVE_SCATTER_ACTIVE_SMS` | 空间 | `0=auto`，`K=1..N`（与 `D` 独立） | 跨 SM/CU 独立控制参与异步 Scatter 发出的 SM/CU 数，尾部 Combine 仍用全卡单元 | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:208` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:554` |
-| `WEAVE_DISPATCH_WARPS` | 空间 | `0=auto`，`4`，`8` | 单 SM 内分配给远端 token 与缩放因子拉取的通信 warp 数 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:208` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1142` |
-| `WEAVE_SCATTER_WARPS` | 空间 | `0=auto`，`4`，`8` | 单 SM/CU 内分配给异步 FC2 Scatter 跨卡写出的通信 warp/wave 数 | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:202` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:529` |
+| `WEAVE_DISPATCH_ACTIVE_SMS` | 空间 | `0=auto`，`D=1..N`（与 `K` 独立） | 跨 SM/CU 独立控制参与远端拉取的 SM/CU 数，其余单元立即预取并启动计算 | `csrc/apis/mega_moe_v2.cpp:340` / `weave_moe/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh:533` |
+| `WEAVE_SCATTER_ACTIVE_SMS` | 空间 | `0=auto`，`K=1..N`（与 `D` 独立） | 跨 SM/CU 独立控制参与异步 Scatter 发出的 SM/CU 数，尾部 Combine 仍用全卡单元 | `csrc/jit_kernels/heuristics/sm90_mega_moe.hpp:401` / `weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh:776` |
+| `WEAVE_DISPATCH_WARPS` | 空间 | `0=auto`，`4`，`8` | 单 SM 内分配给远端 token 与缩放因子拉取的通信 warp 数 | `csrc/apis/mega_moe_v2.cpp:325` / `weave_moe/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh:105` |
+| `WEAVE_SCATTER_WARPS` | 空间 | `0=auto`，`4`，`8` | 单 SM/CU 内分配给异步 FC2 Scatter 跨卡写出的通信 warp/wave 数 | `csrc/jit_kernels/heuristics/sm90_mega_moe.hpp:379` / `weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh:833` |
 | `WEAVE_CU_WAVE_SPLIT` | 空间 | MI308X：`auto, 0-8, 4-4, 8-0`；H20：`auto` 或 `E` | MI308X 单 CU 8-Wave64 通算配比；H20 GEMM1/GEMM2 专家任务流交错粒度 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:229` / `weave_moe/include/deep_gemm/impls/amd/ep8/megamoe_amd_ep8.hip:80` |
 
 ### 时间维度（Temporal）
 
 | 参数 | 分类 | 取值（`0` = 自动） | 作用机制 | 代码位置（`Host` / `Kernel`） |
 |---|---|---|---|---|
-| `WEAVE_V_HEAD` | 时间 | `0=auto`，`N=1..65536` | 层首阶段计算/尾声 warp 临时协助远端拉取的任务配额，缩短首块 GEMM1 启动等待 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:239` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:985` |
-| `WEAVE_READY_GROUP_SIZE` | 时间 | `0=整专家`，`1, 2, 4, 8, 16` | 按 `N` 个 `BLOCK_M` tile 粒度发布到达就绪信号，提前启动热点专家 GEMM1 | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:138` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:111` |
-| `WEAVE_SCATTER_OWNER` | 时间 | `0=epilogue_only`，`1=comm_only` | 中部 FC2 跨卡写出角色归属（尾声直写 vs 释放后的通信 warp 后台异步写出） | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:318` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1793` |
+| `WEAVE_V_HEAD` | 时间 | `0=auto`，`N=1..65536` | 层首阶段计算/尾声 warp 临时协助远端拉取的任务配额，缩短首块 GEMM1 启动等待 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:239` / `weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh:1150` |
+| `WEAVE_READY_GROUP_SIZE` | 时间 | `0=整专家`，`1, 2, 4, 8, 16` | 按 `N` 个 `BLOCK_M` tile 粒度发布到达就绪信号，提前启动热点专家 GEMM1 | `csrc/jit_kernels/heuristics/sm90_mega_moe.hpp:372` / `weave_moe/include/deep_gemm/scheduler/weave_knobs.cuh:666` |
+| `WEAVE_SCATTER_OWNER` | 时间 | `0=epilogue_only`，`1=comm_only` | 中部 FC2 跨卡写出角色归属（尾声直写 vs 释放后的通信 warp 后台异步写出） | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:318` / `weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh:366` |
 
 ### 单算子实现维度（Implementation）
 
 | 参数 | 分类 | 取值（`0` = 自动） | 作用机制 | 代码位置（`Host` / `Kernel`） |
 |---|---|---|---|---|
 | `WEAVE_PRECISION_MODE` | 实现 | `0=fp8xfp4`，`1=fp4xfp4`，`2=fp8`，`3=bf16` | 选择 GEMM1/GEMM2 的张量核数值精度与指令格式 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:434` / `weave_moe/include/deep_gemm/scheduler/weave_knobs.cuh:621` |
-| `WEAVE_GEMM1_CONFIG` | 实现 | `0=auto` 或 `BM[:STORE_BM[:BK[:ST[:EPI]]]]`（`EPI=0..4`） | 独立配置 GEMM1（FC1）分块尺寸、主循环流水级数与多级尾声寄存器流水 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:169` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1261` |
-| `WEAVE_GEMM2_CONFIG` | 实现 | `0=auto` 或与 GEMM1 解耦的 `BM[...]` 元组（异构 `BM` 需 `lo%64==0` 且 `lo|hi`） | 与 GEMM1 解耦的 GEMM2（FC2）独立分块与多级尾声流水配置 | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:172` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1263` |
-| `WEAVE_REG_PULL_BYTES` | 实现 | `0=SMEM`，NV/EP8 `1024/2048/4096`，MI308X EP16 `8192` | Dispatch 算子单轮寄存器直传拉取字节宽度，省出片上内存供更深 GEMM 流水使用 | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:147` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:143` |
-| `WEAVE_DEDUP_MODE` | 实现 | `0=off`，`1=on` | Dispatch 跨卡拉取去重：同一远端 token 命中多个本地专家时只拉一次并片内扇出 | `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp:186` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:443` |
-| `WEAVE_SCATTER_STAGING` | 实现 | `0=reg`，`1=smem`，`2=hbm` | Scatter 算子数据通路：多级寄存器直写（`reg`）、共享内存异步写出（`smem`）或显存缓冲预合并（`hbm`） | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:321` / `weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh:1799` |
+| `WEAVE_GEMM1_CONFIG` | 实现 | `0=auto` 或 `BM[:STORE_BM[:BK[:ST[:EPI]]]]`（`EPI=0..4`） | 独立配置 GEMM1（FC1）分块尺寸、主循环流水级数与多级尾声寄存器流水 | `csrc/apis/mega_moe_v2.cpp:209` / `weave_moe/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh:21` |
+| `WEAVE_GEMM2_CONFIG` | 实现 | `0=auto` 或与 GEMM1 解耦的 `BM[...]` 元组（异构 `BM` 需 `lo%64==0` 且 `lo|hi`） | 与 GEMM1 解耦的 GEMM2（FC2）独立分块与多级尾声流水配置 | `csrc/apis/mega_moe_v2.cpp:210` / `weave_moe/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh:24` |
+| `WEAVE_REG_PULL_BYTES` | 实现 | `0=SMEM`，NV/EP8 `1024/2048/4096`，MI308X EP16 `8192` | Dispatch 算子单轮寄存器直传拉取字节宽度，省出片上内存供更深 GEMM 流水使用 | `csrc/apis/mega_moe_v2.cpp:332` / `weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh:1104` |
+| `WEAVE_DEDUP_MODE` | 实现 | `0=off`，`1=on` | Dispatch 跨卡拉取去重：同一远端 token 命中多个本地专家时只拉一次并片内扇出 | `csrc/jit_kernels/heuristics/sm90_mega_moe.hpp:384` / `weave_moe/include/deep_gemm/scheduler/weave_knobs.cuh:667` |
+| `WEAVE_SCATTER_STAGING` | 实现 | `0=reg`，`1=smem`，`2=hbm` | Scatter 算子数据通路：多级寄存器直写（`reg`）、共享内存异步写出（`smem`）或显存缓冲预合并（`hbm`） | `csrc/jit_kernels/heuristics/weave_knob_config.hpp:321` / `weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh:366` |
 
 ## 文档索引
 
 | 文档 | 内容 |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | 分层、host 选参、CTA-0 片上策略、三个维度 |
+| [docs/WEAVE_TWO_LEVEL_FRAMEWORK.md](docs/WEAVE_TWO_LEVEL_FRAMEWORK.md) | L0/L1/L2 概览、选参优先级、各后端合法 `BLOCK_M` 集合 |
 | [docs/cost-model.md](docs/cost-model.md) | L0 / L1 / L2、公式、完整算例、精度 |
 | [docs/benchmarks.md](docs/benchmarks.md) | 测量口径、每张表的数据出处、复现步骤 |
 | [docs/TUNABLE_PARAMETERS.md](docs/TUNABLE_PARAMETERS.md) | 脚本生成的参数参考 |
 | [docs/AUTOTUNE_AND_TUNING_GUIDE.md](docs/AUTOTUNE_AND_TUNING_GUIDE.md) | 标定与调参流程 |
 | [docs/SGLANG_INTEGRATION.md](docs/SGLANG_INTEGRATION.md) | SGLang 共存、符号隔离与服务化集成 |
 | [docs/scaling-factor-format.md](docs/scaling-factor-format.md) | 量化后端的 scaling factor 布局 |
+| [docs/PACKAGING.md](docs/PACKAGING.md) | 各平台依赖、sdist/wheel 内容、发布脚本 |
 | [docs/faq.md](docs/faq.md) | 常见问题 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 构建、测试、改动规范 |
 | [CHANGELOG.md](CHANGELOG.md) | 主要变更 |
@@ -339,6 +382,11 @@ WeaveProfiler 时间线在同一次执行中采集，片上软件轨迹与硬件
 - **SM103 的端到端对比不是同精度。** Weave 在该平台跑 NVFP4 × NVFP4，而官方 DeepGEMM 臂默认
   FP8 × MXFP4。已发布回执没有记录 FlashInfer、SGLang、mKernel、FlashMoE、NanoFlow 的数值格式，
   因此这几列不作精度声明。
+- **v2 NVFP4 的 FP8 combine 是显式开关，不是默认。** `WEAVE_V2_FP8_COMBINE=1` 打开官方自带的
+  FP8 combine：跨卡回传流量约减半，但专家输出被量化成 FP8 再相加，结果不再与官方 BF16 combine
+  逐位相同。它默认保持官方的关闭状态，cost model 绝不会自动选它，由调用方显式开启并承担量化误差；
+  各卡必须一致（对称缓冲 rendezvous 强制各卡尺寸相同）。v2 NVFP4 唯一与官方不同的默认是输出逐位
+  相同、按尺寸门控的 SIMT 拉取。详见 [docs/v2_advantages.md](docs/v2_advantages.md)。
 - **Weave 并非总是更快。** 单机 MI308X EP8 上，统一 14 参数构建在完整 48 格消融网格上为官方基线的
   0.977×，优势集中在小 batch（`S ≤ 128` 为 1.768×）。在同精度 SM103 GC-MoE 扫描中，
   `S_rank = 128` 与 `256` 上也更慢。两项结果都写在
@@ -349,11 +397,16 @@ WeaveProfiler 时间线在同一次执行中采集，片上软件轨迹与硬件
   （`WEAVE_COMBINE_MERGE`）经实测每格均更慢（+24%..+172%）未合入，详见
   [docs/benchmarks.md](docs/benchmarks.md)。
 - **启动环境中设置任何 `WEAVE_*` 调参变量都会关闭自动选参**，包括已不在公开 14 参数面内的变量。
-  `examples/` 里的启动预设导出了若干这类已退役变量，因此它们运行在手动模式。
+  这些变量**仍然被内核消费**（是内部旋钮，不是失效旋钮），只是不在文档化的参数面里，代价模型也不
+  对它们调参。`examples/` 里的启动预设导出了其中若干（`WEAVE_SM0_STREAM_SCHED`、
+  `WEAVE_REDUCE_WARPS`、`WEAVE_REG_BALANCE`、`WEAVE_READY_QUEUE`、`WEAVE_COMBINE_SYNC_CHUNK`），
+  因此预设跑出来是 `source="manual"`，详见 [examples/README.md](examples/README.md)。
 - **上游原始测量数据未随仓库发布。** ledger 的 `sources` 列表 12 条中有 11 条指向仓库外的
   `paper_data/` 目录。已发布数字仍可从 shipped ledger 复算，但要从原始测量重建 ledger 则需要那些文件。
-- **渲染图需要 Arial 字体。** 两个绘图脚本都会断言其存在，否则直接退出。瓶颈利用率脚本还需要
-  `WEAVE_PAPER_DATA_DIR`。
+- **渲染图需要 Arial 字体。** 两个绘图脚本都会断言其存在，否则以
+  `AssertionError: Arial font required` 退出；Arial 不可自由再分发，普通 Linux 主机需先自行安装。
+  两个脚本默认都从已发布的 ledger 渲染，只有瓶颈利用率脚本的 `--rebuild` 模式才额外需要
+  `WEAVE_PAPER_DATA_DIR` 指向未随仓库发布的上游测量数据。
 - **只实测了上述三个平台**，其他架构不在覆盖范围内。
 - **不作 EPLB 时延声明。** 已发布的 EPLB 数据只有路由统计：32 个冗余专家下平均 rank 不均衡度从
   1.361 降到 1.001，这不是端到端加速比。

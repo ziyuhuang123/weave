@@ -27,8 +27,17 @@ def plan_digest(profile: Optional[Any], hw_id: str, lag: int) -> str:
     return hashlib.sha256(f"{hw_id}|lag={int(lag)}|{body}".encode("utf-8")).hexdigest()[:32]
 
 
-def agree(sym_buffer, mma_type: str, source: str, digest: str, cache: Dict[str, str]) -> None:
-    plan = f"{source}|{digest}"
+def agree(sym_buffer, mma_type: str, source: str, digest: str, cache: Dict[str, str],
+          *, global_tokens: Optional[int] = None) -> None:
+    """``global_tokens`` rides along in the same exchange, at no extra collective cost.
+
+    Ranks that disagree on it scale the sampled features differently and can launch
+    different variants of a collective kernel, so refuse instead of diverging.
+    Only the first call per (buffer, mma_type) is exchanged, so this catches a
+    systematically wrong hint, not one that starts correct and changes later.
+    """
+    hint = "" if global_tokens is None else f"global_tokens={int(global_tokens)}"
+    plan = f"{source}|{digest}" + (f"|{hint}" if hint else "")
     key = str(mma_type)
     if cache.get(key) == plan:
         return
@@ -44,5 +53,6 @@ def agree(sym_buffer, mma_type: str, source: str, digest: str, cache: Dict[str, 
                 f"Weave runtime selection differs across ranks for (buffer, mma_type={mma_type}): "
                 f"local rank{int(group.rank())}={plan}; " + ", ".join(bad)
                 + ". Every rank must start with the same WEAVE_* overrides, the same "
-                  "WEAVE_COSTMODEL* settings and the same op-profile file.")
+                  "WEAVE_COSTMODEL* settings and the same op-profile file, and pass the "
+                  "same num_global_tokens (the global token count, not this rank's share).")
     cache[key] = plan

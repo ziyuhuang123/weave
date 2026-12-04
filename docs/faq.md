@@ -113,9 +113,11 @@ validation datasets are in [`results/costmodel/`](../results/costmodel/).
 ### How accurate is the selection?
 
 On the H20 EP8 reference grid (6 models × 24 cells), the geomean ratio of selected to best
-measured arm is between 1.0036 and 1.0088, and the worst single-cell regret is 4.61%. Every
-model is faster than the compiled default on geomean. Numbers and the worked example are in
-[cost-model.md](cost-model.md).
+measured arm is between 1.0008 and 1.0119, and the worst single-cell regret is 19.37% (one
+cell, `qwen3.5-397b` S=256 `zipf:1.5`, reported as measured). Every model is faster than the
+compiled default on geomean. On the held-out gate grid (6 models × 9 cells, never used in
+calibration) all six models pass geomean ≤ 1.02 and max regret ≤ 5% (measured 0.15%–4.90%).
+Numbers and the worked example are in [cost-model.md](cost-model.md).
 
 ## Performance claims
 
@@ -158,10 +160,13 @@ are in [benchmarks.md](benchmarks.md).
 
 ### Can I regenerate the figures from a clean clone?
 
-Partly. `scripts/render_fig7_eval_speedup_3hw.py` reads the shipped ledger.
-`scripts/render_fig7_bound_utilization_3hw.py` also needs the upstream measurement directory,
-which is not shipped; point it at your own copy with `WEAVE_PAPER_DATA_DIR`. Both scripts assert
-that the **Arial** font is installed and abort otherwise.
+Yes for the figures themselves, no for rebuilding the ledger. Both
+`scripts/render_fig7_eval_speedup_3hw.py` and `scripts/render_fig7_bound_utilization_3hw.py`
+read the shipped `results/bound_utilization_90cells_3hw.json` by default and need no external
+path. Only the utilization script's `--rebuild` mode regenerates that ledger from the upstream
+measurement directory, which is not shipped; point it at your own copy with
+`WEAVE_PAPER_DATA_DIR`. Both scripts assert that the **Arial** font is installed and abort with
+`AssertionError: Arial font required` otherwise.
 
 ### Can I recompute the published numbers without a GPU?
 
@@ -172,13 +177,21 @@ python scripts/verify_docs_numbers.py
 ```
 
 It recomputes the 90-cell table, the ablation geomeans, the cost-model accuracy grid, the worked
-example and the EPLB routing statistics from `results/` and `data/`.
+example (including every coefficient and intermediate), the EPLB routing statistics, the GC-MoE
+matched-precision cells, the SM103 EP4 holdout grids (`fp8xfp4` hold9 and the 8
+`fp4xfp4`/`bf16` sets, including the pass/fail criteria), the full SM103 knob validation table,
+the tuning guide's variant-pick table and fit-residual range, the SM103 EP4 L0 constants, the
+runtime-vs-offline selection counts and the ledger provenance counts, from `results/`, `data/`
+and `tests/fixtures/`. It prints one line per check and exits nonzero on any mismatch.
 
 ### Why are some numbers in the paper not in this repository?
 
 Because their per-cell receipts are not shipped here. Numbers without a shipped receipt were
-removed from the documentation rather than kept unverifiable. The upstream raw CSVs and routing
-tensors referenced by the ledger's `sources` list live outside this repository.
+removed from the published performance tables rather than kept unverifiable. The one exception
+is the `WEAVE_COMBINE_MERGE` prototype section in [benchmarks.md](benchmarks.md): it was
+evaluated and never merged, so neither the knob nor its measurements are in this repository,
+and the section is labelled as not reproducible. The upstream raw CSVs and routing tensors
+referenced by the ledger's `sources` list also live outside this repository.
 
 ### How do I capture a WeaveProfiler timeline?
 

@@ -350,11 +350,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             p for p in info_doc["profiles"]["op"]
             if gpu_hw_id and gpu_hw_id in p and p.startswith(str(venv_root))
         ]
-        bundled_expected = gpu_hw_id in (
-            "sm103_nvidia_b300_148sm_ep4",
-            "sm90_nvidia_h20_78sm_ep8",
-            "gfx942_amd_instinct_mi308x_80cu_ep8",
-        )
+        # Derive the expectation from the profiles the installed package actually ships,
+        # so adding a bundled hw_id cannot silently turn the select check into a skip.
+        bundled_hw_ids = {
+            p.name.split("__")[1]
+            for p in weave_moe.costmodel.bundled_dir().glob("op__*.json")
+        }
+        bundled_expected = gpu_hw_id in bundled_hw_ids
+        report["bundled_hw_ids"] = sorted(bundled_hw_ids)
         report["info"] = {
             "ok": bool(
                 info_doc.get("package") == "weave-moe"

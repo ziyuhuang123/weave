@@ -1,0 +1,80 @@
+{
+ "default": {
+  "n": 30,
+  "geomean_speedup": 1.1094,
+  "min_speedup": 0.9737,
+  "max_speedup": 1.4505,
+  "max_regret_pct": 2.63,
+  "cells_below_1.05x": [
+   "qwen3.5-35b__S16=1.0271",
+   "qwen3.5-35b__S1024=1.0127",
+   "qwen3.5-122b__S16=1.0275",
+   "qwen3.5-397b__S16=1.0092",
+   "qwen3.5-397b__S16384=0.9999",
+   "dskv4-flash__S16=0.9737",
+   "dskv4-flash__S16384=1.0248",
+   "minimax-m3__S8192=1.039",
+   "minimax-m3__S16384=1.0173",
+   "qwen3.8-2.4t__S16384=1.0427"
+  ],
+  "cells_slower_than_dg": [
+   "qwen3.5-397b__S16384=0.9999",
+   "dskv4-flash__S16=0.9737"
+  ]
+ },
+ "costmodel": {
+  "n": 30,
+  "geomean_speedup": 1.1111,
+  "min_speedup": 0.9465,
+  "max_speedup": 1.4503,
+  "max_regret_pct": 5.35,
+  "cells_below_1.05x": [
+   "qwen3.5-35b__S16=1.0211",
+   "qwen3.5-397b__S16=0.9465",
+   "qwen3.5-397b__S16384=0.9989",
+   "dskv4-flash__S16=0.9804",
+   "dskv4-flash__S16384=1.0248",
+   "minimax-m3__S8192=1.0399",
+   "minimax-m3__S16384=1.0179",
+   "qwen3.8-2.4t__S16=0.9643",
+   "qwen3.8-2.4t__S16384=1.0447"
+  ],
+  "cells_slower_than_dg": [
+   "qwen3.5-397b__S16=0.9465",
+   "qwen3.5-397b__S16384=0.9989",
+   "dskv4-flash__S16=0.9804",
+   "qwen3.8-2.4t__S16=0.9643"
+  ]
+ },
+ "best": {
+  "n": 30,
+  "geomean_speedup": 1.138,
+  "min_speedup": 1.0179,
+  "max_speedup": 1.4515,
+  "max_regret_pct": -1.79,
+  "cells_below_1.05x": [
+   "qwen3.5-35b__S16=1.0291",
+   "qwen3.5-397b__S16384=1.0468",
+   "dskv4-flash__S16=1.047",
+   "dskv4-flash__S16384=1.0255",
+   "minimax-m3__S8192=1.0399",
+   "minimax-m3__S16384=1.0179"
+  ],
+  "cells_slower_than_dg": []
+ },
+ "missing_cells": [],
+ "long_seq_pct_bound": {
+  "qwen3.5-35b__S8192": 56.46,
+  "qwen3.5-35b__S16384": 63.16,
+  "qwen3.5-122b__S8192": 73.6,
+  "qwen3.5-122b__S16384": 78.65,
+  "qwen3.5-397b__S8192": 72.54,
+  "qwen3.5-397b__S16384": 76.1,
+  "dskv4-flash__S8192": 76.75,
+  "dskv4-flash__S16384": 82.0,
+  "minimax-m3__S8192": 84.97,
+  "minimax-m3__S16384": 87.81,
+  "qwen3.8-2.4t__S8192": 79.95,
+  "qwen3.8-2.4t__S16384": 85.44
+ }
+}

@@ -19,6 +19,7 @@ from .config import (CDNA3_EP8_PROFILE_KNOBS, COMPILED_DEFAULT_CONFIG, StartupEn
                      WeaveConfig, get_startup_env)
 from .fingerprint import HardwareFingerprint, model_key, query_fingerprint
 from .periodic import PeriodicEngine
+from .v2 import buffer_kernel_base
 try:
     from ..exceptions import WeaveCalibrationWarning
 except ImportError:
@@ -33,6 +34,7 @@ class Selection:
     variant: Optional[str] = None
     predicted_us: Optional[float] = None
     features_age: Optional[int] = None
+    sample_step: Optional[int] = None
 
 
 @dataclass
@@ -60,27 +62,24 @@ class _BufferState:
     resolved: Dict[str, Tuple[str, Optional[_LoadedProfile]]]
 
 _WARNED: set = set()
-
+_IS_CAPTURING_FN: Any = None
 
 def _warn_once(msg: str) -> None:
     if msg not in _WARNED:
-        _WARNED.add(msg)
-        warnings.warn(msg, WeaveCalibrationWarning, stacklevel=3)
-
+        _WARNED.add(msg); warnings.warn(msg, WeaveCalibrationWarning, stacklevel=3)
 
 def _is_stream_capturing(sym_buffer) -> bool:
+    global _IS_CAPTURING_FN
     if not getattr(getattr(sym_buffer, "topk_idx", None), "is_cuda", False):
         return False
-    import torch
-    fn = getattr(getattr(torch, "cuda", None), "is_current_stream_capturing", None)
-    return bool(fn()) if fn is not None else False
-
+    if _IS_CAPTURING_FN is None:
+        import torch
+        _IS_CAPTURING_FN = getattr(getattr(torch, "cuda", None), "is_current_stream_capturing", False)
+    return bool(_IS_CAPTURING_FN()) if _IS_CAPTURING_FN else False
 
 def _device_index(sym_buffer) -> Optional[int]:
     dev = getattr(getattr(sym_buffer, "topk_idx", None), "device", None)
-    if getattr(dev, "type", None) != "cuda":
-        return None
-    idx = getattr(dev, "index", None)
+    idx = getattr(dev, "index", None) if getattr(dev, "type", None) == "cuda" else None
     return None if idx is None else int(idx)
 
 
@@ -157,8 +156,8 @@ class RuntimeSelector:
         E, K = int(sym_buffer.num_experts), int(sym_buffer.num_topk)
         H, I = int(sym_buffer.hidden), int(sym_buffer.intermediate_hidden)
         shared = int(getattr(sym_buffer, "num_shared_experts", 0))
-        mk = model_key(E, K, H, I, shared, mma_type)
-        cache_key = (hw.hw_id, mk, self._env.costmodel_file, self._env.costmodel_dir)
+        mk, kb = model_key(E, K, H, I, shared, mma_type), buffer_kernel_base(sym_buffer)
+        cache_key = (hw.hw_id, mk, kb, self._env.costmodel_file, self._env.costmodel_dir)
         with self._lock:
             if cache_key in self._profiles:
                 return self._profiles[cache_key]
@@ -178,6 +177,8 @@ class RuntimeSelector:
                         int(m.get("shared", 0)) != shared or str(m.get("mma_type", "")) != mma_type or
                         int(m.get("ep", hw.ep)) != hw.ep):
                     _warn_once(f"Weave cost-model profile {path} does not match {hw.hw_id} / {mk}; using compiled defaults")
+                elif costmodel.profile_kernel_base(m) != kb:
+                    _warn_once(costmodel.kernel_base_mismatch_warning(path, m, kb))
                 elif not prof.variants:
                     _warn_once(f"Weave cost-model profile {path} has no variants; using compiled defaults")
                 else:
@@ -185,7 +186,7 @@ class RuntimeSelector:
                     extra_ok = CDNA3_EP8_PROFILE_KNOBS if hw.family == "cdna3" else frozenset()
                     for v in prof.variants:
                         vcfg = WeaveConfig.from_env({**prof.base_env, **v.env}, extra_allowed=extra_ok)
-                        cta0 = costmodel.cta0_env_for_profile(prof, v, override_dir=self._env.costmodel_dir)
+                        cta0 = {} if kb in ("v2", "v2_sgl") else costmodel.cta0_env_for_profile(prof, v, override_dir=self._env.costmodel_dir)
                         var_cfgs[v.name] = vcfg.merge(WeaveConfig.from_env(cta0, allow_extra=True)) if cta0 else vcfg
                     bms_t = tuple(prof.block_ms())
                     ctab = costmodel.pack_coeff_table(prof, bms_t)
@@ -248,7 +249,7 @@ class RuntimeSelector:
         hit = bs.resolved.get(mma_type)
         if hit is None:
             source, digest, loaded = self._plan(sym_buffer, mma_type)
-            agreement.agree(sym_buffer, mma_type, source, digest, bs.agreed)
+            agreement.agree(sym_buffer, mma_type, source, digest, bs.agreed, global_tokens=num_global_tokens)
             if source == "error":
                 raise RuntimeError(f"Weave runtime selection failed identically on all ranks: {digest}")
             hit = (source, loaded)
@@ -264,12 +265,11 @@ class RuntimeSelector:
         if state is None:
             state = self._get_site_state(sym_buffer, site, create=True)
             assert state is not None
-        cfg, src, var_name, pred_us, age = self._periodic.select(
+        cfg, src, var_name, pred_us, age, sstep = self._periodic.select(
             sym_buffer, site, int(num_tokens), num_global_tokens, loaded,
             lag=self._env.effective_lag, defer_sample=defer_sample)
-        sel = Selection(config=COMPILED_DEFAULT_CONFIG if cfg is None else cfg,
-                        source=src, profile_path=str(loaded.path),
-                        variant=var_name, predicted_us=pred_us, features_age=age)
+        sel = Selection(COMPILED_DEFAULT_CONFIG if cfg is None else cfg, src, str(loaded.path),
+                        var_name, pred_us, age, sstep)
         state.pinned = sel
         return sel
 

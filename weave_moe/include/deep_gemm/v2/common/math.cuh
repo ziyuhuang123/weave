@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Verbatim upstream snapshot -- DO NOT EDIT THE BODY.
-// Source: SGLang bundled DeepGEMM (sgl_deep_gemm 0.2.9), include/deep_gemm/common/math.cuh
-// Upstream DeepGEMM public release 26/11/26 (09e7d8e), MIT License.
+// Source: sgl-project/DeepGEMM dev, include/deep_gemm/common/math.cuh
+// Upstream commit 6b106787ad0fb9463a1e524083ccbf65169ea929, MIT License.
 // Copied by tools/import_upstream_v2.py; the only change is the include root
 // (<deep_gemm/...> -> <deep_gemm/v2/...>) so this kernel compiles against its own
 // verbatim infrastructure instead of weave's modified headers.
@@ -14,6 +14,7 @@
 #include <cutlass/numeric_types.h>
 #include <deep_gemm/v2/common/compile.cuh>
 #include <deep_gemm/v2/common/exception.cuh>
+#include <deep_gemm/v2/ptx/math.cuh>
 #include <deep_gemm/v2/ptx/utils.cuh>
 
 namespace deep_gemm::math {
@@ -55,6 +56,14 @@ CUTLASS_HOST_DEVICE constexpr T constexpr_min(T a, T b) {
     return a < b ? a : b;
 }
 
+// NVFP4 SF reciprocal LUT (one entry per E4M3 code), shared by the host shared memory budget and the kernel.
+// Decode-sized tiles quantize few rows, where filling the LUT costs more than it saves.
+constexpr uint32_t kNumNVFP4SFInvLutEntries = 256;
+
+CUTLASS_HOST_DEVICE constexpr bool use_nvfp4_sf_inv_lut(const bool& is_nvfp4, const int& block_m) {
+    return is_nvfp4 and block_m > 64;
+}
+
 template <typename T>
 CUTLASS_DEVICE void swap(T& a, T& b) {
     T temp = a;
@@ -63,6 +72,14 @@ CUTLASS_DEVICE void swap(T& a, T& b) {
 }
 
 #ifdef DG_IN_CUDA_COMPILATION
+CUTLASS_DEVICE float2 mul2(const float2& a, const float2& b) {
+#if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)
+    return __fmul2_rn(a, b);
+#else
+    return make_float2(__fmul_rn(a.x, b.x), __fmul_rn(a.y, b.y));
+#endif
+}
+
 CUTLASS_DEVICE float2 fma2(const float2& a, const float2& b, const float2& c) {
 #if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)
     return __ffma2_rn(a, b, c);
@@ -80,6 +97,15 @@ CUTLASS_HOST_DEVICE float fast_rcp(const float& x) {
     return ret;
 }
 
+// Approximate exp with FTZ; subnormal outputs disappear in the sigmoid's FP32 `1 + exp`.
+CUTLASS_HOST_DEVICE float2 fast_exp_ftz(const float2& x) {
+    const auto scaled = mul2(x, make_float2(1.4426950408889634f, 1.4426950408889634f));
+    float2 ret;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(ret.x) : "f"(scaled.x));
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(ret.y) : "f"(scaled.y));
+    return ret;
+}
+
 /// Casting
 template <typename old_t>
 CUTLASS_DEVICE nv_bfloat162 cast_into_bf16x2(const old_t& x, const old_t& y) {
@@ -90,6 +116,19 @@ template <typename old_t>
 CUTLASS_DEVICE int cast_into_bf16_and_pack(const old_t& x, const old_t& y) {
     auto bf16x2 = cast_into_bf16x2(x, y);
     return *reinterpret_cast<int*>(&bf16x2);
+}
+
+CUTLASS_DEVICE uint32_t cast_into_fp8x4_and_pack(const float2& x, const float2& y) {
+#if __CUDACC_VER_MAJOR__ >= 13
+    const auto fp8x4 = make_ushort2(__nv_cvt_float2_to_fp8x2(x, __NV_SATFINITE, __NV_E4M3),
+                                    __nv_cvt_float2_to_fp8x2(y, __NV_SATFINITE, __NV_E4M3));
+    return *reinterpret_cast<const uint32_t*>(&fp8x4);
+#else
+    const uint32_t packed_lower = __nv_cvt_float2_to_fp8x2(x, __NV_SATFINITE, __NV_E4M3);
+    const uint32_t packed_upper = __nv_cvt_float2_to_fp8x2(y, __NV_SATFINITE, __NV_E4M3);
+    // Explicit packing also handles identical halves correctly with CUDA 12.9.
+    return packed_lower | (packed_upper << 16);
+#endif
 }
 
 /// Packed BF16 quantization
@@ -115,12 +154,8 @@ CUTLASS_DEVICE nv_bfloat16 get_packed_bf16_amax(const nv_bfloat162 (&values)[kNu
 CUTLASS_DEVICE uint32_t scale_bf16x2_into_fp8x4(const nv_bfloat162& lower, const nv_bfloat162& upper,
                                                 const nv_bfloat162& sf_inv_lower, const nv_bfloat162& sf_inv_upper) {
     // The BF16 FP8 constructor converts each element separately; float2 uses packed conversion.
-    const auto scaled_lower = __bfloat1622float2(__hmul2(lower, sf_inv_lower));
-    const auto scaled_upper = __bfloat1622float2(__hmul2(upper, sf_inv_upper));
-    const uint32_t packed_lower = __nv_cvt_float2_to_fp8x2(scaled_lower, __NV_SATFINITE, __NV_E4M3);
-    const uint32_t packed_upper = __nv_cvt_float2_to_fp8x2(scaled_upper, __NV_SATFINITE, __NV_E4M3);
-    // Explicit packing also handles identical halves correctly with CUDA 12.9.
-    return packed_lower | (packed_upper << 16);
+    return cast_into_fp8x4_and_pack(ptx::cvt_bf16x2_to_fp32x2(__hmul2(lower, sf_inv_lower)),
+                                    ptx::cvt_bf16x2_to_fp32x2(__hmul2(upper, sf_inv_upper)));
 }
 
 // Select a power-of-two UE8M0 SF mapping `amax` into the finite range of `quant_dtype_t`:
@@ -177,7 +212,7 @@ template <bool kUseUE8M0 = true>
 CUTLASS_DEVICE void get_e4m3_sf_and_sf_inv(const float2& amax, float2& sf, float2& sf_inv) {
     DG_STATIC_ASSERT(kUseUE8M0, "Must use UE8M0");
     const float2 finfo_factor = {1.0 / 448.0, 1.0 / 448.0};
-    const auto scaled = __fmul2_rn(amax, finfo_factor);
+    const auto scaled = mul2(amax, finfo_factor);
     const auto exp_x = fast_log2_ceil(scaled.x);
     const auto exp_y = fast_log2_ceil(scaled.y);
     sf.x = fast_pow2(exp_x), sf_inv.x = fast_pow2(-exp_x);
@@ -191,25 +226,33 @@ template <bool kUseUE8M0 = true>
 CUTLASS_DEVICE void get_e2m1_sf_and_sf_inv(const float2& amax, float2& sf, float2& sf_inv) {
     DG_STATIC_ASSERT(kUseUE8M0, "Must use UE8M0");
     const float2 finfo_factor = {1.0f / 6.0f, 1.0f / 6.0f};
-    const auto scaled = __fmul2_rn(amax, finfo_factor);
+    const auto scaled = mul2(amax, finfo_factor);
     const auto exp_x = fast_log2_ceil(scaled.x);
     const auto exp_y = fast_log2_ceil(scaled.y);
     sf.x = fast_pow2(exp_x), sf_inv.x = fast_pow2(-exp_x);
     sf.y = fast_pow2(exp_y), sf_inv.y = fast_pow2(-exp_y);
 }
 
+// Branchless 1-step Newton-Raphson refinement of `rcp.approx.ftz.f32`: 0-ULP bit-identical
+// to `__frcp_rn` across all finite non-negative E4M3 values, without a shared-memory LUT.
 CUTLASS_DEVICE void get_nvfp4_sf_and_sf_inv(const float2& amax, float2& sf, float2& sf_inv, uint2& sf_bits) {
     constexpr float kInvMax = 1.0f / 6.0f;
-    const __nv_fp8_e4m3 qx(amax.x * kInvMax), qy(amax.y * kInvMax);
+    const float2 scaled = mul2(amax, {kInvMax, kInvMax});
+    const __nv_fp8_e4m3 qx(scaled.x), qy(scaled.y);
     sf_bits = {qx.__x, qy.__x};
     sf = {static_cast<float>(qx), static_cast<float>(qy)};
-    sf_inv.x = sf.x > 0.0f ? __frcp_rn(sf.x) : 0.0f;
-    sf_inv.y = sf.y > 0.0f ? __frcp_rn(sf.y) : 0.0f;
+    const float sx = sf.x > 0.0f ? sf.x : 1.0f;
+    const float sy = sf.y > 0.0f ? sf.y : 1.0f;
+    float rx = fast_rcp(sx);
+    float ry = fast_rcp(sy);
+    rx = __fmaf_rn(__fmaf_rn(-sx, rx, 1.0f), rx, rx);
+    ry = __fmaf_rn(__fmaf_rn(-sy, ry, 1.0f), ry, ry);
+    sf_inv.x = sf.x > 0.0f ? rx : 0.0f;
+    sf_inv.y = sf.y > 0.0f ? ry : 0.0f;
 }
 
-// Built with `__frcp_rn`, so a lookup is bit-identical to computing the reciprocal.
-constexpr uint32_t kNumNVFP4SFInvLutEntries = 256;
-
+// Built with `__frcp_rn`, so a lookup is bit-identical to the reciprocal above. In the L1 epilogue of multi-row
+// tiles, two shared memory loads are cheaper than the FP8 -> FP32 conversions and the refined `rcp.approx`.
 CUTLASS_DEVICE void init_nvfp4_sf_inv_lut(float* lut, const uint32_t& lane_idx) {
     #pragma unroll
     for (uint32_t b = lane_idx; b < kNumNVFP4SFInvLutEntries; b += 32) {
@@ -223,7 +266,8 @@ CUTLASS_DEVICE void init_nvfp4_sf_inv_lut(float* lut, const uint32_t& lane_idx) 
 CUTLASS_DEVICE void get_nvfp4_sf_inv_from_lut(const float2& amax, const float* lut,
                                               float2& sf_inv, uint2& sf_bits) {
     constexpr float kInvMax = 1.0f / 6.0f;
-    const __nv_fp8_e4m3 qx(amax.x * kInvMax), qy(amax.y * kInvMax);
+    const float2 scaled = mul2(amax, {kInvMax, kInvMax});
+    const __nv_fp8_e4m3 qx(scaled.x), qy(scaled.y);
     sf_bits = {qx.__x, qy.__x};
     sf_inv = {lut[qx.__x], lut[qy.__x]};
 }
@@ -275,6 +319,54 @@ CUTLASS_DEVICE uint32_t cvt_pack_f32x4_to_e2m1x4(
         "}"
         : "=r"(out) : "f"(a), "f"(b), "f"(c), "f"(d));
     return out;
+}
+
+// Pack eight FP32 values into one uint32 (8 FP4 E2M1 nibbles, low nibble first per pair).
+// When `kCanonicalizeNegZero` is set, E2M1 -0 (0x8) nibbles are mapped to +0 (0x0).
+template <bool kCanonicalizeNegZero = false>
+CUTLASS_DEVICE uint32_t cvt_pack_f32x8_to_e2m1x8(
+        const float2& p0, const float2& p1, const float2& p2, const float2& p3) {
+    uint32_t out;
+    asm volatile(
+        "{\n\t"
+        ".reg .b8 byte0, byte1, byte2, byte3;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 byte1, %4, %3;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 byte2, %6, %5;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 byte3, %8, %7;\n\t"
+        "mov.b32 %0, {byte0, byte1, byte2, byte3};\n\t"
+        "}\n"
+        : "=r"(out)
+        : "f"(p0.x), "f"(p0.y), "f"(p1.x), "f"(p1.y),
+          "f"(p2.x), "f"(p2.y), "f"(p3.x), "f"(p3.y));
+    if constexpr (kCanonicalizeNegZero) {
+        out &= ~((0x88888888u - (out & 0x77777777u)) & 0x88888888u);
+    }
+    return out;
+}
+
+/// Stochastic rounding hash
+// The quartet hash is the sum of the four members' partial terms plus `quartet_n_idx`;
+// each member then finalizes the sum and selects either its 16-bit half or the full 32-bit word
+CUTLASS_DEVICE uint32_t partial_hash(const uint32_t& value, const uint32_t& quartet_offset) {
+    return value * (quartet_offset == 0 ? 0x5671d42bu :
+                    quartet_offset == 1 ? 0x9995e499u :
+                    quartet_offset == 2 ? 0xace1b8a5u : 0xe153538du);
+}
+
+// Finalize the quartet hash sum and extract 16 random bits (for BF16) or the full 32-bit word (for FP8x4)
+template <bool kExtract16Bits = true>
+CUTLASS_DEVICE uint32_t select_random_bits(uint32_t h, const uint32_t& quartet_offset = 0) {
+    h ^= h >> 23;
+    h *= 0x7feb352du;
+    h ^= h >> 16;
+    h *= quartet_offset < 2 ? 0x846ca68bu : 0xd35a2d97u;
+    h ^= h >> 11;
+    if constexpr (kExtract16Bits) {
+        return (h >> (quartet_offset % 2 * 16)) & 0xffffu;
+    } else {
+        return h;
+    }
 }
 
 /// Reduction

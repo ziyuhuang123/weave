@@ -1,0 +1,59 @@
+{
+ "hw_id": "h20",
+ "device": "h20",
+ "cells": {
+  "qwen3.5-35b__S16": {
+   "model": "qwen3.5-35b",
+   "S": 16,
+   "official_dg_us": 56.02,
+   "prev_best_us": 54.9,
+   "prev_best_variant": "h32x64+comm",
+   "prev_speedup_best": 1.0291,
+   "new_best_us": 50.02,
+   "new_best_variant": "h16x64+comm+dw8",
+   "new_speedup_best": 1.12,
+   "weave_default_us": 54.26,
+   "speedup_default": 1.0324,
+   "all_us": {
+    "official_dg": 56.02,
+    "weave_default": 54.26,
+    "h16x16": 72.96,
+    "h16x16+comm": 76.37,
+    "h16x32": 54.62,
+    "h16x32+comm": 54.46,
+    "h16x64": 54.62,
+    "h16x64+comm": 54.26,
+    "h32x32": 73.01,
+    "h32x32+comm": 76.58,
+    "h32x64": 54.38,
+    "h32x64+comm": 54.19,
+    "h64x64": 90.32,
+    "h64x64+comm": 93.52,
+    "h16x64+comm+dw8": 50.02,
+    "h16x64+comm+d66": 54.51,
+    "h32x64+comm+dw8": 50.18,
+    "h32x64+comm+d66": 55.02
+   },
+   "all_cos": {
+    "official_dg": 0.999621,
+    "weave_default": 0.999621,
+    "h16x16": 0.999621,
+    "h16x16+comm": 0.999621,
+    "h16x32": 0.999621,
+    "h16x32+comm": 0.999621,
+    "h16x64": 0.999621,
+    "h16x64+comm": 0.999621,
+    "h32x32": 0.999621,
+    "h32x32+comm": 0.999621,
+    "h32x64": 0.999621,
+    "h32x64+comm": 0.999621,
+    "h64x64": 0.999621,
+    "h64x64+comm": 0.999621,
+    "h16x64+comm+dw8": 0.999621,
+    "h16x64+comm+d66": 0.999621,
+    "h32x64+comm+dw8": 0.999621,
+    "h32x64+comm+d66": 0.999621
+   }
+  }
+ }
+}

@@ -78,6 +78,8 @@ class FakeRunner:
                 time.sleep(self.build_delay)
             output = Path(env["WEAVE_BUILD_DIR"]) / "P"
             (output / "logs").mkdir(parents=True, exist_ok=True)
+            (output / "obj").mkdir(parents=True, exist_ok=True)
+            (output / "obj" / "kernel.o").write_bytes(b"\0" * (1 << 20))
             if self.fail_build:
                 return subprocess.CompletedProcess(argv, 7, stdout="synthetic clang failure\n")
             (output / "P.co").write_bytes(self.co_bytes)
@@ -233,6 +235,47 @@ def test_failed_isa_audit_is_not_published(fake_registry) -> None:
     assert list(registry.cache_dir.glob("*/artifact.json")) == []
 
 
+def _work_files(registry) -> list[Path]:
+    work = registry.cache_dir / "work"
+    return sorted(p for p in work.rglob("*") if p.is_file()) if work.exists() else []
+
+
+def test_failed_build_discards_the_object_tree(fake_registry) -> None:
+    registry, runner, env = fake_registry
+    runner.fail_build = True
+    with pytest.raises(RuntimeError, match=r"build log: .*build_one\.log") as caught:
+        registry.ensure("model", env)
+    log = Path(str(caught.value).split("build log: ", 1)[1])
+    assert _work_files(registry) == [log]
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            registry.ensure("model", env)
+    files = _work_files(registry)
+    assert len(files) == 4
+    assert all(f.name == "build_one.log" for f in files)
+    assert sum(f.stat().st_size for f in files) < 4096
+
+
+def test_failed_audit_discards_the_object_tree(fake_registry) -> None:
+    registry, runner, env = fake_registry
+    runner.audit = {"passed": False}
+    with pytest.raises(RuntimeError, match="ISA audit did not pass") as caught:
+        registry.ensure("model", env)
+    log = Path(str(caught.value).split("build log: ", 1)[1])
+    files = _work_files(registry)
+    assert log in files
+    # The audit sits next to the log and is a diagnostic too; the objects are not.
+    assert all(f.name in ("build_one.log", "isa_audit.json") for f in files)
+    work = registry.cache_dir / "work"
+    assert not list(work.rglob("kernel.o")) and not list(work.rglob("P.co"))
+
+
+def test_successful_build_leaves_no_work_directory(fake_registry) -> None:
+    registry, runner, env = fake_registry
+    registry.ensure("model", env)
+    assert _work_files(registry) == []
+
+
 def test_concurrent_ensure_builds_once_under_content_key_lock(fake_registry) -> None:
     registry, runner, env = fake_registry
     runner.build_delay = 0.1
@@ -268,7 +311,9 @@ def test_ensure_runtime_libs_builds_into_cache_and_reuses(tmp_path: Path, monkey
     launcher, ipc = registry.ensure_runtime_libs({"WEAVE_HIPCC": str(tmp_path / "hipcc")})
     assert rt_builds["count"] == 1
     assert launcher.is_file() and ipc.is_file()
-    assert launcher.resolve().is_relative_to((tmp_path / "cache").resolve())
+    cache_root = (tmp_path / "cache").resolve()
+    assert launcher.resolve().is_relative_to(cache_root)
+    assert ipc.resolve().is_relative_to(cache_root)
 
     launcher2, ipc2 = registry.ensure_runtime_libs({"WEAVE_HIPCC": str(tmp_path / "hipcc")})
     assert rt_builds["count"] == 1

@@ -53,13 +53,20 @@ public:
             cublaslt_workspace = torch::empty({kCublasLtWorkspaceSize}, dtype(torch::kByte).device(at::kCUDA));
     }
 
-    ~DeviceRuntime() noexcept(false) {
+    // See Runtime::~Runtime: this runs during static destruction, where a throwing
+    // check would call std::terminate instead of reporting a teardown error.
+    ~DeviceRuntime() noexcept {
         // Never destroy during process exit: this runs from __run_exit_handlers,
         // where the library's own teardown may already have freed the context.
         // Measured abort: cublasLtDestroy -> cublasLtShutdownCtx -> free ->
         // "double free or corruption (!prev)". See process_exit.hpp.
         if (not use_pytorch_managed_cublaslt_handle and not process_exiting())
-            DG_CUBLASLT_CHECK(cublasLtDestroy(cublaslt_handle));
+            (void) cublasLtDestroy(cublaslt_handle);
+
+        try {
+            cublaslt_workspace = torch::Tensor();
+        } catch (...) {
+        }
     }
 
     cublasLtHandle_t get_cublaslt_handle() const {
@@ -153,6 +160,9 @@ public:
     }
 };
 
-static auto device_runtime = LazyInit<DeviceRuntime>([](){ return std::make_shared<DeviceRuntime>(); });
+// `inline`, not `static`: this header is included by more than one translation
+// unit, and internal linkage would give each one its own DeviceRuntime - i.e. its
+// own cuBLASLt handle and its own 32 MiB workspace. Matches `runtime` / `jit`.
+inline auto device_runtime = LazyInit<DeviceRuntime>([](){ return std::make_shared<DeviceRuntime>(); });
 
 } // namespace deep_gemm

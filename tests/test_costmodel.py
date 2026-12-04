@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from collections import Counter
+from copy import deepcopy
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -151,6 +152,18 @@ class CostModelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cm.OpProfile.from_dict(dict(prof.to_dict(), schema="weave_costmodel_op/v0"))
 
+    def test_to_dict_does_not_alias_the_live_profile(self):
+        prof = op_profile()
+        prof.method["points"] = [{"kind": "grid", "S": 1536}]
+        before = deepcopy(prof.to_dict())
+        raw = prof.to_dict()
+        del raw["model"]["kernel_base"]
+        raw["base_env"]["WEAVE_GEMM1_CONFIG"] = "999:999"
+        raw["method"]["points"][0]["kind"] = "natural"
+        raw["method"]["hw_profile"] = "/tmp/edited.json"
+        self.assertEqual(prof.to_dict(), before)
+        self.assertEqual(cm.OpProfile.from_dict(prof.to_dict()).to_dict(), before)
+
     def test_rank_cost_us_is_the_single_formula(self):
         rng = random.Random(5)
         for _ in range(200):
@@ -197,39 +210,92 @@ class CostModelTests(unittest.TestCase):
             got = cm.predict_features(fitted, [item["feat"]]).us
             self.assertAlmostEqual(got, item["us"], delta=max(2.0, 0.02 * item["us"]))
 
+    def test_single_row_experts_exclude_tall_tiles(self):
+        # With one row per active expert a 64-row tile is pure padding and the per-tile
+        # tau (fitted on filled tiles) does not describe the work.  The selector must drop
+        # the tall tiles there, and must leave every larger shape untouched.
+        tall = cm.Variant("tall", {"WEAVE_GEMM1_CONFIG": "64"}, 64, t0_us=10.0, tau_us=1.0)
+        short = cm.Variant("short", {"WEAVE_GEMM1_CONFIG": "32"}, 32, t0_us=12.0, tau_us=2.0)
+        prof = cm.OpProfile(hw_id="h20", model={}, variants=[tall, short], base_env={})
+        tiny = [dict(experts=12, rows=12, k_tiles={32: 12, 64: 12}, hot_rows=1)]
+        self.assertEqual(cm.select_features(prof, tiny)[1][0].variant, "short")
+        self.assertEqual([p.variant for p in cm.select_features(prof, tiny)[1]], ["short"])
+        # mean rows/expert >= 2 keeps the full candidate set and the original ordering
+        big = [dict(experts=12, rows=36, k_tiles={32: 24, 64: 12}, hot_rows=3)]
+        self.assertEqual(cm.select_features(prof, big)[1][0].variant, "tall")
+        self.assertEqual(len(cm.select_features(prof, big)[1]), 2)
+        # The table paths (runtime selector) must apply the identical filter.
+        table = cm.pack_coeff_table(prof, (32, 64))
+        rows_tiny = [[12, 12, 12, 12, 0, 0, 1]]
+        idx, _, _ = cm.select_table_rows(table, rows_tiny)
+        self.assertEqual(prof.variants[idx].name, "short")
+        rows_big = [[12, 36, 24, 12, 0, 0, 3]]
+        idx, _, _ = cm.select_table_rows(table, rows_big)
+        self.assertEqual(prof.variants[idx].name, "tall")
+
+    def test_grid_topk_skew_identifies_hot_coefficient(self):
+        # Every other calibration design gives each active expert the same row count, so
+        # hot_rows == rows/experts and the `hot` coefficient is unidentifiable.  The skew
+        # design must break that degeneracy while staying in the same rows/k_tiles range.
+        E, K, W, A, T = 256, 8, 8, 32, 1024
+        for hp in (55, 90):
+            tk, s = cm.grid_topk_skew(E, K, W, A, T, hp)
+            self.assertEqual(s, W * T)
+            for row in tk:
+                self.assertEqual(len(set(row)), K)
+            f = cm.features_from_topk(tk, E, W, [64])[0]
+            self.assertEqual(f["experts"], A)
+            self.assertEqual(f["rows"], W * T * K // W)
+            mean = f["rows"] / f["experts"]
+            self.assertGreater(f["hot_rows"] / mean, 2.0)
+
+        base = cm.features_from_topk(cm.grid_topk_comm(E, K, W, A, T, K)[0], E, W, [64])[0]
+        self.assertAlmostEqual(base["hot_rows"] / (base["rows"] / base["experts"]), 1.0, delta=0.05)
+
+        pts = cc.design_roofline(E, K, W, 16384)
+        self.assertTrue(any(p["kind"] == "skew" for p in pts))
+        # The validation routings must never leak into the calibration design.
+        self.assertFalse(any(p["kind"] in ("uniform", "zipf", "zipf:0.7", "zipf:1.2", "zipf:2.0")
+                             for p in pts))
+
+        planted = cm.Variant("p", {}, 64, t0_us=50.0, tau_us=3.0, tau_extra_us=2.0,
+                             gamma_us=0.020, psi_us=0.002, dup_us=0.001, hot_us=0.030,
+                             overlap_inv_p=1.0)
+        fpts = []
+        for p in pts:
+            gtk, _ = routing_for(p, E, K, W)
+            f = cm.features_from_topk(gtk, E, W, [64])[0]
+            fpts.append(dict(feat=f, us=cm.predict_features(planted, [f]).us))
+        coef = cm.fit_variant_roofline(fpts, 64)
+        fitted = cm.apply_fit_roofline(cm.Variant("p", {}, 64), coef)
+        self.assertGreater(fitted.hot_us, 0.0)
+        self.assertLess(coef["stats"]["rms_rel"], 0.02)
+
     def test_roofline_candidates_respect_row_bytes(self):
         hwp = cm.load_hw_profile(REPO / "tests" / "fixtures" / "hw_b300_ep4.json")
         v_3072 = cc.variants_roofline("blackwell", hwp=hwp, ep=4, row_bytes=3072)
-        # rp chunks must divide the token row: 2048/4096 do not divide 3072 (1024 may).
+        # rp chunks must divide the token row: 2048/4096 do not divide 3072.
         self.assertFalse(any("+rp2048" in v.name or "+rp4096" in v.name for v in v_3072))
+        self.assertTrue(any(v.name == "bm192+dw8" for v in v_3072))
         v_4096 = cc.variants_roofline("blackwell", hwp=hwp, ep=4, row_bytes=4096)
-        self.assertTrue(any(v.name == "bm192+rp2048" for v in v_4096))
-        self.assertFalse(any(v.name == "bm32+rp2048" for v in v_4096))
-        # extended knob combos: bm256 ladder rung, dispatch throttle (model_dims=None).
-        # DEDUP is measured but not shipped: no available feature separates its win regime
-        # (evenly spread expert load) from its 10-27% loss regime (one dominant expert).
-        self.assertTrue(any(v.name == "bm256" for v in v_4096))
-        self.assertTrue(any(v.name == "bm192+rp2048+d128" for v in v_4096))
+        self.assertTrue(any(v.name == "bm192+rp4096" for v in v_4096))
+        self.assertTrue(any(v.name == "bm16+rp4096" for v in v_4096))
+        self.assertTrue(any(v.name == "bm80+rp4096" for v in v_4096))
+        self.assertTrue(any(v.name == "bm192+dw8+rp2048+d128" for v in v_4096))
+        # No obsolete v1-only variants (bm256, dedup, RGS, decoupled tiles).
+        self.assertFalse(any(v.name == "bm256" for v in v_4096))
         self.assertFalse(any(v.env.get("WEAVE_DEDUP_MODE") == "1" for v in v_4096))
         self.assertFalse(any(v.env.get("WEAVE_READY_GROUP_SIZE", "0") != "0" for v in v_4096))
         self.assertFalse(any(v.name.startswith("dec_") for v in v_4096))
         v_q35 = cc.variants_roofline("blackwell", hwp=hwp, ep=4, row_bytes=2048,
                                      model_dims=(256, 8, 2048, 512))
-        self.assertFalse(any(v.name.startswith("dec_") for v in v_q35))
-        self.assertFalse(any(v.name == "bm192+dedup1" for v in v_q35))
-        self.assertTrue(any(v.name == "bm128+rp1024" for v in v_q35))
-        v_q38 = cc.variants_roofline("blackwell", hwp=hwp, ep=4, row_bytes=8192,
-                                     model_dims=(512, 10, 8192, 2048))
-        self.assertFalse(any(v.name.startswith("dec_") for v in v_q38))
-        self.assertTrue(any(v.name == "bm240+epi4+rp2048+d128" for v in v_q38))
+        self.assertTrue(any(v.name == "bm16+rp2048" for v in v_q35))
+        self.assertTrue(any(v.name == "bm192+dw8+rp2048" for v in v_q35))
+        self.assertFalse(any("+rp4096" in v.name for v in v_q35))
         v_mm = cc.variants_roofline("blackwell", hwp=hwp, ep=4, row_bytes=6144,
                                     model_dims=(128, 4, 6144, 3072))
-        self.assertFalse(any(v.name.startswith("dec_") for v in v_mm))
+        self.assertTrue(any(v.name == "bm192+rp2048" for v in v_mm))
         self.assertFalse(any("+rp4096" in v.name for v in v_mm))
-        # dedup needs E/ep>=18: minimax at EP8 has 16 local experts -> no dedup variants
-        v_mm8 = cc.variants_roofline("blackwell", hwp=hwp, ep=8, row_bytes=6144,
-                                     model_dims=(128, 4, 6144, 3072))
-        self.assertFalse(any(v.env.get("WEAVE_DEDUP_MODE") == "1" for v in v_mm8))
         for v in v_4096:
             self.assertIsNone(cfgmod.static_legal(v.env, "blackwell", ep=4, row_bytes=4096))
             cfgmod.normalize_env(v.env)
@@ -241,7 +307,8 @@ class CostModelTests(unittest.TestCase):
         self.assertIsNone(cc.l0_comm_bounds(None, 8192)["pi_lb_in_us"])
 
     def test_b300_variant_set_excludes_unsafe_combos(self):
-        """Every B300 candidate set must be free of decoupled tiles, 8-warp comm and RGS."""
+        """Every Blackwell v2 fp8xfp4 candidate set must be free of decoupled tiles, RGS,
+        obsolete v1-only bm256/dedup, and unsafe 20-warp RP>2048 combinations."""
         hwp = cm.load_hw_profile(REPO / "tests" / "fixtures" / "hw_b300_ep4.json")
         six = ("qwen3.8-2.4t", "qwen3.5-397b", "qwen3.5-122b", "qwen3.5-35b", "minimax-m3", "dskv4-flash")
         for name in six:
@@ -253,23 +320,25 @@ class CostModelTests(unittest.TestCase):
                 self.assertTrue(vs, name)
                 for v in vs:
                     self.assertEqual(v.block_m, v.bm2(), f"{name} ep{ep} {v.name}: decoupled tile")
-                    for k in ("WEAVE_DISPATCH_WARPS", "WEAVE_SCATTER_WARPS"):
-                        self.assertNotEqual(v.env.get(k, "0"), "8", f"{name} ep{ep} {v.name}: {k}=8")
+                    self.assertNotEqual(v.env.get("WEAVE_SCATTER_WARPS", "0"), "8",
+                                        f"{name} ep{ep} {v.name}: WEAVE_SCATTER_WARPS=8")
+                    if v.env.get("WEAVE_DISPATCH_WARPS") == "8":
+                        self.assertLessEqual(int(v.env.get("WEAVE_REG_PULL_BYTES", "0") or 0), 2048,
+                                             f"{name} ep{ep} {v.name}: 20-warp RP>2048")
                     self.assertEqual(v.env.get("WEAVE_READY_GROUP_SIZE", "0"), "0",
-                                     f"{name} ep{ep} {v.name}: RGS drops tokens on SM103")
+                                     f"{name} ep{ep} {v.name}: RGS drops tokens")
                     self.assertIsNone(cfgmod.static_legal(v.env, "blackwell", ep=ep, row_bytes=row),
                                       f"{name} ep{ep} {v.name}")
         vs = cc.variants_roofline("blackwell", hw=B300, hwp=hwp, ep=4, row_bytes=8192,
                                   model_dims=fp.MODEL_PRESETS["qwen3.8-2.4t"])
         names = {v.name for v in vs}
-        for want in ("bm256", "bm64+bk256", "bm128+rp1024", "bm32+rp4096", "bm96+epi3+rp4096",
-                     "bm192+rp2048+d128", "bm192+s24+epi2+rp2048+d128",
-                     "bm192+s16+epi4+rp2048+d96", "bm240+epi4+rp2048+d128"):
+        for want in ("bm16", "bm16+bk256", "bm32+bk256", "bm80+rp4096", "bm192+rp4096",
+                     "bm192+dw8+rp2048", "bm192+dw8+rp2048+d128", "bm240+rp4096"):
             self.assertIn(want, names)
         self.assertNotIn("bm192+dedup1", names)
 
     def test_calibration_design_covers_hot_rank(self):
-        """COMMON_RULES 12: calibration must include a rank carrying >=2x the mean row count,
+        """Calibration must include a rank carrying >=2x the mean row count,
         built from a synthetic routing (never a validation routing generator)."""
         six = ("qwen3.8-2.4t", "qwen3.5-397b", "qwen3.5-122b", "qwen3.5-35b", "minimax-m3", "dskv4-flash")
         for name in six:
@@ -642,7 +711,7 @@ class CostModelTests(unittest.TestCase):
             cc.variants_roofline("cdna3", hw=mi308_ep16, ep=16)
 
         pts = cc.design_roofline(512, 10, 8, 16384, family="cdna3")
-        # COMMON_RULES #12: calibration must be 100% synthetic (zero 'natural' / make_routing points)
+        # Calibration must be 100% synthetic (zero 'natural' / make_routing points)
         natural = [p for p in pts if p["kind"] == "natural"]
         self.assertEqual(natural, [])
         khot = [p for p in pts if p["kind"] == "k_hot"]
@@ -710,7 +779,7 @@ class CostModelTests(unittest.TestCase):
                 self.assertNotEqual(node.id, "make_routing")
             elif isinstance(node, ast.Attribute):
                 self.assertNotEqual(node.attr, "make_routing")
-        allowed_kinds = {"grid", "spread", "comm", "concentrated", "hotrank", "imbalanced", "k_hot"}
+        allowed_kinds = {"grid", "spread", "comm", "concentrated", "hotrank", "imbalanced", "k_hot", "skew"}
         for fam, mma, world in (("blackwell", "fp8xfp4", 4), ("blackwell", "fp4xfp4", 4),
                                 ("blackwell", "bf16", 4), ("hopper", "fp8xfp8", 8),
                                 ("cdna3", "fp8xfp8", 8)):
@@ -824,6 +893,49 @@ class CostModelTests(unittest.TestCase):
         # Round-trip serialization preserves all new fields
         back = cm.OpProfile.from_dict(prof.to_dict())
         self.assertEqual(back.to_dict(), prof.to_dict())
+
+    def test_all_four_selectors_agree_on_the_bundled_profiles(self):
+        # select_features (calibration), select_matrix, select_table_rows and the fused
+        # select_table_vec (runtime) must pick the same variant: a divergence would mean
+        # calibration reports a choice the runtime does not make. Uses the real package
+        # when it is importable so the C++ fused path is covered too.
+        try:
+            from weave_moe.mega import costmodel as use_cm, features as use_feat
+        except Exception:
+            use_cm, use_feat = cm, feat
+        rng = random.Random(7)
+        checked = 0
+        for path in sorted((REPO / "weave_moe" / "mega" / "profiles").glob("op__*.json")):
+            prof = use_cm.load_op_profile(path)
+            if not prof.variants:
+                continue
+            E, K = int(prof.model["E"]), int(prof.model["K"])
+            W = int(prof.model.get("ep", 4))
+            bms = tuple(prof.block_ms())
+            table = use_cm.pack_coeff_table(prof, bms)
+            for _ in range(12):
+                nt = rng.choice([1, 8, 64, 512, 2048])
+                vec = [0] * (E + 2 * W)
+                for _ in range(nt * K * W):
+                    vec[rng.randrange(E)] += 1
+                for j in range(W):
+                    vec[E + j] = rng.randrange(max(1, nt * K))
+                    vec[E + W + j] = rng.randrange(max(1, nt * K))
+                rows = use_feat.reduce_routing_vec(vec, E, W, bms)
+                feats = use_feat.rows_to_feature_dicts(rows, bms)
+                for def_bm, mg in ((None, None), (bms[0], 0.01), (bms[-1], None)):
+                    _, preds = use_cm.select_features(prof, feats, default_block_m=def_bm, min_gain=mg)
+                    _, name_m, _ = use_cm.select_matrix(prof, rows, bms,
+                                                        default_block_m=def_bm, min_gain=mg)
+                    idx_r, _, _ = use_cm.select_table_rows(table, rows,
+                                                           default_block_m=def_bm, min_gain=mg)
+                    idx_v, _, _ = use_cm.select_table_vec(table, vec, E, W,
+                                                          default_block_m=def_bm, min_gain=mg)
+                    names = (use_cm.chosen_prediction(preds).variant, name_m,
+                             table.names[idx_r], table.names[idx_v])
+                    self.assertEqual(len(set(names)), 1, (path.name, nt, def_bm, mg, names))
+                    checked += 1
+        self.assertGreaterEqual(checked, 500)
 
 
 if __name__ == "__main__":

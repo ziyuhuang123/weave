@@ -6,7 +6,7 @@ Designed for shared multi-GPU machines:
     i.e. <= 20 min) and releases ``--gpu-lock-cmd`` between every segment.
   - Persists atomic checkpoint state in ``<work_dir>/state.json`` after every segment so
     interrupted or timed-out runs resume cleanly without redoing finished segments.
-  - Enforces COMMON_RULES #6/#7/#12:
+  - Enforces the calibration/validation separation and the publication gates:
       * Strictly disjoint purely-synthetic calibration (rejects any ``natural`` point).
       * Pass/fail gates evaluated strictly on Holdout 9 (``S={2048,6144,12288} x zipf:{0.7,1.2,2.0}``):
         ``geomean_model_over_oracle <= 1.02``, ``max_regret <= 5%``,
@@ -46,9 +46,9 @@ HOLDOUT_ROUTINGS_CSV = ",".join(cc.HOLDOUT_ROUTINGS)
 REF_S_CSV = ",".join(str(s) for s in cc.REFERENCE_S)
 REF_ROUTINGS_CSV = ",".join(cc.REFERENCE_ROUTINGS)
 
-ALLOWED_SYNTHETIC_KINDS = frozenset({"grid", "comm", "concentrated", "hotrank", "imbalanced", "k_hot"})
+ALLOWED_SYNTHETIC_KINDS = frozenset({"grid", "comm", "concentrated", "hotrank", "imbalanced", "k_hot", "skew"})
 
-# Sanitization guard (COMMON_RULES #7): forbid internal SKU labels, host paths, usernames, IPs.
+# Sanitization guard for bundled profiles: forbid non-public SKU labels, host paths, usernames, IPs.
 _FORBIDDEN_BUNDLE_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("internal_sku", re.compile(r"\bL2\d[A-Za-z0-9_-]*\b", re.IGNORECASE)),
     ("unix_home_path", re.compile(r"(?:/home/[A-Za-z0-9._-]+/|/root/[A-Za-z0-9._-]+/)")),
@@ -56,10 +56,32 @@ _FORBIDDEN_BUNDLE_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("rfc1918_ip", re.compile(r"\b(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}\b")),
 )
 
-# Pass/fail gate thresholds on Holdout 9 (COMMON_RULES #6 / GOAL_SPRINT Section B).
+# Pass/fail gate thresholds on Holdout 9; see docs/TUNABLE_PARAMETERS.md for the published results.
 GATE_MAX_GEOMEAN = 1.02
 GATE_MAX_REGRET = 0.05
 GATE_MAX_VS_COMPILED_DEFAULT = 1.00
+
+
+BENCH_SCRIPT_RELPATH = ("tests", "bench_costmodel_e2e.py")
+
+
+def resolve_bench_script(root: Path) -> str:
+    """Locate the validation harness, which lives in the repo and not in the wheel.
+
+    ``MANIFEST.in`` prunes ``tests`` and ``setup.py`` packages only ``weave_moe*``, so an
+    installed copy has no ``tests/bench_costmodel_e2e.py``. Fail closed here, before any
+    GPU segment is planned, rather than letting the interpreter emit a bare
+    "can't open file" several minutes into a run.
+    """
+    script = root.joinpath(*BENCH_SCRIPT_RELPATH)
+    if script.is_file():
+        return str(script)
+    raise FileNotFoundError(
+        f"recalibrate validation needs {script}, which is not shipped in the installed "
+        f"package (tests/ is excluded from the wheel). Either run from a source checkout, "
+        f"or pass --repo-root pointing at one. To calibrate without validation, use "
+        f"--stages hwprobe,calibrate,report,bundle."
+    )
 
 
 def default_ep_for_family(family: str) -> int:
@@ -145,7 +167,7 @@ def point_kind_counts(op_doc: Dict[str, Any]) -> Dict[str, int]:
 
 
 def evaluate_holdout_gate(val_doc: Dict[str, Any]) -> Dict[str, Any]:
-    """Evaluate COMMON_RULES #6/#12 pass/fail gates on a Holdout 9 validation JSON."""
+    """Evaluate the publication pass/fail gates on a Holdout 9 validation JSON."""
     summary = dict(val_doc.get("summary") or {})
     gm = summary.get("geomean_model_over_oracle")
     mx = summary.get("max_regret")
@@ -154,12 +176,17 @@ def evaluate_holdout_gate(val_doc: Dict[str, Any]) -> Dict[str, Any]:
     reasons: List[str] = []
     if n_cells != 9:
         reasons.append(f"expected 9 holdout cells, got {n_cells}")
-    if gm is None or float(gm) > GATE_MAX_GEOMEAN:
-        reasons.append(f"geomean_model_over_oracle={gm} > {GATE_MAX_GEOMEAN}")
-    if mx is None or float(mx) > GATE_MAX_REGRET:
-        reasons.append(f"max_regret={mx} > {GATE_MAX_REGRET}")
-    if cd is None or float(cd) > GATE_MAX_VS_COMPILED_DEFAULT:
-        reasons.append(f"geomean_model_over_compiled_default={cd} > {GATE_MAX_VS_COMPILED_DEFAULT}")
+    def _gate(name: str, value: Any, limit: float) -> None:
+        # A missing metric still fails the gate, but it was not measured -- saying
+        # "None > 1.02" reads as a measured overshoot.
+        if value is None:
+            reasons.append(f"{name} is missing from the validation summary (not measured)")
+        elif float(value) > limit:
+            reasons.append(f"{name}={value} > {limit}")
+
+    _gate("geomean_model_over_oracle", gm, GATE_MAX_GEOMEAN)
+    _gate("max_regret", mx, GATE_MAX_REGRET)
+    _gate("geomean_model_over_compiled_default", cd, GATE_MAX_VS_COMPILED_DEFAULT)
     return {
         "pass": len(reasons) == 0,
         "reasons": reasons,
@@ -236,7 +263,8 @@ def build_plan(
             uses_gpu=True,
         ))
 
-    bench_script = str(root / "tests" / "bench_costmodel_e2e.py")
+    bench_script = (resolve_bench_script(root)
+                    if {"validate_holdout", "validate_ref"} & active_stages else "")
     for model in models:
         E, K, H, I = fp.resolve_model_preset(model)
         for mma in precisions:
@@ -684,7 +712,7 @@ def run_pipeline(
         if timed_out:
             status = "timeout"
         elif rc == 0 and seg.output_path.is_file():
-            # Enforce COMMON_RULES #12 immediately after calibration segment
+            # Reject any non-synthetic calibration point immediately after the segment
             if seg.stage == "calibrate":
                 op_doc = json.loads(seg.output_path.read_text(encoding="utf-8"))
                 kinds = point_kind_counts(op_doc)
@@ -767,7 +795,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-segment-s", type=int, default=MAX_ALLOWED_SEGMENT_S,
                     help=f"hard timeout cap per GPU segment in seconds (<= {MAX_ALLOWED_SEGMENT_S})")
     ap.add_argument("--gpu-lock-cmd", default="",
-                    help="lock wrapper prefix executed per GPU segment (e.g. 'flock /tmp/wv_gpu.lock')")
+                    help="lock wrapper prefix executed per GPU segment (e.g. 'flock /tmp/weave_gpu.lock')")
     ap.add_argument("--buffer-s", type=int, default=8192, help="calibration buffer S_global")
     ap.add_argument("--val-buffer-s", type=int, default=16384, help="validation buffer S_global")
     ap.add_argument("--rounds", type=int, default=3, help="timing rounds per point/cell")
@@ -777,6 +805,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--bundle-all", action="store_true",
                     help="bundle all calibrated profiles even if holdout gate failed")
     ap.add_argument("--dry-run", action="store_true", help="print planned segments without running GPUs")
+    ap.add_argument("--repo-root", default=None,
+                    help="source checkout holding tests/bench_costmodel_e2e.py; required for "
+                         "the validation stages when running from an installed wheel")
     args = ap.parse_args(argv)
 
     if args.family:
@@ -791,20 +822,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     models = resolve_model_list(args.models)
     precisions = resolve_precision_list(args.precisions, hw.family or "blackwell")
     stage_list = [s.strip() for s in args.stages.split(",") if s.strip()] if args.stages else None
-    plan = build_plan(
-        hw=hw,
-        models=models,
-        precisions=precisions,
-        work_dir=Path(args.work_dir),
-        bundle_dir=Path(args.bundle_dir),
-        hw_profile_override=Path(args.hw_profile) if args.hw_profile else None,
-        include_ref=bool(args.include_ref),
-        calib_buffer_s=int(args.buffer_s),
-        val_buffer_s=int(args.val_buffer_s),
-        rounds=int(args.rounds),
-        seed=int(args.seed),
-        stages=stage_list,
-    )
+    try:
+        plan = build_plan(
+            hw=hw,
+            models=models,
+            precisions=precisions,
+            work_dir=Path(args.work_dir),
+            bundle_dir=Path(args.bundle_dir),
+            hw_profile_override=Path(args.hw_profile) if args.hw_profile else None,
+            include_ref=bool(args.include_ref),
+            calib_buffer_s=int(args.buffer_s),
+            val_buffer_s=int(args.val_buffer_s),
+            rounds=int(args.rounds),
+            seed=int(args.seed),
+            stages=stage_list,
+            repo_root=Path(args.repo_root).resolve() if args.repo_root else None,
+        )
+    except FileNotFoundError as exc:
+        print(f"weave-moe recalibrate: {exc}", file=sys.stderr)
+        return 2
     run_report = stage_list is None or "report" in stage_list
     run_bundle = stage_list is None or "bundle" in stage_list
     res = run_pipeline(
@@ -817,6 +853,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_report=run_report,
         run_bundle=run_bundle,
         bundle_only_passing=not args.bundle_all,
+        repo_root=Path(args.repo_root).resolve() if args.repo_root else None,
     )
     print(json.dumps(res, indent=2))
     if not args.dry_run and res.get("failed"):

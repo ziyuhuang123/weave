@@ -1,8 +1,8 @@
 """The imported upstream v2 snapshot must stay self-contained and attributed.
 
-GOAL_UPSTREAM step 1 (fp4xfp4): upstream DeepGEMM 09e7d8e has no NVFP4 MegaMoE
-(its sm100_fp8_fp4_mega_moe_inference.cuh never mentions nvfp4), so the v2 base is
-SGLang's bundled DeepGEMM, whose unified kernel does handle nvfp4xnvfp4.
+GOAL_ABSORB (fp4xfp4): the v2 base is `sgl-project/DeepGEMM` branch `dev`
+(commit 6b10678), whose unified kernel handles nvfp4xnvfp4.  Official DeepGEMM
+09e7d8e has no NVFP4 MegaMoE, so it cannot be the fp4xfp4 base.
 """
 import re
 import pathlib
@@ -23,8 +23,8 @@ class UpstreamV2Snapshot(unittest.TestCase):
             head = p.read_text(encoding="utf-8")[:1200]
             self.assertIn("Verbatim upstream snapshot", head, str(p))
             self.assertIn("MIT", head, str(p))
-            self.assertIn("09e7d8e", head, str(p))
-            self.assertIn("sgl_deep_gemm", head, str(p))
+            self.assertIn("6b10678", head, str(p))
+            self.assertIn("sgl-project/DeepGEMM dev", head, str(p))
 
     def test_no_dangling_or_unrewritten_includes(self):
         for p in sorted(V2.rglob("*.cuh")):
@@ -38,7 +38,10 @@ class UpstreamV2Snapshot(unittest.TestCase):
                     self.assertFalse(h.startswith("deep_gemm/"), f"{p.name}: unrewritten {h}")
 
     def test_external_dependencies_are_already_shipped(self):
-        allowed = {"cstddef", "cstdint", "cuda", "cuda_bf16.h", "cuda_fp8.h", "cute", "cutlass", "utility"}
+        # `cuda.h` is the driver API header (dev's MegaMoE buffer queries VMM granularity);
+        # it ships with the CUDA toolkit, like the runtime headers below.
+        allowed = {"cstddef", "cstdint", "cuda", "cuda.h", "cuda_bf16.h", "cuda_fp8.h",
+                   "cute", "cutlass", "utility"}
         for p in sorted(V2.rglob("*.cuh")):
             for m in INCLUDE_RE.finditer(p.read_text(encoding="utf-8")):
                 h = m.group(1)
@@ -55,7 +58,7 @@ class UpstreamV2Snapshot(unittest.TestCase):
         self.skipTest("cutlass submodule not initialized and no wheel include/ in this checkout")
 
     def test_nvfp4_mode_is_present(self):
-        kernel = V2 / "impls" / "sm100_fp8_fp4_mega_moe.cuh"
+        kernel = V2 / "impls" / "sm100_fp8_fp4_mega_moe_inference.cuh"
         self.assertTrue(kernel.is_file())
         self.assertIn("nvfp4", kernel.read_text(encoding="utf-8").lower())
 
@@ -183,25 +186,16 @@ class UpstreamV2Snapshot(unittest.TestCase):
             buf_v2 = mega.SymmBuffer(group, 4, 1920, 2, 512, 256, mma_type="fp8xfp4")
             self.assertEqual(buf_v2.kernel_base, "v2")
 
-            # Explicit config={'WEAVE_KERNEL_BASE': 'v1'} -> v1, forwarded to _C even when launch config=None
-            buf_v1 = mega.SymmBuffer(group, 4, 1920, 2, 512, 256, mma_type="fp8xfp4",
-                                     config={"WEAVE_KERNEL_BASE": "v1"})
-            self.assertEqual(buf_v1.kernel_base, "v1")
-            self.assertNotEqual(buf_v2._layout_fingerprint, buf_v1._layout_fingerprint)
-            self.assertEqual(
-                fake_C.get_token_alignment_for_mega_moe.call_args.kwargs["config"].mapping.get("WEAVE_KERNEL_BASE"),
-                "v1",
-            )
-            self.assertEqual(
-                fake_C.get_symm_buffer_size_for_mega_moe.call_args.kwargs["config"].mapping.get("WEAVE_KERNEL_BASE"),
-                "v1",
-            )
-
-            mega.fp8_fp4_mega_moe(_FakeTensor((16, 512)), (None, None), (None, None), buf_v1)
-            self.assertEqual(
-                fake_C.fp8_fp4_mega_moe.call_args.kwargs["config"].mapping.get("WEAVE_KERNEL_BASE"),
-                "v1",
-            )
+            # fp8xfp4 v1 was pruned: the request must fail closed with a message
+            # that names the knob and the surviving bases, not reach _C.
+            for spelling in ("v1", "1", "legacy"):
+                with self.assertRaises(ValueError) as ctx:
+                    mega.SymmBuffer(group, 4, 1920, 2, 512, 256, mma_type="fp8xfp4",
+                                    config={"WEAVE_KERNEL_BASE": spelling})
+                msg = str(ctx.exception)
+                self.assertIn("WEAVE_KERNEL_BASE=v1", msg)
+                self.assertIn("fp8xfp4", msg)
+                self.assertIn("v2", msg)
 
             # Passing WeaveConfig without WEAVE_KERNEL_BASE preserves buffer's kernel_base
             mega.fp8_fp4_mega_moe(_FakeTensor((16, 512)), (None, None), (None, None), buf_v2,
@@ -220,13 +214,13 @@ class UpstreamV2Snapshot(unittest.TestCase):
 
 
 class UpstreamV2HostSnapshot(unittest.TestCase):
-    """GOAL_SPRINT A1: the host closure must be the same upstream commit as the device one."""
+    """Snapshot contract A1: the host closure must be the same upstream commit as the device one."""
 
     HOST = REPO / "csrc" / "v2"
     SHIMS = {"runtime/runtime.hpp", "runtime/jit.hpp", "utils/exception.hpp", "utils/compatibility.hpp"}
     # hand-written weave-side adaptations, attributed but not byte-identical upstream
     GLUE = {"runtime/driver_compat.hpp", "apis/pybind_glue.hpp"}
-    WEAVE_ONLY = {"register.hpp"}
+    WEAVE_ONLY = {"register.hpp", "apis/weave_v2_knobs.hpp"}
 
     def _verbatim_files(self):
         for p in sorted(self.HOST.rglob("*.hpp")):
@@ -247,7 +241,7 @@ class UpstreamV2HostSnapshot(unittest.TestCase):
             head = p.read_text(encoding="utf-8")[:1600]
             self.assertIn("Verbatim upstream", head, rel)
             self.assertIn("MIT", head, rel)
-            self.assertIn("a40e4ac", head, rel)
+            self.assertIn("6b10678", head, rel)
 
     def test_device_includes_all_point_into_the_snapshot(self):
         for rel, p in self._verbatim_files():
@@ -267,7 +261,7 @@ class UpstreamV2HostSnapshot(unittest.TestCase):
                                 f"{rel}: unisolated `{m.group(0)}`")
 
     def test_jit_source_keeps_the_device_namespace_and_a_v2_kernel_name(self):
-        impl = (self.HOST / "jit_kernels" / "impls" / "sm100_fp8_fp4_mega_moe.hpp").read_text(encoding="utf-8")
+        impl = (self.HOST / "jit_kernels" / "impls" / "sm100_fp8_fp4_mega_moe_inference.hpp").read_text(encoding="utf-8")
         # the generated device TU really is in `deep_gemm`, so this must NOT be rewritten
         self.assertIn("using namespace deep_gemm;", impl)
         self.assertNotIn("using namespace deep_gemm::v2;", impl)
@@ -412,11 +406,11 @@ class UnifiedV2EntryTests(unittest.TestCase):
             self.assertIsInstance(b_bf16, mega.SymmBuffer)
             self.assertEqual(b_bf16.kernel_base, "v1")
 
-            # Fallback v1 / legacy: both fp8xfp4 and fp4xfp4 use SymmBuffer(v1)
-            b_fp8_v1 = mega.create_sm100_symm_buffer(
-                group, 4, 1920, 2, 512, 256, canonical_precision="fp8xfp4", kernel_base="v1")
-            self.assertIsInstance(b_fp8_v1, mega.SymmBuffer)
-            self.assertEqual(b_fp8_v1.kernel_base, "v1")
+            # fp8xfp4 v1 was pruned; fp4xfp4 keeps its SymmBuffer(v1) fallback.
+            with self.assertRaises(ValueError) as ctx:
+                mega.create_sm100_symm_buffer(
+                    group, 4, 1920, 2, 512, 256, canonical_precision="fp8xfp4", kernel_base="v1")
+            self.assertIn("WEAVE_KERNEL_BASE=v1", str(ctx.exception))
 
             b_fp4_v1 = mega.create_sm100_symm_buffer(
                 group, 4, 1920, 2, 512, 256, canonical_precision="fp4xfp4", kernel_base="legacy")
@@ -440,9 +434,13 @@ class UnifiedV2EntryTests(unittest.TestCase):
                 mega.weave_mega_moe(y, w_pair, w_pair, wrapped_fp4, mma_type="nvfp4", a2_scales=a2)
                 self.assertEqual(fake_v2_c.fp8_fp4_mega_moe.call_count, 1)
                 args_passed = fake_v2_c.fp8_fp4_mega_moe.call_args.args
+                # dev (6b10678) inserted recipe_a/recipe_b after recipe, shifting every
+                # later positional slot by two.
                 self.assertEqual(args_passed[11], (1, 1, 16))
-                self.assertEqual(args_passed[12], "nvfp4xnvfp4")
-                self.assertIs(args_passed[24], a2)
+                self.assertIsNone(args_passed[12])
+                self.assertIsNone(args_passed[13])
+                self.assertEqual(args_passed[14], "nvfp4xnvfp4")
+                self.assertIs(args_passed[26], a2)
 
                 # Reject precision conflict, x_bf16, and routed_scaling_factor != 1.0
                 with self.assertRaises(ValueError):

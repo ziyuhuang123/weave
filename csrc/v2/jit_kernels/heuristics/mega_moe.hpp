@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Verbatim upstream host snapshot -- DO NOT EDIT THE BODY.
-// Source: sgl-project/DeepGEMM release/v0.2.9 (sgl_deep_gemm 0.2.9), csrc/jit_kernels/heuristics/mega_moe.hpp
-// Upstream commit a40e4ac70513077d09d2b67f685ec4cef1d868e5, MIT License.
+// Source: sgl-project/DeepGEMM dev, csrc/jit_kernels/heuristics/mega_moe.hpp
+// Upstream commit 6b106787ad0fb9463a1e524083ccbf65169ea929, MIT License.
 // Copied by tools/import_upstream_v2_host.py; the only changes are the include root
 // (<deep_gemm/...> -> <deep_gemm/v2/...>), the enclosing namespace
 // (deep_gemm -> deep_gemm::v2) and the `_v2` JIT kernel name, so this host code drives
@@ -21,7 +21,7 @@
 #include <unordered_set>
 #include <utility>
 
-#include <deep_gemm/v2/layout/mega_moe.cuh>
+#include <deep_gemm/v2/layout/mega_moe_inference.cuh>
 #include <deep_gemm/v2/common/types.cuh>
 #include <deep_jit/utils/env.hpp>
 
@@ -31,6 +31,16 @@
 #include "sm100.hpp"
 
 namespace deep_gemm::v2 {
+
+static std::string to_mainloop_name(const MegaMoEMainloop& mainloop) {
+    switch (mainloop) {
+        case MegaMoEMainloop::Default:          return "MegaMoEMainloop::Default";
+        case MegaMoEMainloop::SM107PackedK64:   return "MegaMoEMainloop::SM107PackedK64";
+        case MegaMoEMainloop::SM103UltraK96:    return "MegaMoEMainloop::SM103UltraK96";
+        case MegaMoEMainloop::SM107K128:        return "MegaMoEMainloop::SM107K128";
+    }
+    DG_HOST_UNREACHABLE("Unknown mainloop");
+}
 
 struct MegaMoEConfig {
     // Block tiling
@@ -58,9 +68,11 @@ struct MegaMoEConfig {
 
     // Dispatch pull config
     int num_bytes_per_pull;
+    int num_pull_tokens;
 
-    // SM107 K=64 `kind::mxf8f6f4` MMAs on packed FP4 weights, and the SIMT dispatch pull
-    bool use_sm107_k64, use_simt_pull;
+    // MMA mainloop and dispatch pull (`get_mega_moe_arch_policy`)
+    MegaMoEMainloop mainloop;
+    bool use_simt_pull;
 
     friend std::ostream& operator << (std::ostream& os, const MegaMoEConfig& config) {
         os << "MegaMoEConfig("
@@ -76,20 +88,64 @@ struct MegaMoEConfig {
            << ", num_dispatch_threads=" << config.num_dispatch_threads
            << ", num_non_epilogue_threads=" << config.num_non_epilogue_threads
            << ", num_epilogue_threads=" << config.num_epilogue_threads
-           << ", num_bytes_per_pull=" << config.num_bytes_per_pull
-           << ", use_sm107_k64=" << config.use_sm107_k64 << ", use_simt_pull=" << config.use_simt_pull << ")";
+           << ", num_bytes_per_pull=" << config.num_bytes_per_pull << ", num_pull_tokens=" << config.num_pull_tokens
+           << ", mainloop=" << to_mainloop_name(config.mainloop)
+           << ", use_simt_pull=" << config.use_simt_pull << ")";
         return os;
     }
 };
 
-// NOTES: oversized shared memory shrinks L1 to 8 KiB, which cannot hold the SIMT dispatch pull's in-flight remote
-// loads (5 KB per dispatch warp at hidden 5120): the SIMT pull keeps the normal budget
-static int get_smem_capacity_for_mega_moe(const int& block_m, const bool& use_simt_pull) {
+// Architecture-specific MegaMoE policy (SM100 / SM103 / SM107)
+// What the arch picks once the tile is known: the MMA mainloop, its store tiles, the dispatch pull, and the SMEM budget that
+// pull allows. `can_simt_pull` says whether the token layout supports the SIMT pull; `DG_MEGA_MOE_SIMT_PULL=0/1` overrides the
+// arch default, and `DG_MEGA_MOE_SM107_K64=0`, `DG_MEGA_MOE_SM107_K128=0` and `DG_MEGA_MOE_SM103_K96=0` disable the arch mainloops.
+struct MegaMoEArchPolicy {
+    MegaMoEMainloop mainloop;
+    int store_block_m_l1, store_block_m_l2;
+    bool use_simt_pull;
+    int smem_capacity;
+};
+
+static MegaMoEArchPolicy get_mega_moe_arch_policy(
+    const SM10xArch& arch, const MmaKind& mma_kind, const bool& fp4_weights,
+    const int& block_m, const int& block_k, const int& gran_k,
+    const int& store_block_m_l1, const int& store_block_m_l2,
+    const bool& has_tile_override, const bool& can_simt_pull) {
+    const auto use = [&](const MegaMoEMainloop& mainloop, const char* disable_env) {
+        return is_mega_moe_mainloop_valid(mainloop, arch, mma_kind, fp4_weights, block_m, block_k, gran_k) and
+               deep_jit::get_env<int>(disable_env, 1) != 0;
+    };
+    const int simt_pull_env = deep_jit::get_env<int>("DG_MEGA_MOE_SIMT_PULL", -1);
+    const auto simt_pull = [&](const bool& by_default) {
+        return can_simt_pull and (simt_pull_env >= 0 ? simt_pull_env != 0 : by_default);
+    };
+    switch (arch) {
+        case SM10xArch::SM107: {
+            const auto mainloop = use(MegaMoEMainloop::SM107PackedK64, "DG_MEGA_MOE_SM107_K64") ? MegaMoEMainloop::SM107PackedK64 :
+                                  use(MegaMoEMainloop::SM107K128, "DG_MEGA_MOE_SM107_K128") ? MegaMoEMainloop::SM107K128 :
+                                  MegaMoEMainloop::Default;
+            // Packed FP4 weight stages fit the normal SMEM budget and take the SIMT pull. The TMA pull gets oversized SMEM,
+            // which shrinks L1 to 8 KiB: too small for the SIMT pull's in-flight remote loads (5 KB per warp at hidden 5120)
+            const bool use_simt_pull = simt_pull(uses_packed_fp4_weights(mainloop) or mma_kind != MmaKind::MXFP8FP4);
+            int smem_capacity = SM100ArchSpec::smem_capacity;
 #if CUDA_VERSION >= 13040
-    if (SM107ArchSpec::is_current() and block_m != 240 and not use_simt_pull)
-        return SM107ArchSpec::oversized_smem_capacity;
+            if (not use_simt_pull and block_m != 240)
+                smem_capacity = SM107ArchSpec::oversized_smem_capacity;
 #endif
-    return SM100ArchSpec::smem_capacity;
+            return {mainloop, store_block_m_l1, store_block_m_l2, use_simt_pull, smem_capacity};
+        }
+        case SM10xArch::SM103: {
+            const bool use_k96 = use(MegaMoEMainloop::SM103UltraK96, "DG_MEGA_MOE_SM103_K96");
+            // Smaller store tiles at BM 192 fit the 6 stages of two K=96 groups (not with a `DG_MEGA_MOE_TILES` override)
+            const bool small_stores = use_k96 and block_m == 192 and not has_tile_override;
+            return {use_k96 ? MegaMoEMainloop::SM103UltraK96 : MegaMoEMainloop::Default,
+                    small_stores ? 32 : store_block_m_l1, small_stores ? 8 : store_block_m_l2,
+                    simt_pull(mma_kind == MmaKind::NVFP4 and block_m <= 128), SM100ArchSpec::smem_capacity};
+        }
+        case SM10xArch::SM100:
+            return {MegaMoEMainloop::Default, store_block_m_l1, store_block_m_l2, simt_pull(false), SM100ArchSpec::smem_capacity};
+    }
+    DG_HOST_UNREACHABLE("Unknown SM10x arch");
 }
 
 static std::optional<int> get_smem_mode_for_mega_moe(const int& smem_size) {
@@ -143,8 +199,13 @@ static MegaMoEActivation parse_activation(const std::string& activation_str) {
         return MegaMoEActivation::SwiGLU;
     if (activation_str == "swigluoai")
         return MegaMoEActivation::SwiGLUOAI;
-    DG_HOST_ASSERT(activation_str == "situ");
-    return MegaMoEActivation::SiTU;
+    if (activation_str == "situ")
+        return MegaMoEActivation::SiTU;
+    if (activation_str == "powlu_3p5")
+        return MegaMoEActivation::PowLU3p5;
+    if (activation_str == "relu2")
+        return MegaMoEActivation::ReLU2;
+    DG_HOST_UNREACHABLE("Unsupported MegaMoE activation: `" + activation_str + "`");
 }
 
 static std::string to_activation_name(const MegaMoEActivation& activation) {
@@ -152,6 +213,8 @@ static std::string to_activation_name(const MegaMoEActivation& activation) {
         case MegaMoEActivation::SwiGLU:     return "MegaMoEActivation::SwiGLU";
         case MegaMoEActivation::SwiGLUOAI:  return "MegaMoEActivation::SwiGLUOAI";
         case MegaMoEActivation::SiTU:       return "MegaMoEActivation::SiTU";
+        case MegaMoEActivation::PowLU3p5:   return "MegaMoEActivation::PowLU3p5";
+        case MegaMoEActivation::ReLU2:      return "MegaMoEActivation::ReLU2";
     }
     DG_HOST_UNREACHABLE("Unknown activation");
 }
@@ -203,13 +266,17 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     const float num_total_tokens = global_num_tokens.has_value() ?
         static_cast<float>(*global_num_tokens) : static_cast<float>(num_tokens) * num_ranks;
 
-    // Expected tokens per expert, plus a one-sigma routing margin for the tile choice
+    // Expected tokens per expert, plus a routing dispersion margin for the tile choice:
+    // multi-block prefill loads exhibit super-Poisson expert skew across prompts, where a 3-sigma
+    // margin avoids spilling hot experts into an extra M block (and reloading their weight tiles).
     const float num_expected_tokens = num_total_tokens * num_topk / num_experts;
-    const float num_covered_tokens = num_expected_tokens + std::sqrt(num_expected_tokens);
+    const float sigma_mult = num_expected_tokens >= 240.0f ? 3.0f : 1.0f;
+    const float num_covered_tokens = num_expected_tokens + sigma_mult * std::sqrt(num_expected_tokens);
 
     // Every M block costs roughly 128 extra rows (its tasks reload the weight tiles), so use the fewest blocks
-    // per expert and the smallest tile covering them: one block up to 192 rows, then blocks of up to 240 rows.
-    // A single 240-row block per expert only pays off with many local experts (about 14 or more blocks per rank).
+    // per expert and the smallest tile covering them: one block up to 192 rows, then blocks of up to 240 rows
+    // (NVFP4 caps them at 192 rows). A single 240-row block per expert only pays off with many local experts
+    // (about 14 or more blocks per rank).
     // Decode-sized loads use 64 rows: real routing concentrates on a few hot experts, which smaller tiles split
     // into several M blocks. At most 2 expected tokens keep 16, where 64 rows lose under any routing.
     int block_m = num_expected_tokens <= 2 ? 16 : 64;
@@ -222,6 +289,10 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
             if (num_blocks * candidate >= num_covered_tokens)
                 break;
         }
+        // NVFP4: 192-row tiles measured faster than 240-row tiles at uniform and skewed routing,
+        // including loads where they need more M blocks
+        if (mma_kind == MmaKind::NVFP4)
+            block_m = std::min(block_m, 192);
     }
 
     // Must divide `WG_BLOCK_M` (= block_m / 2), which pins each arm: 240 -> 120 and
@@ -233,15 +304,21 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     int block_k = 128 * 8 / get_element_bits(mma_kind);
     int cluster_size = 2, num_epilogue_warpgroups = 2;
 
-    // Offline tuning hook: "cluster,block_m,store_block_m,block_k,epilogue_warpgroups",
-    // `block_k` in the pre-scaling 8-bit units above; `store_block_m` sets both L1 and L2.
+    // Offline tuning hook: "cluster,block_m,store_block_m,block_k,epilogue_warpgroups" (5 ints, sets both L1 and L2)
+    // or "cluster,block_m,store_block_m_l1,store_block_m_l2,block_k,epilogue_warpgroups" (6 ints);
+    // `block_k` is in the pre-scaling 8-bit units above.
     if (const auto override_str = deep_jit::get_env<std::string>("DG_MEGA_MOE_TILES"); not override_str.empty()) {
-        int v[5];
-        const int n = std::sscanf(override_str.c_str(), "%d,%d,%d,%d,%d",
-                                  v + 0, v + 1, v + 2, v + 3, v + 4);
-        DG_HOST_ASSERT(n == 5 and "DG_MEGA_MOE_TILES needs 5 comma-separated ints");
-        cluster_size = v[0], block_m = v[1], store_block_m_l1 = store_block_m_l2 = v[2];
-        block_k = v[3] * 8 / get_element_bits(mma_kind), num_epilogue_warpgroups = v[4];
+        int v[6];
+        const int n = std::sscanf(override_str.c_str(), "%d,%d,%d,%d,%d,%d",
+                                  v + 0, v + 1, v + 2, v + 3, v + 4, v + 5);
+        DG_HOST_ASSERT((n == 5 or n == 6) and "DG_MEGA_MOE_TILES needs 5 or 6 comma-separated ints");
+        if (n == 5) {
+            cluster_size = v[0], block_m = v[1], store_block_m_l1 = store_block_m_l2 = v[2];
+            block_k = v[3] * 8 / get_element_bits(mma_kind), num_epilogue_warpgroups = v[4];
+        } else {
+            cluster_size = v[0], block_m = v[1], store_block_m_l1 = v[2], store_block_m_l2 = v[3];
+            block_k = v[4] * 8 / get_element_bits(mma_kind), num_epilogue_warpgroups = v[5];
+        }
     }
 
     // Check whether our `block_m` lies in `kCandidateBlockM`
@@ -261,7 +338,9 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int& sf_block_m, const int& sf_block_n, const int& gran_k,
     const int& num_dispatch_warps, const int& num_epilogue_warps,
     const MmaKind& mma_kind,
-    const bool& use_sm107_k64 = false, const bool& use_simt_pull = false) {
+    const bool& use_packed_fp4_k64 = false, const bool& use_simt_pull = false,
+    const int& num_pull_tokens = 1, int* capped_pull_tokens = nullptr,
+    const int& min_stages = 2, const bool& is_gated = true) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
@@ -270,18 +349,10 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     // Always multicast on A
     const int load_block_m = block_m / 2;
 
-    // Dispatch region
-    const int smem_expert_count_size = align(
-        num_experts * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
-    // NOTES: the SIMT pull goes through registers, and the kernel keeps 16 bytes per warp
-    const int smem_send_buffers_size = align(use_simt_pull ? 16 * num_dispatch_warps :
-        static_cast<int>(layout::Buffer(layout::Data(num_bytes_per_pull), num_dispatch_warps, 1).get_num_bytes()),
-        kSmemAlignment);
-    const int smem_dispatch_size = smem_expert_count_size + smem_send_buffers_size;
-
     // C/D output region: max of L1 output staging and L2 BF16 staging.
     const auto num_epilogue_warpgroups = num_epilogue_warps / 4;
-    const int smem_cd_l1 = num_epilogue_warpgroups * store_block_m_l1 * (block_n / 2) * kNumTMAStoreStages * elem_bits / 8;
+    const int l1_out_block_n = is_gated ? (block_n / 2) : block_n;
+    const int smem_cd_l1 = num_epilogue_warpgroups * store_block_m_l1 * l1_out_block_n * kNumTMAStoreStages * elem_bits / 8;
     const int smem_cd_l2 = num_epilogue_warpgroups * store_block_m_l2 * block_n * static_cast<int>(sizeof(nv_bfloat16));
     const int smem_cd = align(std::max(smem_cd_l1, smem_cd_l2), kSmemAlignment);
 
@@ -296,30 +367,60 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     // Amax warp-pair reduction buffer for SwiGLU's cross-warp amax exchange.
     const int smem_amax_reduction = is_mma_with_sf(mma_kind) ?
         store_block_m_l1 * num_epilogue_warps * static_cast<int>(sizeof(float)) : 0;
+    // Blockwise-128 merges the L2-activation amax across both CTAs of the cluster.
+    const bool l2_amax_128 = mma_kind == MmaKind::MXFP8FP4 and gran_k == 128;
+    const int smem_amax_exchange = l2_amax_128 ?
+        align(num_epilogue_warpgroups * ((2 * (store_block_m_l1 / 8) * 4) * 16 + 2 * 8), kSmemAlignment) : 0;
 
     // Tensor memory pointer
     const int smem_tmem_ptr = 4;
 
-    const int smem_sf_inv_lut = mma_kind == MmaKind::NVFP4 ?
-        256 * static_cast<int>(sizeof(float)) : 0;
+    const int smem_sf_inv_lut = math::use_nvfp4_sf_inv_lut(mma_kind == MmaKind::NVFP4, block_m) ?
+        static_cast<int>(math::kNumNVFP4SFInvLutEntries * sizeof(float)) : 0;
 
-    // SF is aligned to UTCCP 128-element granularity
-    const int smem_sfa_per_stage = is_mma_with_sf(mma_kind) ? sf_block_m * (block_k / gran_k) : 0;
-    const int smem_sfb_per_stage = is_mma_with_sf(mma_kind) ? sf_block_n * (block_k / gran_k) : 0;
+    // One SF word packs 4 UE8M0 bytes, so a stage holds `ceil(block_k / (gran_k * 4))` words per row
+    const int smem_sfa_per_stage = is_mma_with_sf(mma_kind) ?
+        sf_block_m * ceil_div(block_k, gran_k * 4) * 4 : 0;
+    const int smem_sfb_per_stage = is_mma_with_sf(mma_kind) ?
+        sf_block_n * ceil_div(block_k, gran_k * 4) * 4 : 0;
 
     // Per-stage: A tile + B tile + optional SF tiles + full/empty barriers.
     // NOTES: for `MXFP8FP4` the FP4 weights are unpacked into 8-bit containers in smem,
     // so A and B always share the same per-element footprint, except with SM107's K=64 MMA, which reads them packed
     const int smem_a_size_per_stage = load_block_m * block_k * elem_bits / 8;
-    const int smem_b_size_per_stage = block_n * block_k * (use_sm107_k64 ? 4 : elem_bits) / 8;
+    const int smem_b_size_per_stage = block_n * block_k * (use_packed_fp4_k64 ? 4 : elem_bits) / 8;
     DG_HOST_ASSERT(smem_a_size_per_stage % kSmemAlignment == 0);
     DG_HOST_ASSERT(smem_b_size_per_stage % kSmemAlignment == 0);
     const int smem_stage_barriers = 2 * 8;
     const int smem_size_per_stage = smem_a_size_per_stage + smem_b_size_per_stage + smem_sfa_per_stage + smem_sfb_per_stage + smem_stage_barriers;
 
-    // Fixed total
-    const int smem_fixed = smem_dispatch_size + smem_cd + smem_amax_reduction + smem_barriers +
+    // Non-dispatch fixed region
+    const int smem_non_dispatch_fixed = smem_cd + smem_amax_reduction + smem_amax_exchange + smem_barriers +
         smem_task_info + smem_tmem_ptr + smem_sf_inv_lut;
+
+    // Cap `num_pull_tokens` to the largest batch that still leaves at least `min_stages` pipeline stages
+    int eff_pull_tokens = num_pull_tokens;
+    if (not use_simt_pull and eff_pull_tokens > 1) {
+        const int max_dispatch_bytes = smem_capacity - smem_non_dispatch_fixed - min_stages * smem_size_per_stage;
+        const int max_send_bytes = (std::max(0, max_dispatch_bytes) / kSmemAlignment) * kSmemAlignment;
+        const int per_token_send_bytes = static_cast<int>(
+            layout::Buffer(layout::Data(num_bytes_per_pull), num_dispatch_warps, 1).get_num_bytes());
+        eff_pull_tokens = std::clamp(eff_pull_tokens, 1, std::max(1, max_send_bytes / per_token_send_bytes));
+    }
+    if (capped_pull_tokens != nullptr)
+        *capped_pull_tokens = eff_pull_tokens;
+
+    // Dispatch region (`expert_token_count` and `dispatch_send_buffer` have disjoint lifetimes and share a union)
+    const int smem_expert_count_size = align(
+        num_experts * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
+    // NOTES: the SIMT pull goes through registers, and the kernel keeps 16 bytes per warp
+    const int smem_send_buffers_size = align(use_simt_pull ? 16 * num_dispatch_warps :
+        static_cast<int>(layout::Buffer(layout::Data(num_bytes_per_pull), num_dispatch_warps, eff_pull_tokens).get_num_bytes()),
+        kSmemAlignment);
+    const int smem_dispatch_size = std::max(smem_expert_count_size, smem_send_buffers_size);
+
+    // Fixed total
+    const int smem_fixed = smem_dispatch_size + smem_non_dispatch_fixed;
 
     // Select maximum number of stages
     const int num_stages = (smem_capacity - smem_fixed) / smem_size_per_stage;
@@ -336,10 +437,12 @@ static MegaMoEConfig get_mega_moe_config(
     const int& num_sf_ring_tokens,
     const MmaKind& mma_kind,
     const std::optional<int64_t>& global_num_tokens,
-    const bool& fp4_weights = false) {
+    const bool& fp4_weights = false,
+    const int& gran_k = 32,
+    const bool& has_shared = false, const bool& is_gated = true) {
 
     // Block config
-    const auto [cluster_size, block_m, store_block_m_l1, store_block_m_l2, block_k, num_epilogue_threads] =
+    auto [cluster_size, block_m, store_block_m_l1, store_block_m_l2, block_k, num_epilogue_threads] =
         get_block_config_for_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
                                       mma_kind, global_num_tokens);
     DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
@@ -352,7 +455,6 @@ static MegaMoEConfig get_mega_moe_config(
     // NVFP4 keeps FP4 packed, so a 128B swizzle atom covers twice as many elements
     const int swizzle_acts_mode = 128;
     const int swizzle_weights_mode = 128;
-    const int gran_k = is_mma_with_sf(mma_kind) ? get_sf_gran_k(mma_kind) : 32;
 
     // Thread layout
     const int num_dispatch_threads = 128;
@@ -367,26 +469,45 @@ static MegaMoEConfig get_mega_moe_config(
         num_bytes_per_pull /= 2;
     }
 
-    // SM107 (CC 10.7) has a K=64 `kind::mxf8f6f4` MMA, which reads FP4 operands packed: FP8 x FP4 then loads its
-    // routed weights packed and splits the FP8 shared expert's K blocks. `DG_MEGA_MOE_SM107_K64=0` disables it
-    const bool use_sm107_k64 = fp4_weights and mma_kind == MmaKind::MXFP8FP4 and block_k == 128 and gran_k == 32 and
-        SM107ArchSpec::is_current() and deep_jit::get_env<int>("DG_MEGA_MOE_SM107_K64", 1) != 0;
-    // The SIMT dispatch pull loads each token with one remote round trip instead of chunked TMA copies through the
-    // SMEM send buffers. It needs the normal SMEM budget, so it is on by default on CC 10.7 only with packed FP4
-    // weight stages: FP4 activations, or FP8 x FP4 with the K=64 MMA. `DG_MEGA_MOE_SIMT_PULL=0/1` forces it
-    const int simt_pull_env = deep_jit::get_env<int>("DG_MEGA_MOE_SIMT_PULL", -1);
-    const bool packed_weight_stages = use_sm107_k64 or mma_kind != MmaKind::MXFP8FP4;
-    const bool use_simt_pull = is_mma_with_sf(mma_kind) and num_token_bytes % 512 == 0 and
-        (simt_pull_env >= 0 ? simt_pull_env != 0 : SM107ArchSpec::is_current() and packed_weight_stages);
+    const auto sm10x_arch = get_sm10x_arch();
+    const bool has_tile_override = not deep_jit::get_env<std::string>("DG_MEGA_MOE_TILES").empty();
+    auto policy = get_mega_moe_arch_policy(
+        sm10x_arch, mma_kind, fp4_weights, block_m, block_k, gran_k,
+        store_block_m_l1, store_block_m_l2, has_tile_override,
+        is_mma_with_sf(mma_kind) and num_token_bytes % 512 == 0);
+
+    // Opt-in: whole tokens of one pull chunk batch into one TMA transaction (not the SIMT pull, nor the one-shot full-pool pull).
+    // A batch must not wait on its own unpublished tokens, so require the ring to cover the full pool.
+    const bool ring_covers_full_pool =
+        num_ring_tokens >= layout::get_num_max_pool_tokens(num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
+    const bool is_full_pool_pull = not has_shared and num_token_bytes == num_bytes_per_pull and intermediate_hidden / block_k <= 32 and
+        ring_covers_full_pool;
+    int num_pull_tokens = 1;
+    if (mma_kind != MmaKind::BF16 and not policy.use_simt_pull and not is_full_pool_pull and ring_covers_full_pool and
+            num_token_bytes == num_bytes_per_pull) {
+        num_pull_tokens = std::clamp(deep_jit::get_env<int>("DG_MEGA_MOE_PULL_TOKENS", 1), 1, 32);
+    }
 
     // Pipeline
-    const auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe(
-        get_smem_capacity_for_mega_moe(block_m, use_simt_pull),
+    const int min_stages = policy.mainloop == MegaMoEMainloop::SM103UltraK96 ? 3 : 2;
+    auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe(
+        policy.smem_capacity,
         num_experts, hidden,
-        block_m, block_n, block_k, num_bytes_per_pull, store_block_m_l1, store_block_m_l2,
+        block_m, block_n, block_k, num_bytes_per_pull,
+        policy.store_block_m_l1, policy.store_block_m_l2,
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
-        mma_kind, use_sm107_k64, use_simt_pull);
+        mma_kind, uses_packed_fp4_weights(policy.mainloop), policy.use_simt_pull,
+        num_pull_tokens, &num_pull_tokens, min_stages, is_gated);
+
+    // Fall back to `Default` if the pipeline has too few stages for the selected mainloop (e.g. `DG_MEGA_MOE_TILES`
+    // with large store tiles on SM103 K=96, which groups 3 stages at a time)
+    if (not is_mega_moe_mainloop_valid(
+            policy.mainloop, sm10x_arch, mma_kind, fp4_weights, block_m, block_k, gran_k, num_stages))
+        policy.mainloop = MegaMoEMainloop::Default;
+    store_block_m_l1 = policy.store_block_m_l1, store_block_m_l2 = policy.store_block_m_l2;
+    DG_HOST_ASSERT(is_mega_moe_mainloop_valid(
+        policy.mainloop, sm10x_arch, mma_kind, fp4_weights, block_m, block_k, gran_k, num_stages));
 
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
@@ -396,16 +517,17 @@ static MegaMoEConfig get_mega_moe_config(
         swizzle_acts_mode, swizzle_weights_mode,
         num_stages, smem_size,
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
-        num_bytes_per_pull,
-        use_sm107_k64, use_simt_pull
+        num_bytes_per_pull, num_pull_tokens,
+        policy.mainloop, policy.use_simt_pull
     };
 
     // Print configs for the first time
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
         const auto key = std::format(
-            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, use_simt_pull={})",
+            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, mainloop={}, use_simt_pull={})",
             num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens,
-            global_num_tokens.value_or(-1), num_topk, static_cast<int>(mma_kind), config.use_simt_pull);
+            global_num_tokens.value_or(-1), num_topk, static_cast<int>(mma_kind), fp4_weights, gran_k,
+            to_mainloop_name(config.mainloop), config.use_simt_pull);
         static std::unordered_set<std::string> printed;
         if (printed.count(key) == 0) {
             std::cout << key << ": " << config << std::endl;

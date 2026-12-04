@@ -298,8 +298,8 @@
 // WEAVE_READY_QUEUE has no `#ifndef` in this header on purpose.  Its fallback
 // lives at the use sites, in the alias chain that derives it from
 // DG_TUNE_D4_READYQ / DG_ISOLATED_D4_READYQ and otherwise defines it as 0:
-//   impls/sm100_fp8_fp4_mega_moe.cuh (before the weave_policy_runtime.cuh include
-//   that pulls this header in) and scheduler/mega_moe.cuh.
+//   scheduler/mega_moe.cuh (before the weave_policy_runtime.cuh include that
+//   pulls this header in).
 // A plain default in this header would be seen first by translation units that
 // include it before those chains and would silently turn a
 // `-DDG_TUNE_D4_READYQ=1` request into 0.

@@ -1,9 +1,9 @@
 # Decoupled-tile measurements — pending correctness fix (NOT part of the variant set)
 
-Supervisor directive 2026-12-02 01:45: `WEAVE_GEMM_DECOUPLED` (GEMM1 BM != GEMM2 BM) deadlocks and
-loses accuracy on `minimax-m3` (cos 0.66–0.69) and is unsafe to ship even on the shapes where probes
-passed. Until the correctness task fixes and verifies it, **no B300 variant set or extended oracle
-may contain a decoupled combination**.
+`WEAVE_GEMM_DECOUPLED` (GEMM1 BM != GEMM2 BM) deadlocks and loses accuracy on `minimax-m3`
+(cos 0.66–0.69), so it is unsafe to ship even on the shapes where probes passed. Until that
+correctness bug is fixed and verified, **no B300 variant set or extended oracle may contain a
+decoupled combination**.
 
 The two files here are the original coordinate-descent results for `qwen3.5-35b` S=16384
 `uniform` / `zipf:1.5`, whose extended oracle selected GEMM1 `128:32:128:0:1` with GEMM2 `256:32`

@@ -59,8 +59,8 @@ public:
         return snapshot;
     }
 
-    // Live environment scan (used only by standalone C++ surface-gate harnesses
-    // that call setenv() between test cases in a single process).
+    // Live environment scan: re-reads the process environment on every call, so it
+    // observes setenv() changes made after startup_env() took its snapshot.
     static WeaveLaunchConfig from_current_env() {
         return capture_process_env();
     }

@@ -8,13 +8,16 @@ All numbers are measured on B300 EP4 with same-window palindromic 3-round median
 |---|---|
 | `knob_delta_summary.txt` | per-knob Delta% ranges over the 18 cells; RGS groups flagged invalid |
 | `validation_summary.json` | independent recomputation (`tools/analyze_val_knobs_b300.py`), both holdout (9 cells) and reference (24 cells) grids kept separate |
+| `val2_hold9_summary.json` | the 54 holdout cells (6 models x 9) as a per-cell projection (arm medians, predictions, picks, ratios, runtime-wiring flags); `scripts/verify_docs_numbers.py` recomputes the published holdout aggregates from it |
 | `decoupled_pending_fix/README.md` | note on the two superseded decoupled-tile cells kept for the correctness follow-up |
 
-Raw per-cell sweep, coordinate-descent, operator-profile, and validation JSONs (`sweep_*.json`,
-`coord2/*.json`, `op2_*_ep4.json`, `val2_*_{ref24,hold9}.json`) are kept on the calibration
-branches rather than `main`; bundled L1 operator profiles are shipped in `weave_moe/mega/profiles/`.
+Raw per-cell sweep, coordinate-descent, operator-profile, holdout and reference-grid validation
+JSONs (`sweep_*.json`, `coord2/*.json`, `op2_*_ep4.json`, `val2_*_hold9.json`, `val2_*_ref24.json`)
+are kept on the calibration branches rather than `main`; the holdout per-cell projection
+`val2_hold9_summary.json` is shipped, and bundled L1 operator profiles are in `weave_moe/mega/profiles/`.
 
-Calibration and validation use disjoint routings (COMMON_RULES 12). `method.points[].kind` is
+Calibration and validation use disjoint routings: a calibration point may not reuse a routing
+type or length that the validation grids score. `method.points[].kind` is
 always one of `grid` / `comm` / `concentrated` / `hotrank` — all constructed synthetically by
 `costmodel.grid_topk*`, never by a validation routing generator. The `hotrank` points put
 `k_hot * world / K` = 2x and ~3x the mean row count on one rank.

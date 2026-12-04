@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Verbatim upstream host snapshot -- DO NOT EDIT THE BODY.
-// Source: sgl-project/DeepGEMM release/v0.2.9 (sgl_deep_gemm 0.2.9), csrc/utils/math.hpp
-// Upstream commit a40e4ac70513077d09d2b67f685ec4cef1d868e5, MIT License.
+// Source: sgl-project/DeepGEMM dev, csrc/utils/math.hpp
+// Upstream commit 6b106787ad0fb9463a1e524083ccbf65169ea929, MIT License.
 // Copied by tools/import_upstream_v2_host.py; the only changes are the include root
 // (<deep_gemm/...> -> <deep_gemm/v2/...>), the enclosing namespace
 // (deep_gemm -> deep_gemm::v2) and the `_v2` JIT kernel name, so this host code drives

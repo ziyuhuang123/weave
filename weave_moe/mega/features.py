@@ -355,6 +355,26 @@ def _make_event(torch_mod, is_cuda: bool):
     return _ImmediateEvent()
 
 
+_SIDE_STREAMS: Dict[Any, Any] = {}
+
+
+def _get_side_stream(torch_mod, dev):
+    if not (hasattr(torch_mod, "cuda") and hasattr(torch_mod.cuda, "Stream")):
+        return None
+    dev_idx = getattr(dev, "index", None)
+    if dev_idx is None and hasattr(torch_mod.cuda, "current_device"):
+        try:
+            dev_idx = int(torch_mod.cuda.current_device())
+        except Exception:
+            dev_idx = 0
+    key = (id(torch_mod.cuda.Stream), dev_idx)
+    stream = _SIDE_STREAMS.get(key)
+    if stream is None:
+        stream = torch_mod.cuda.Stream(device=dev)
+        _SIDE_STREAMS[key] = stream
+    return stream
+
+
 class BatchedFeaturePipeline:
     """One batched all-reduce per recompute step for ALL sites of a buffer.
 
@@ -366,27 +386,43 @@ class BatchedFeaturePipeline:
     stream (zero main-stream critical-path bubble).
     """
 
-    def __init__(self, sym_buffer, capacity: int = 256):
+    def __init__(self, sym_buffer, capacity: int = 256, *, auto_grow: bool = False):
         import torch
         self.num_experts = int(sym_buffer.num_experts)
         self.world = int(sym_buffer.group.size())
         self.rank = int(sym_buffer.group.rank()) if hasattr(sym_buffer.group, "rank") else 0
         self.vec_len = self.num_experts + 2 * self.world
         self.capacity = int(capacity)
+        self._auto_grow = bool(auto_grow)
+        self._active_sites = 0
         dev = sym_buffer.topk_idx.device
         is_cuda = getattr(dev, "type", str(dev)) == "cuda"
+        self._is_cuda = is_cuda
         self._device = dev
-        self._stream = (
-            torch.cuda.Stream(device=dev)
-            if (is_cuda and hasattr(torch, "cuda") and hasattr(torch.cuda, "Stream"))
-            else None
-        )
+        self._stream = _get_side_stream(torch, dev) if is_cuda else None
         self._gpu = torch.zeros(self.capacity * self.vec_len, dtype=torch.int32, device=dev)
         self._cpu = torch.empty(self.capacity * self.vec_len, dtype=torch.int32, device="cpu",
                                 pin_memory=is_cuda)
         self._event = _make_event(torch, is_cuda)
         self._extract_event = _make_event(torch, is_cuda) if self._stream is not None else None
         self._side_inflight = False
+
+    def _grow(self, min_capacity: int) -> None:
+        import torch
+        self.wait_if_side_inflight()
+        if not self._event.query():
+            self._event.synchronize()
+        new_cap = max(self.capacity * 2, int(min_capacity))
+        new_gpu = torch.zeros(new_cap * self.vec_len, dtype=torch.int32, device=self._device)
+        new_cpu = torch.empty(new_cap * self.vec_len, dtype=torch.int32, device="cpu",
+                              pin_memory=self._is_cuda)
+        n_prev = self._active_sites * self.vec_len
+        if n_prev > 0:
+            new_gpu[:n_prev].copy_(self._gpu[:n_prev])
+            new_cpu[:n_prev].copy_(self._cpu[:n_prev])
+        self._gpu = new_gpu
+        self._cpu = new_cpu
+        self.capacity = new_cap
 
     def wait_if_side_inflight(self) -> None:
         """Ensure any side-stream collective finished before persistent MegaMoE claims all SMs."""
@@ -404,41 +440,57 @@ class BatchedFeaturePipeline:
 
     def extract(self, idx: int, sym_buffer, num_tokens: int) -> None:
         if idx >= self.capacity:
-            raise RuntimeError(f"BatchedFeaturePipeline capacity {self.capacity} exceeded")
+            if not self._auto_grow:
+                raise RuntimeError(f"BatchedFeaturePipeline capacity {self.capacity} exceeded")
+            self._grow(idx + 1)
         self.wait_if_side_inflight()
+        if idx + 1 > self._active_sites:
+            self._active_sites = idx + 1
         sl = self._gpu[idx * self.vec_len:(idx + 1) * self.vec_len]
         extract_routing_vec(sym_buffer, int(num_tokens), self.num_experts, self.world, self.rank, sl)
+
+    def _active_buffers(self):
+        if not self._is_cuda:
+            return self._gpu, self._cpu
+        n_el = max(1, self._active_sites) * self.vec_len
+        return self._gpu[:n_el], self._cpu[:n_el]
 
     def flush_async(self, group) -> None:
         """Offload one batched ``all_reduce`` + async D2H to ``self._stream`` (if CUDA)."""
         import torch
         import torch.distributed as dist
+        g_buf, c_buf = self._active_buffers()
         if self._stream is not None:
             self._extract_event.record()
             self._stream.wait_event(self._extract_event)
             with torch.cuda.stream(self._stream):
                 if self.world > 1:
-                    dist.all_reduce(self._gpu, op=dist.ReduceOp.SUM, group=group)
-                self._cpu.copy_(self._gpu, non_blocking=True)
+                    dist.all_reduce(g_buf, op=dist.ReduceOp.SUM, group=group)
+                c_buf.copy_(g_buf, non_blocking=True)
                 self._event.record(self._stream)
             self._side_inflight = True
         else:
             if self.world > 1:
-                dist.all_reduce(self._gpu, op=dist.ReduceOp.SUM, group=group)
-            self._cpu.copy_(self._gpu, non_blocking=True)
+                dist.all_reduce(g_buf, op=dist.ReduceOp.SUM, group=group)
+            c_buf.copy_(g_buf, non_blocking=True)
             self._event.record()
 
     def flush(self, group) -> None:
         import torch.distributed as dist
+        # Re-recording _event on the caller's stream would hide a side-stream copy that
+        # is still writing _cpu, and would all-reduce _gpu concurrently with it.
+        self.wait_if_side_inflight()
+        g_buf, c_buf = self._active_buffers()
         if self.world > 1:
-            dist.all_reduce(self._gpu, op=dist.ReduceOp.SUM, group=group)
-        self._cpu.copy_(self._gpu, non_blocking=True)
+            dist.all_reduce(g_buf, op=dist.ReduceOp.SUM, group=group)
+        c_buf.copy_(g_buf, non_blocking=True)
         self._event.record()
         self._side_inflight = False
 
     def flush_slice(self, idx: int, group) -> None:
         """All-reduce + D2H copy a single site slice (used when ``lag=0`` synchronous mode)."""
         import torch.distributed as dist
+        self.wait_if_side_inflight()
         lo, hi = idx * self.vec_len, (idx + 1) * self.vec_len
         g_sl = self._gpu[lo:hi]
         if self.world > 1:
@@ -462,13 +514,3 @@ class BatchedFeaturePipeline:
 
     def rows(self, idx: int, bms: Tuple[int, ...]) -> List[List[int]]:
         return reduce_routing_vec(self.cpu_slice(idx), self.num_experts, self.world, bms)
-
-
-def extract_routing_features_sync(sym_buffer, num_tokens: int,
-                                  bms: Sequence[int]) -> List[Dict[str, Any]]:
-    """Synchronous one-shot helper returning exact feature dicts for the current step."""
-    bm_tuple = tuple(int(bm) for bm in bms)
-    tracker = FixedLagFeatureTracker(sym_buffer, lag=0)
-    rows, _ = tracker.step(sym_buffer, int(num_tokens), bm_tuple)
-    assert rows is not None
-    return rows_to_feature_dicts(rows, bm_tuple)

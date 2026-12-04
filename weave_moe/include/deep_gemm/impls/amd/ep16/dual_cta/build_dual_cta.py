@@ -36,7 +36,7 @@ DUAL_CTA = pathlib.Path(__file__).resolve().parent          # .../amd/ep16/dual_
 EP16 = DUAL_CTA.parent                                      # .../amd/ep16
 AMD = EP16.parent                                      # .../amd
 REPO_INCLUDE = AMD.parents[2]                           # .../weave_moe/include
-TREE = DUAL_CTA / "tree"
+TREE = DUAL_CTA / "kernel"
 SRC = TREE / "megamoe_amd.hip"
 PRESET_PATH = DUAL_CTA / "dual_cta_preset.json"
 

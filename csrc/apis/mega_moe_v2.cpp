@@ -11,6 +11,7 @@
 // stay completely isolated from Weave v1's <deep_gemm/...> headers.
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -125,7 +126,7 @@ struct GemmTupleV2 {
     int epi = 0;
 };
 
-inline GemmTupleV2 parse_gemm_tuple_v2(const char* raw_c) {
+inline GemmTupleV2 parse_gemm_tuple_v2(const char* raw_c, const char* knob_name) {
     GemmTupleV2 out;
     if (raw_c == nullptr)
         return out;
@@ -138,8 +139,14 @@ inline GemmTupleV2 parse_gemm_tuple_v2(const char* raw_c) {
     while (start <= raw.size() and idx < 5) {
         size_t pos = raw.find(':', start);
         const std::string tok = (pos == std::string::npos) ? raw.substr(start) : raw.substr(start, pos - start);
-        if (not tok.empty())
-            *fields[idx] = std::stoi(tok);
+        if (not tok.empty()) {
+            int value = 0;
+            const auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), value);
+            if (ec != std::errc() or ptr != tok.data() + tok.size())
+                DG_HOST_UNREACHABLE(std::string(knob_name) + ": field " + std::to_string(idx) +
+                                    " must be an integer in bm:store_bm:bk:stages:epi, got '" + tok + "'");
+            *fields[idx] = value;
+        }
         if (pos == std::string::npos)
             break;
         start = pos + 1;
@@ -199,8 +206,8 @@ inline std::tuple<int, int, int, int, int, int> get_block_config_v2(
         }
     }
 
-    const auto g1 = parse_gemm_tuple_v2(cfg.raw("WEAVE_GEMM1_CONFIG"));
-    const auto g2 = parse_gemm_tuple_v2(cfg.raw("WEAVE_GEMM2_CONFIG"));
+    const auto g1 = parse_gemm_tuple_v2(cfg.raw("WEAVE_GEMM1_CONFIG"), "WEAVE_GEMM1_CONFIG");
+    const auto g2 = parse_gemm_tuple_v2(cfg.raw("WEAVE_GEMM2_CONFIG"), "WEAVE_GEMM2_CONFIG");
     if (g1.bm > 0)
         block_m = g1.bm;
     else if (g2.bm > 0)
@@ -303,8 +310,8 @@ inline MegaMoEInferenceConfigV2 get_config_v2(
     (void) cluster_size;
     DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
     DG_HOST_ASSERT(hidden % block_k == 0 and intermediate_hidden % block_k == 0);
-    const auto g1 = parse_gemm_tuple_v2(cfg.raw("WEAVE_GEMM1_CONFIG"));
-    const auto g2 = parse_gemm_tuple_v2(cfg.raw("WEAVE_GEMM2_CONFIG"));
+    const auto g1 = parse_gemm_tuple_v2(cfg.raw("WEAVE_GEMM1_CONFIG"), "WEAVE_GEMM1_CONFIG");
+    const auto g2 = parse_gemm_tuple_v2(cfg.raw("WEAVE_GEMM2_CONFIG"), "WEAVE_GEMM2_CONFIG");
     const int stages_override = g1.stages > 0 ? g1.stages : g2.stages;
     const int block_n = 128;
     const int load_block_m = block_m / 2;

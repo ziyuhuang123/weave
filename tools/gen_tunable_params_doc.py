@@ -113,7 +113,7 @@ def parameter_section(schema, lang: str) -> str:
     if lang == "zh":
         intro = (
             "Weave 通过统一的 **14 个参数（空间 5 / 时间 3 / 实现 6）** 控制跨卡、跨 SM/CU、单 SM/CU 内配比，以及时间角色切换与四算子独立实现。"
-            "未设置任何 `WEAVE_*` 调参变量且未显式传入 `WeaveConfig` 时，`RuntimeSelector` 会依据内置或本机标定 profile 与固定滞后路由特征，为 `fp8xfp4`、`fp4xfp4`、`fp8xfp8` 与 `bf16` 自动确定参数；"
+            "未设置任何 `WEAVE_*` 调参变量且未显式传入 `WeaveConfig` 时，`RuntimeSelector` 会依据内置或本机标定 profile 与周期批量提取的路由特征，为 `fp8xfp4`、`fp4xfp4`、`fp8xfp8` 与 `bf16` 自动确定参数；"
             "启动前设置任何 `WEAVE_*` 调参变量或传入 `config=WeaveConfig(...)` 都会切换到显式配置。"
             "完整说明见 [docs/TUNABLE_PARAMETERS.md](docs/TUNABLE_PARAMETERS.md) 与 [docs/cost-model.md](docs/cost-model.md)。\n"
         )
@@ -125,7 +125,7 @@ def parameter_section(schema, lang: str) -> str:
     else:
         intro = (
             "Weave exposes **14 unified parameters across 3 axes** (Spatial 5 / Temporal 3 / Implementation 6) covering cross-SM/CU and intra-SM/CU partitioning, dynamic temporal role transitions, and independent per-operator configurations. "
-            "With no startup `WEAVE_*` tuning override and no explicit `config=WeaveConfig(...)`, `RuntimeSelector` resolves unset parameters (`0` / `auto`) from the bundled or calibrated profile and fixed-lag routing features across `fp8xfp4`, `fp4xfp4`, `fp8xfp8`, and `bf16`. "
+            "With no startup `WEAVE_*` tuning override and no explicit `config=WeaveConfig(...)`, `RuntimeSelector` resolves unset parameters (`0` / `auto`) from the bundled or calibrated profile and periodically batched routing features across `fp8xfp4`, `fp4xfp4`, `fp8xfp8`, and `bf16`. "
             "See [docs/TUNABLE_PARAMETERS.md](docs/TUNABLE_PARAMETERS.md) and [docs/cost-model.md](docs/cost-model.md).\n"
         )
         headings = {
@@ -332,9 +332,12 @@ def render_h20_effects() -> str:
         out.append("| " + " | ".join(row) + " |")
     out.append(
         "\n**Cost-model integration.** All consumed knobs above enter the L1 candidate set "
-        "`costmodel_calibrate.py:variants_roofline(family=\"hopper\", ep>1)` — the 5-rung BM ladder plus "
-        "17 measured extended-oracle knob combinations (22 variants total, manifest "
-        "`results/costmodel/knobs_h20/variants_h20_ep8.json`). The non-negative roofline fit "
+        "`costmodel_calibrate.py:variants_roofline(family=\"hopper\", ep>1)` — `h_split`, the 5-rung BM "
+        "ladder (`h16`, `h32`, `h32x64`, `h64`, `h128`) and 17 measured extended-oracle knob combinations, "
+        "23 candidates. The shipped manifest `results/costmodel/knobs_h20/variants_h20_ep8.json` holds "
+        "the 22 measured variants: `h16` is enumerated and passes the static legality gate but has no "
+        "measured receipt, so no bundled profile can select it until a recalibration measures it. "
+        "The non-negative roofline fit "
         "(`costmodel.py:fit_roofline_group`) fits per-routing coefficients (`tau`, `gamma`, `psi`, `dup`, "
         "`hot`, `overlap_inv_p`); `selector.RuntimeSelector` picks the predicted-argmin variant per step. "
         "`h_split` (`env={}`) stays in the set as the compiled-default fallback. `READY_GROUP_SIZE` is "
@@ -364,11 +367,11 @@ def render_mi308x_effects() -> str:
          "L0 rule `HwProfile.dispatch_active_sms(4)` = 16 CUs; `48` in `auto+bn2`/`auto+w0-8`"),
         ("SCATTER_ACTIVE_SMS", "`megamoe_amd_ep8.hip`", "`0` (all 80 CUs) or `1..80`", "635.76%", "-20.67%",
          "L0/L1 rule `sm_fraction(0.8, hw)` = 64 CUs in `f64+sm0+d16` and `auto+sm0`"),
-        ("V_HEAD", "`weave_comm_4wave_turbo.hpp`", "`0/auto` (=64) or `1..63`", "29.88%", "-19.92%",
+        ("V_HEAD", "`weave_comm_4wave.hpp`", "`0/auto` (=64) or `1..63`", "29.88%", "-19.92%",
          "L1 variant (`auto+bn2` uses `8`)"),
         ("SCATTER_OWNER", "`megamoe_amd_ep8.hip`", "unset (8-wave mixed), `epilogue_only`, `comm_only`", "8.42%", "-8.07%",
          "L1 variant (`auto+bn2` uses `epilogue_only`)"),
-        ("DEDUP_MODE", "`weave_comm_4wave_turbo.hpp`", "`0`, `1`", "22.78%", "-3.15%",
+        ("DEDUP_MODE", "`weave_comm_4wave.hpp`", "`0`, `1`", "22.78%", "-3.15%",
          "Static L0 rule: always `1`"),
     ]
     out = [
@@ -397,6 +400,19 @@ def render_mi308x_effects() -> str:
         "`1.01131x` over `compiled_default`), while the descent incumbent itself (`0.99804x`) is "
         "not reliably faster than `compiled_default` due to local optima; hence the deployed "
         "candidate set remains this curated 10-variant set. "
+        "**Receipt coverage:** `1.06671x` and `1.01131x` are the geomeans of "
+        "`speedup_vs_w3_oracle` / `speedup_vs_compiled_default` over the 18 descent cells "
+        "projected verbatim into `results/costmodel/knobs_amd/knob_surface_summary.json` "
+        "(`coord_descent.cells`; the raw `coord_descent.json` is not shipped and its sha256 is "
+        "recorded in that file's `sources`), and are checked by "
+        "`scripts/verify_docs_numbers.py`. The full-domain figures `1.07559x`, `1.02428x`, "
+        "`0.99804x` and the `0.63%` difference have **no shipped receipt**; they are recorded "
+        "from that run and cannot be recomputed from a clean clone. "
+        "**Validation outcome:** the shipped `step9_hold_report.json` / `step9_val_report.json` "
+        "both record `all_pass: false` for all 6 models -- the Spearman gate fails everywhere and "
+        "single-cell regret reaches 9.35% (holdout) / 17.69% (reference). No model is slower than "
+        "`compiled_default` on geomean. See "
+        "[benchmarks.md](benchmarks.md#mi308x-ep8-cost-model-validation-does-not-pass-the-published-gates). "
         "Adaptive candidates (`adaptive_plan=True`) are scored on the kernel's exact greedy tile plan "
         "(`costmodel.greedy_plan_counts` -> `plan_tiles`, `plan_pad`), fixed-BM candidates optionally "
         "bill last-wave quantization (`Variant.tile_workers`), and `costmodel.calibrate_switch_margins` "
@@ -486,7 +502,7 @@ def render_docs(schema) -> str:
         "|---|---|\n"
         "| On-device dispatch policy (coefficients the cost model injects at JIT time; not set by hand) | `WEAVE_CTA0_ENABLE`, `WEAVE_CTA0_B_HBM_GBPS`, `WEAVE_CTA0_B_COPY_GBPS`, `WEAVE_CTA0_B_IN_FULL_GBPS`, `WEAVE_CTA0_B_IN_MID_GBPS`, `WEAVE_CTA0_MID_WARPS`, `WEAVE_CTA0_L_PEER_US`, `WEAVE_CTA0_L_FLAG_US`, `WEAVE_CTA0_TAU_US`, `WEAVE_CTA0_TAU_EXTRA_US`, `WEAVE_CTA0_GAMMA_US`, `WEAVE_CTA0_T0_US` |\n"
         "| Python runtime & tools | `WEAVE_ABLATION_PRESET`, `WEAVE_COSTMODEL`, `WEAVE_COSTMODEL_DIR`, `WEAVE_COSTMODEL_FILE`, `WEAVE_COSTMODEL_LAG`, `WEAVE_COSTMODEL_SYNC`, `WEAVE_KERNEL_BASE`, `WEAVE_KNOB_PRECISION_MODE`, `WEAVE_MI308X_BENCH_RUNNER`, `WEAVE_PROFILER_LEVEL`, `WEAVE_REPO_ROOT` |\n"
-        "| SM10x (CUDA host & JIT) | `WEAVE_ACCUM_STAGES`, `WEAVE_BLOCK_K`, `WEAVE_BLOCK_M`, `WEAVE_BLOCK_N`, `WEAVE_COMBINE_GROUP_TILES`, `WEAVE_COMBINE_REDUCE_WARPS`, `WEAVE_COMBINE_SYNC_CHUNK`, `WEAVE_DEDUP_SCHED`, `WEAVE_DISPATCH_THREADS`, `WEAVE_DISP_REGS`, `WEAVE_DYN_EPILOGUE`, `WEAVE_DYN_TMA_A`, `WEAVE_EARLY_STREAM_REDUCE`, `WEAVE_ENABLE_BLOCK_TUNING`, `WEAVE_ENABLE_MULTICAST`, `WEAVE_EPILOGUE_WARPGROUPS`, `WEAVE_EPI_REGS`, `WEAVE_EPI_REG_STAGES`, `WEAVE_EXPERTS_PER_WAVE`, `WEAVE_EXPERT_STEP_MODE`, `WEAVE_GEMM_STAGES`, `WEAVE_HEAD_PULL_CHUNK`, `WEAVE_HETERO_SM_LIMIT`, `WEAVE_L2_KBLOCK_DEP`, `WEAVE_LOCALITY_DOMAINS`, `WEAVE_LOCAL_SCATTER_DEDUP`, `WEAVE_NON_EPILOGUE_THREADS`, `WEAVE_NUM_BYTES_PER_PULL`, `WEAVE_OVERLAP_EXPERT_SMEM`, `WEAVE_PULL_EARLY_WEIGHT`, `WEAVE_READY_QUEUE`, `WEAVE_REDUCE_WARPS`, `WEAVE_REG_BALANCE`, `WEAVE_RING_BLOCKS`, `WEAVE_SCATTER_HANDOFF_WAIT`, `WEAVE_SCATTER_SMEM_ALIAS`, `WEAVE_SCHED_L2_RATIO`, `WEAVE_SCHED_MODE`, `WEAVE_SCHED_STAGES`, `WEAVE_SHARED_L2_EARLY_BLOCKS`, `WEAVE_SM0_STREAM_SCHED`, `WEAVE_STATIC_EXPERT_ORDER`, `WEAVE_STATIC_EXPERT_ORDER_FILE`, `WEAVE_STORE_BLOCK_M`, `WEAVE_STORE_BLOCK_M_L1`, `WEAVE_STORE_BLOCK_M_L2`, `WEAVE_TMA_STORE_STAGES`, `WEAVE_TMEM_PIPELINE_MODE`, `WEAVE_WARP_SPLIT_MODE` |\n"
+        "| SM10x (CUDA host & JIT) | `WEAVE_ACCUM_STAGES`, `WEAVE_BLOCK_K`, `WEAVE_BLOCK_M`, `WEAVE_BLOCK_N`, `WEAVE_COMBINE_GROUP_TILES`, `WEAVE_COMBINE_REDUCE_WARPS`, `WEAVE_COMBINE_SYNC_CHUNK`, `WEAVE_DISPATCH_THREADS`, `WEAVE_DYN_EPILOGUE`, `WEAVE_DYN_TMA_A`, `WEAVE_EARLY_STREAM_REDUCE`, `WEAVE_ENABLE_BLOCK_TUNING`, `WEAVE_EPILOGUE_WARPGROUPS`, `WEAVE_EPI_REG_STAGES`, `WEAVE_EXPERTS_PER_WAVE`, `WEAVE_EXPERT_STEP_MODE`, `WEAVE_GEMM_STAGES`, `WEAVE_HEAD_PULL_CHUNK`, `WEAVE_L2_KBLOCK_DEP`, `WEAVE_LOCALITY_DOMAINS`, `WEAVE_LOCAL_SCATTER_DEDUP`, `WEAVE_NON_EPILOGUE_THREADS`, `WEAVE_NUM_BYTES_PER_PULL`, `WEAVE_OVERLAP_EXPERT_SMEM`, `WEAVE_PULL_EARLY_WEIGHT`, `WEAVE_READY_QUEUE`, `WEAVE_REDUCE_WARPS`, `WEAVE_REG_BALANCE`, `WEAVE_RING_BLOCKS`, `WEAVE_SCATTER_HANDOFF_WAIT`, `WEAVE_SCATTER_SMEM_ALIAS`, `WEAVE_SCHED_L2_RATIO`, `WEAVE_SCHED_STAGES`, `WEAVE_SM0_STREAM_SCHED`, `WEAVE_STATIC_EXPERT_ORDER`, `WEAVE_STORE_BLOCK_M`, `WEAVE_STORE_BLOCK_M_L1`, `WEAVE_STORE_BLOCK_M_L2`, `WEAVE_TMA_STORE_STAGES`, `WEAVE_TMEM_PIPELINE_MODE`, `WEAVE_WARP_SPLIT_MODE` |\n"
         "| H20 SM90 (CUDA host & JIT) | `WEAVE_ALL_IDLE_COMBINE`, `WEAVE_BLOCK_K`, `WEAVE_BLOCK_N_L1`, `WEAVE_BLOCK_N_L2`, `WEAVE_COMBINE_SYNC_CHUNK`, `WEAVE_DBG_DEFINES`, `WEAVE_DEDUP_DISPATCH`, `WEAVE_DEDUP_SCATTER`, `WEAVE_DYN_SCHED`, `WEAVE_EARLY_STREAM_REDUCE`, `WEAVE_EPI_REG_STAGES`, `WEAVE_FAST_PULL`, `WEAVE_FORCE_OFFICIAL`, `WEAVE_H20_CONFIG`, `WEAVE_HBM_SCATTER_QUEUE`, `WEAVE_HEAD_PULL_CHUNK`, `WEAVE_HETERO_MASK_MODE`, `WEAVE_HOT_COLD`, `WEAVE_INLINE_ROLES`, `WEAVE_INTERLEAVE_L1_L2`, `WEAVE_L2_KBLOCK_DEP`, `WEAVE_LOCAL_SCATTER_DEDUP`, `WEAVE_MCAST`, `WEAVE_PIPE_WGMMA`, `WEAVE_PROFILER_DUMP_DIR`, `WEAVE_PROFILER_LEVEL`, `WEAVE_PROFILER_SKIP_AUTO_CLEAR`, `WEAVE_PROFILER_TAG`, `WEAVE_READY_QUEUE`, `WEAVE_REDUCE_WARPS`, `WEAVE_REG_BALANCE`, `WEAVE_REG_COMBINE`, `WEAVE_RING_BLOCKS`, `WEAVE_SCATTER_ROLE_DISP`, `WEAVE_SM0_STREAM_SCHED`, `WEAVE_SWAPAB_AUTO`, `WEAVE_SWAPAB_EPI_WG`, `WEAVE_SWAPAB_MAX_LOAD`, `WEAVE_SWAPAB_MIN_LOAD`, `WEAVE_SWAPAB_PAD_PCT`, `WEAVE_SWAP_PIPE`, `WEAVE_SWIZZLE_TILES`, `WEAVE_WAGS_L1`, `WEAVE_WAGS_L2` |\n"
         "| MI308X (HIP build & runner) | `WEAVE_ABLATION_PRESET`, `WEAVE_AITER_SITE`, `WEAVE_ALL_WAVE_COMBINE`, `WEAVE_AMD_8WAVE_MIN_TOK`, `WEAVE_AMD_CO_CACHE`, `WEAVE_AMD_RUNTIME_DIR`, `WEAVE_BN2_MODE`, `WEAVE_BUILD_DIR`, `WEAVE_CLANG`, `WEAVE_COMBINE_SYNC_CHUNK`, `WEAVE_CO_PROFILE`, `WEAVE_DRY_RUN`, `WEAVE_DUALGROUP_MIN_TOKENS`, `WEAVE_EARLY_STREAM_REDUCE`, `WEAVE_EP8_IPC_LIB`, `WEAVE_EP8_LAUNCHER`, `WEAVE_HIPCC`, `WEAVE_L2_KBLOCK_DEP`, `WEAVE_LLD`, `WEAVE_LOCALITY_DOMAINS`, `WEAVE_LOCAL_SCATTER_DEDUP`, `WEAVE_META_CHUNK_SLOTS`, `WEAVE_OVERLAP_PIPELINE`, `WEAVE_PARALLEL_ROUTE_PLAN`, `WEAVE_PROFILER_LEVEL`, `WEAVE_PY`, `WEAVE_PY_SITE`, `WEAVE_READY_GROUP_SIZE`, `WEAVE_REDUCE_WARPS`, `WEAVE_RET_CHUNK`, `WEAVE_RING_BLOCKS`, `WEAVE_S2_NGROUP_MODE`, `WEAVE_SAVE`, `WEAVE_SCATTER_ENV`, `WEAVE_SLOT_CHUNK`, `WEAVE_SM0_STREAM_SCHED`, `WEAVE_SNAP_DIR`, `WEAVE_TH_BM128`, `WEAVE_TH_BM64`, `WEAVE_TURBO_MODES`, `WEAVE_V3225_DIR`, `WEAVE_WORK_DIR` |\n"
     )

@@ -68,6 +68,10 @@ class Gfx942Ep8Buffer:
             raise ValueError("invalid EP8 token capacity or top-k")
         if hidden % 128 or intermediate_hidden % 128 or num_experts % 8:
             raise ValueError("EP8 requires E%8=0 and H/I divisible by 128")
+        if num_experts // 8 > 64:
+            # The EP8 device entry guard refuses local_experts > 64 and returns without
+            # writing y, so refuse here instead of launching a kernel that produces zeros.
+            raise ValueError("gfx942 EP8 requires num_experts/8 <= 64")
 
         self.group = group
         self.num_experts = int(num_experts)
@@ -181,6 +185,8 @@ class AMDEP8Runtime:
         self._ck_weights = None
         self._collective_key = None
         self._artifact_cache = {}
+        self._entry_cache = {}
+        self._profile_probe_cache = {}
         self.last_artifact = None
 
     @staticmethod
@@ -193,6 +199,37 @@ class AMDEP8Runtime:
             return isinstance(entry, dict) and isinstance(entry.get("co"), str) and bool(entry["co"])
         except Exception:
             return False
+
+    def _profile_probe(self, profile_path: str, variant: str) -> bool:
+        """``_profile_has_variant_artifact`` re-reads the whole profile JSON, so keep
+        the answer until the file's mtime/size change instead of once per launch."""
+        key = (profile_path, variant)
+        try:
+            stat = Path(profile_path).stat()
+        except OSError:
+            return False
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        cached = self._profile_probe_cache.get(key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        has = self._profile_has_variant_artifact(profile_path, variant)
+        self._profile_probe_cache[key] = (stamp, has)
+        return has
+
+    def _launcher_entry(self, artifact: Dict[str, Any]) -> Dict[str, Any]:
+        """``PersistentLauncherPool.get`` hashes the whole code object on every call,
+        which is once per launch. Reuse the handle while mtime/size are unchanged."""
+        co = str(artifact["co"])
+        key = (co, artifact["symbol"])
+        stat = Path(co).stat()
+        cached = self._entry_cache.get(key)
+        if cached is not None:
+            entry, mtime_ns, size = cached
+            if stat.st_mtime_ns == mtime_ns and stat.st_size == size:
+                return entry
+        entry = self.pool.get(Path(co), artifact["symbol"])
+        self._entry_cache[key] = (entry, stat.st_mtime_ns, stat.st_size)
+        return entry
 
     def _resolve_or_build(self, model_name: str, env_items: Tuple[Tuple[str, str], ...],
                           variant_name: str = "") -> Dict[str, Any]:
@@ -229,7 +266,7 @@ class AMDEP8Runtime:
             if not selection.profile_path or not selection.variant:
                 raise RuntimeError("AMD cost-model selection lacks profile path or variant")
             resolved_prof = str(Path(selection.profile_path).resolve())
-            use_profile_artifact = self._profile_has_variant_artifact(resolved_prof, selection.variant)
+            use_profile_artifact = self._profile_probe(resolved_prof, selection.variant)
             if use_profile_artifact:
                 key = ("profile", resolved_prof, selection.variant)
             else:
@@ -351,7 +388,7 @@ class AMDEP8Runtime:
             if len(set(shas)) != 1:
                 raise RuntimeError(f"AMD EP8 ranks selected different code objects: {shas}")
             self._collective_key = collective_key
-        self._entry = self.pool.get(Path(artifact["co"]), artifact["symbol"])
+        self._entry = self._launcher_entry(artifact)
         if self._entry["co_sha256"] != artifact["co_sha256"]:
             raise RuntimeError("launcher code-object SHA differs from the selected artifact")
         self.pool.set_kernarg(self._entry, self._ctx["full_kernarg"])

@@ -231,6 +231,30 @@ static std::tuple<int, double, double> select_variant_core(
         sum_rows += static_cast<double>(feat_rows[static_cast<size_t>(j) * static_cast<size_t>(row_stride) + 1]);
     const double mean_rows = sum_rows / static_cast<double>(world);
 
+    // High-block guard, identical to select_features / _select_table_rows_py: when every
+    // active expert averages < 2 rows, a 64/128-row tile is almost pure padding and the
+    // fitted tau no longer describes the work, so tall tiles are not candidates.
+    double max_mean = 0.0;
+    bool any_active = false;
+    for (int j = 0; j < world; ++j) {
+        const int64_t* row = feat_rows + static_cast<size_t>(j) * static_cast<size_t>(row_stride);
+        if (row[0] > 0) {
+            any_active = true;
+            const double m = static_cast<double>(row[1]) / static_cast<double>(row[0]);
+            if (m > max_mean)
+                max_mean = m;
+        }
+    }
+    bool narrow_only = false;
+    if (any_active and max_mean < 2.0) {
+        for (int v = 0; v < num_variants; ++v) {
+            if (meta[static_cast<size_t>(v) * kMetaStride + 2] <= 32) {
+                narrow_only = true;
+                break;
+            }
+        }
+    }
+
     double totals_stack[64];
     std::vector<double> totals_heap;
     double* totals = totals_stack;
@@ -259,6 +283,11 @@ static std::tuple<int, double, double> select_variant_core(
         const bool sub64 = (flags & kFlagAdaptiveSub64) != 0;
         const bool sep = (flags & kFlagGemm2Separate) != 0;
         const bool use_mean_comm = (flags & kFlagCommMeanRows) != 0;
+
+        if (narrow_only and bm > 32) {
+            totals[v] = std::numeric_limits<double>::infinity();
+            continue;
+        }
 
         const double t0 = p[0];
         const double tau = p[1];
@@ -369,7 +398,10 @@ static std::tuple<int, double, double> select_variant_core(
         }
     }
 
-    if (has_switch_guard and default_idx >= 0 and default_idx < num_variants) {
+    const bool default_excluded =
+        narrow_only and default_idx >= 0 and default_idx < num_variants and
+        meta[static_cast<size_t>(default_idx) * kMetaStride + 2] > 32;
+    if (has_switch_guard and default_idx >= 0 and default_idx < num_variants and not default_excluded) {
         int order_stack[64];
         std::vector<int> order_heap;
         int* order = order_stack;
@@ -384,6 +416,8 @@ static std::tuple<int, double, double> select_variant_core(
         const double dcost = totals[default_idx];
         for (int k = 0; k < num_variants; ++k) {
             const int v = order[k];
+            if (narrow_only and meta[static_cast<size_t>(v) * kMetaStride + 2] > 32)
+                continue;
             if (v == default_idx) {
                 best_idx = v;
                 best_us = totals[v];
@@ -472,7 +506,8 @@ static std::tuple<int, double, double> select_variant_from_vec(
         int num_variants,
         int default_idx,
         int default_block_m,
-        double min_gain) {
+        double min_gain,
+        double scale = 1.0) {
     DG_HOST_ASSERT(cpu_vec.dim() == 1 and cpu_vec.is_cpu() and cpu_vec.is_contiguous());
     DG_HOST_ASSERT(num_experts > 0 and world > 0 and (num_experts % world == 0));
     const int vec_len = num_experts + 2 * world;
@@ -505,8 +540,12 @@ static std::tuple<int, double, double> select_variant_from_vec(
 
     const int32_t* p32 = is_i32 ? cpu_vec.data_ptr<int32_t>() : nullptr;
     const int64_t* p64 = is_i64 ? cpu_vec.data_ptr<int64_t>() : nullptr;
-    auto at_idx = [p32, p64](int i) -> int64_t {
-        return p32 != nullptr ? static_cast<int64_t>(p32[i]) : p64[i];
+    const bool do_scale = (scale != 1.0);
+    auto at_idx = [p32, p64, do_scale, scale](int i) -> int64_t {
+        const int64_t raw = p32 != nullptr ? static_cast<int64_t>(p32[i]) : p64[i];
+        if (not do_scale)
+            return raw;
+        return static_cast<int64_t>(static_cast<double>(raw) * scale + 0.5);
     };
 
     for (int j = 0; j < world; ++j) {
@@ -592,7 +631,8 @@ static void register_apis(py::module_& m) {
           py::arg("num_variants"),
           py::arg("default_idx") = -1,
           py::arg("default_block_m") = -1,
-          py::arg("min_gain") = -1.0);
+          py::arg("min_gain") = -1.0,
+          py::arg("scale") = 1.0);
 }
 
 }  // namespace deep_gemm::routing_features

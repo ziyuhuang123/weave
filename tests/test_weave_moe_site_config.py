@@ -44,6 +44,8 @@ class SiteStateAndExplicitConfigTest(unittest.TestCase):
             sel = self._make_selector(tmp)
             buf = FakeBuffer([[j % E for j in range(K)] for _ in range(32)], E, 4, 0,
                              hidden=H, intermediate_hidden=I)
+            # Bundled B300 fp8xfp4 profiles are measured on the v2 inference base.
+            buf.kernel_base = "v2"
             with install(all_reduce=lambda v, op=None, group=None: None):
                 # Step 0 extracts locally and returns compiled_default (no features yet).
                 s0_a = sel.select(buf, 32, "fp8xfp4", site=0)
@@ -122,6 +124,8 @@ class SiteStateAndExplicitConfigTest(unittest.TestCase):
             buf = FakeBuffer([[j % E for j in range(K)] for _ in range(64)], E, 4, 0,
                              hidden=H, intermediate_hidden=I)
             buf.mma_type = "fp8xfp4"
+            # Bundled B300 fp8xfp4 profiles are measured on the v2 inference base.
+            buf.kernel_base = "v2"
             y = types.SimpleNamespace(shape=(64, H), device="cpu")
             ar_calls, ex_calls, order_events = [], [], []
             orig_extract = featmod.extract_routing_vec

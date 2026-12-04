@@ -629,8 +629,8 @@ sm100_fp4_fp4_mega_moe_impl(void* y,
         uint32_t expert_start_idx = 0, expert_end_idx = 0;
         uint32_t expert_pool_block_offset = 0;
 
-        // SM 0 streaming scheduler & independent partial-SM dispatch throttle
-        // (mirrors sm100_fp8_fp4_mega_moe): with WEAVE_SM0_STREAM_SCHED = 1,
+        // SM 0 streaming scheduler & independent partial-SM dispatch throttle:
+        // with WEAVE_SM0_STREAM_SCHED = 1,
         // SM 0 leaves the pull queue and SMs 1..N-1 own the dense warp-start
         // range; with WEAVE_DISPATCH_ACTIVE_SMS = D > 0, only D SMs pull
         // remote tokens while the rest proceed to the GEMM / cleanup barriers.

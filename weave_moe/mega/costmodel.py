@@ -26,6 +26,7 @@ import array
 import json
 import math
 import os
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -77,11 +78,11 @@ class HwProfile:
         return best
 
     def dispatch_active_sms(self, warps: int, frac: float = 0.95) -> int:
-        """Smallest D whose all-to-all ingress reaches `frac` of the all-SM value; 0 means all SMs."""
-        full = self.b_in(self.num_sms, warps)
+        """Smallest D whose all-to-all ingress reaches `frac` of the peak value; 0 means all SMs."""
         pts = sorted(int(a) for a, _ in self.b_in_gbps[str(warps)] if int(a) <= self.num_sms)
+        peak = max((self.b_in(d, warps) for d in pts), default=self.b_in(self.num_sms, warps))
         for d in pts:
-            if self.b_in(d, warps) >= frac * full:
+            if self.b_in(d, warps) >= frac * peak:
                 return 0 if d >= self.num_sms else d
         return 0
 
@@ -211,17 +212,38 @@ def sm90_swap_ab_max_load(hidden: int, intermediate_hidden: int) -> float:
     return 24.0 if (3072 <= h < 5120 and 1536 <= i < 2560) else 16.0
 
 
+KERNEL_BASES = ("v1", "v2", "v2_sgl")
+
+
+def profile_kernel_base(model: Dict[str, Any]) -> str:
+    """Kernel base an op profile was measured on.
+
+    Profiles written before the field existed were all measured on the legacy v1
+    MegaMoE base, so an absent/unknown value means ``v1``. ``v2`` is Weave's
+    v2_inference base and ``v2_sgl`` the verbatim upstream v2 base; they are distinct
+    kernels with distinct timings and BLOCK_M heuristics.
+    """
+    kb = str(model.get("kernel_base", "") or "").strip().lower()
+    return kb if kb in KERNEL_BASES else "v1"
+
+
 @dataclass
 class OpProfile:
     hw_id: str
-    model: Dict[str, Any]            # E, K, H, I, shared, mma_type, ep
+    model: Dict[str, Any]            # E, K, H, I, shared, mma_type, ep, kernel_base
     base_env: Dict[str, str]         # shared env applied to every variant
     variants: List[Variant]
     method: Dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        self.model["kernel_base"] = profile_kernel_base(self.model)
+
     def to_dict(self) -> Dict[str, Any]:
-        return dict(schema=OP_SCHEMA, hw_id=self.hw_id, model=self.model, base_env=self.base_env,
-                    variants=[asdict(v) for v in self.variants], method=self.method)
+        # Deep copies: from_dict already copies its inputs, and a caller that edits the
+        # returned document (bundling, tests) must not mutate the live profile.
+        return dict(schema=OP_SCHEMA, hw_id=self.hw_id, model=deepcopy(self.model),
+                    base_env=deepcopy(self.base_env),
+                    variants=[asdict(v) for v in self.variants], method=deepcopy(self.method))
 
     @staticmethod
     def from_dict(d: Dict[str, Any]) -> "OpProfile":
@@ -617,7 +639,19 @@ def select_features(profile: OpProfile, feats: Sequence[Dict[str, Any]],
     gain over the best ``default_block_m`` variant clears the summed fit rms (or ``min_gain``).
     """
     allow = set(allowed) if allowed is not None else None
-    preds = [predict_features(v, feats) for v in profile.variants if allow is None or v.name in allow]
+    variants = list(profile.variants)
+    # tau is a per-tile cost fitted where every active expert fills at least one tile.
+    # When each expert carries a single row, a 64/128-row tile is almost pure padding and
+    # that tau no longer describes the work, so the tall tiles must not be candidates.
+    # The host shape fallback already encodes the same regime (m_expected <= 16 -> BM 32).
+    # The same filter lives in _select_table_rows_py / C++ select_variant_core so all
+    # four selection paths stay bit-identical.
+    means = [f["rows"] / f["experts"] for f in feats if f.get("experts", 0) > 0]
+    if means and max(means) < 2.0:
+        narrow = [v for v in variants if int(v.block_m) <= 32]
+        if narrow:
+            variants = narrow
+    preds = [predict_features(v, feats) for v in variants if allow is None or v.name in allow]
     if not preds:
         raise ValueError("no candidate variant")
     preds = guarded_order(profile, preds)
@@ -803,6 +837,20 @@ def _select_table_rows_py(table: CoeffTable, rows: Sequence[Sequence[int]],
     n_var = table.num_variants
     def_bm = int(default_block_m) if default_block_m is not None else -1
 
+    # High-block guard, identical to select_features and C++ select_variant_core:
+    # when every active expert averages < 2 rows, tall tiles are almost pure padding.
+    max_mean = 0.0
+    any_active = False
+    for r in rows:
+        if r[0] > 0:
+            any_active = True
+            m = r[1] / float(r[0])
+            if m > max_mean:
+                max_mean = m
+    narrow_only = False
+    if any_active and max_mean < 2.0:
+        narrow_only = any(meta[v * META_STRIDE + 2] <= 32 for v in range(n_var))
+
     totals: List[float] = [0.0] * n_var
     best_idx = 0
     best_us = math.inf
@@ -823,6 +871,10 @@ def _select_table_rows_py(table: CoeffTable, rows: Sequence[Sequence[int]],
         sub64 = bool(flags & FLAG_ADAPTIVE_SUB64)
         sep = bool(flags & FLAG_GEMM2_SEPARATE)
         use_mean_comm = bool(flags & FLAG_COMM_MEAN_ROWS)
+
+        if narrow_only and bm > 32:
+            totals[v] = math.inf
+            continue
 
         t0 = params[po]
         tau = params[po + 1]
@@ -921,10 +973,19 @@ def _select_table_rows_py(table: CoeffTable, rows: Sequence[Sequence[int]],
         elif worst < min2:
             min2 = worst
 
-    if table.has_switch_guard and 0 <= table.default_idx < n_var:
+    has_sg = table.has_switch_guard
+    default_excluded = False
+    if narrow_only:
+        has_sg = any(v != table.default_idx and params[v * COEFF_STRIDE + 17] > 0.0
+                     and meta[v * META_STRIDE + 2] <= 32 for v in range(n_var))
+        if 0 <= table.default_idx < n_var:
+            default_excluded = meta[table.default_idx * META_STRIDE + 2] > 32
+    if has_sg and 0 <= table.default_idx < n_var and not default_excluded:
         order = sorted(range(n_var), key=lambda i: totals[i])
         dcost = totals[table.default_idx]
         for i in order:
+            if narrow_only and meta[i * META_STRIDE + 2] > 32:
+                continue
             if i == table.default_idx:
                 best_idx, best_us = i, totals[i]
                 break
@@ -964,23 +1025,36 @@ def select_table_rows(table: CoeffTable, rows: Sequence[Sequence[int]],
 
 def select_table_vec(table: CoeffTable, cpu_vec: Any, num_experts: int, world: int,
                      default_block_m: Optional[int] = None,
-                     min_gain: Optional[float] = None) -> Tuple[int, float, float]:
+                     min_gain: Optional[float] = None,
+                     scale: float = 1.0) -> Tuple[int, float, float]:
     """Fused reduce + select directly from the all-reduced CPU routing vector.
 
     When ``_C.select_variant_from_vec`` is compiled, runs in one C++ call with zero
-    per-step heap allocations and zero Python row-list marshaling.
+    per-step heap allocations and zero Python row-list marshaling (including optional
+    in-flight token scaling via ``scale``).
     """
+    sc = float(scale)
     if (_CPP_SELECT_VEC is not None and getattr(cpu_vec, "is_cpu", False)
-            and (hasattr(cpu_vec, "scatter_add_") or hasattr(_CPP_SELECT_VEC, "__code__"))):
+            and (hasattr(cpu_vec, "scatter_add_") or (sc == 1.0 and hasattr(_CPP_SELECT_VEC, "__code__")))):
         def_bm = int(default_block_m) if default_block_m is not None else -1
         mg = float(min_gain) if min_gain is not None else -1.0
+        if sc == 1.0:
+            return _CPP_SELECT_VEC(
+                cpu_vec, int(num_experts), int(world), list(table.bms),
+                table.params_buf, table.meta_buf, table.num_variants,
+                table.default_idx, def_bm, mg,
+            )
         return _CPP_SELECT_VEC(
             cpu_vec, int(num_experts), int(world), list(table.bms),
             table.params_buf, table.meta_buf, table.num_variants,
-            table.default_idx, def_bm, mg,
+            table.default_idx, def_bm, mg, sc,
         )
+    vec = cpu_vec
+    if sc != 1.0:
+        vals = cpu_vec.tolist() if hasattr(cpu_vec, "tolist") else list(cpu_vec)
+        vec = [int(v * sc + 0.5) for v in vals]
     from .features import reduce_routing_vec
-    rows = reduce_routing_vec(cpu_vec, int(num_experts), int(world), table.bms)
+    rows = reduce_routing_vec(vec, int(num_experts), int(world), table.bms)
     return _select_table_rows_py(table, rows, default_block_m=default_block_m, min_gain=min_gain)
 
 
@@ -1054,7 +1128,7 @@ def grid_topk_spread(num_experts: int, num_topk: int, world: int, active_per_ran
     """Like :func:`grid_topk`, but per-expert row counts alternate ``r +- spread`` within each rank.
 
     Covers the near-empty tail-block region real routing hits when ``BLOCK_M`` sits just below
-    the mean rows/expert, purely synthetically (zero validation routing generators; COMMON_RULES #12).
+    the mean rows/expert, purely synthetically, without calling any validation routing generator.
     Total rows and ``S`` are unchanged. Returns ``(topk rows as Python lists, S)``.
     """
     import heapq
@@ -1144,6 +1218,41 @@ def grid_topk_concentrated(num_experts: int, num_topk: int, world: int,
             cur[r0] += n0
             row.extend(act[r1][(cur[r1] + i) % a] for i in range(n1))
             cur[r1] += n1
+            assert len(set(row)) == k, "duplicate expert in a row"
+            topk.append(row)
+    return topk, world * t_r
+
+
+def grid_topk_skew(num_experts: int, num_topk: int, world: int,
+                   active_per_rank: int, tokens_per_rank: int, hot_pct: int):
+    """Synthetic hotspot calibration routing: every local expert stays active, but
+    `hot_pct` percent of the tokens also hit local expert 0 of their destination rank.
+
+    The grid / comm / concentrated designs all give every active expert the same row
+    count, so `hot_rows == rows / experts` on every calibration point and the `hot`
+    coefficient is only ever identified in that degenerate regime.  This design keeps
+    `experts`, `rows` and `k_tiles` in the same range while pushing `hot_rows` far above
+    the mean, which is what separates the variants on skewed traffic.  It is constructed
+    arithmetically, not drawn from any validation routing generator.
+    """
+    epr = num_experts // world
+    a, k, t_r = int(active_per_rank), int(num_topk), int(tokens_per_rank)
+    assert 1 < a <= epr, "skew routing needs at least two active experts per rank"
+    assert 0 < hot_pct < 100
+    assert k < a, "too few active experts for skew routing"
+    act = [[j * epr + i for i in range(a)] for j in range(world)]
+    cur = [0] * world
+    topk = []
+    for src in range(world):
+        for t in range(t_r):
+            dst = (src + 1 + (t % max(1, world - 1))) % world if world > 1 else 0
+            hot = (t * hot_pct) % 100 < hot_pct
+            pool = act[dst]
+            row = [pool[0]] if hot else []
+            need = k - len(row)
+            # Cold slots cycle over experts 1..a-1 so the hot expert keeps its lead.
+            row.extend(pool[1 + ((cur[dst] + i) % (a - 1))] for i in range(need))
+            cur[dst] += need
             assert len(set(row)) == k, "duplicate expert in a row"
             topk.append(row)
     return topk, world * t_r
@@ -2095,6 +2204,14 @@ def missing_profile_warning(hw_id: str, e: int, k: int, h: int, i: int, shared: 
         f"--hidden-size {h} --intermediate-size {i} --ep {ep} --precision {mma} "
         f"(or python -m weave_moe.mega.costmodel_calibrate --model E{e}_K{k}_H{h}_I{i} "
         f"--num-processes {ep} --mma-type {mma})"
+    )
+
+
+def kernel_base_mismatch_warning(path: os.PathLike, model: Dict[str, Any], actual: str) -> str:
+    return (
+        f"Weave cost-model profile {path} was measured on kernel_base={profile_kernel_base(model)}, "
+        f"but this buffer launches on {actual}; using compiled defaults. Re-calibrate with "
+        f"WEAVE_KERNEL_BASE={actual} (python -m weave_moe.mega.costmodel_calibrate)."
     )
 
 

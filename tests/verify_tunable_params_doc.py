@@ -13,6 +13,8 @@ The gate verifies five independent properties:
 4. The obsolete docs/figures/weaveprofiler_b300_timeline.png file is absent.
 5. The public surface is strictly the 14-knob / 3-category contract
    (Spatial 5, Temporal 3, Implementation 6).
+6. Every results/ or data/ path cited in prose exists, so pruning a receipt cannot
+   leave a document pointing at a file that is gone.
 """
 from __future__ import annotations
 
@@ -281,6 +283,34 @@ def check_obsolete_public_knobs(path: Path) -> List[str]:
     return errors
 
 
+ARTIFACT_PATH_RE = re.compile(r"(?:\.\./)*((?:results|data)/[A-Za-z0-9_./*-]*[A-Za-z0-9_])")
+
+
+def check_artifact_citations() -> List[str]:
+    """Every shipped-evidence path cited in prose must exist.
+
+    The raw-data prune deleted receipts, so a document can keep quoting a number that
+    survived in a summary while still pointing at a file that is gone. Fenced blocks are
+    blanked out (line numbers preserved): they hold command examples whose ``--out``
+    paths are outputs, not citations. Globs are skipped.
+    """
+    errors: List[str] = []
+    for path in SCAN_DOCS:
+        if not path.exists():
+            continue
+        text = FENCED_RE.sub(lambda m: "\n" * m.group(0).count("\n"),
+                             path.read_text(encoding="utf-8"))
+        for m in ARTIFACT_PATH_RE.finditer(text):
+            rel = m.group(1).rstrip(".,;:")
+            if "*" in rel or "{" in rel:
+                continue
+            if not (ROOT / rel).exists():
+                line = text[:m.start()].count("\n") + 1
+                errors.append(f"{path.relative_to(ROOT).as_posix()}:{line}: "
+                              f"cited artifact does not exist: {rel}")
+    return errors
+
+
 def check_schema_contract() -> List[str]:
     """weave_moe/mega/knobs.py must be exactly the 14-knob / 3-category contract."""
     errors: List[str] = []
@@ -409,6 +439,11 @@ def main() -> None:
     errors.extend(contract_errors)
     print(f"[{'PASS' if not contract_errors else 'FAIL'}] 14-knob / 3-category schema "
           "contract (Spatial 5, Temporal 3, Implementation 6)")
+
+    artifact_errors = check_artifact_citations()
+    errors.extend(artifact_errors)
+    print(f"[{'PASS' if not artifact_errors else 'FAIL'}] cited results/ and data/ paths "
+          f"exist across {len(SCAN_DOCS)} documents")
 
     figure_errors = check_figures()
     errors.extend(figure_errors)

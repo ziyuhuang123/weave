@@ -280,7 +280,13 @@ class WeaveConfig:
                 continue
             field = _ENV_TO_FIELD.get(k)
             if field is not None and (k in allowed or allow_extra):
-                kwargs[field] = int(val) if field in _INT_FIELDS else val
+                if field in _INT_FIELDS:
+                    try:
+                        kwargs[field] = int(val)
+                    except ValueError:
+                        raise ValueError(f"{k}={val!r} is not an integer") from None
+                else:
+                    kwargs[field] = val
             elif allow_extra or k in extra_allowed:
                 extra_items.append((str(k), val))
             else:
@@ -304,7 +310,7 @@ class WeaveConfig:
         return env_key(self.to_env_dict())
 
     def is_empty(self) -> bool:
-        return not self.to_env_dict()
+        return self is COMPILED_DEFAULT_CONFIG or self == COMPILED_DEFAULT_CONFIG
 
     def merge(self, override: "WeaveConfig") -> "WeaveConfig":
         if override.is_empty():
@@ -327,6 +333,10 @@ _CPP_CFG_CACHE: Dict[WeaveConfig, Any] = {}
 
 def to_cpp_config(cfg: Optional[Any]):
     """Convert ``WeaveConfig`` (or dict / ``_C.WeaveLaunchConfig`` / None) to ``_C.WeaveLaunchConfig``."""
+    if type(cfg) is WeaveConfig:
+        cached = _CPP_CFG_CACHE.get(cfg)
+        if cached is not None:
+            return cached
     from .. import _C
     cpp_cls = getattr(_C, "WeaveLaunchConfig", None)
     if cpp_cls is None:
@@ -335,10 +345,11 @@ def to_cpp_config(cfg: Optional[Any]):
         return cpp_cls.startup_env()
     if isinstance(cfg, cpp_cls):
         return cfg
-    if isinstance(cfg, Mapping):
-        cfg = WeaveConfig.from_env(cfg, allow_extra=True, allow_precision=True)
     if not isinstance(cfg, WeaveConfig):
-        raise TypeError(f"expected WeaveConfig, dict, or _C.WeaveLaunchConfig; got {type(cfg).__name__}")
+        if isinstance(cfg, Mapping):
+            cfg = WeaveConfig.from_env(cfg, allow_extra=True, allow_precision=True)
+        else:
+            raise TypeError(f"expected WeaveConfig, dict, or _C.WeaveLaunchConfig; got {type(cfg).__name__}")
     with _CPP_CFG_LOCK:
         cached = _CPP_CFG_CACHE.get(cfg)
         if cached is not None:

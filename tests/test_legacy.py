@@ -51,7 +51,9 @@ def test_k_grouped_gemm_contiguous_tl() -> None:
     print('Testing k-grouped contiguous Triton GEMM:')
     for num_groups, m, n, major_a, major_b, _, aligned_ks_cpu, expected_k_per_group, _, k_alignment, use_psum_layout, accumulate, out_dtype in \
             enumerate_k_grouped_contiguous(torch.bfloat16):
-        # Legacy Triton kernels do not mask per-group K tails inside the BLOCK_SIZE_K loop.
+        # Per-group K tails are masked now: tests/test_legacy_k_grouped_tail.py pins that on
+        # CPU, and results/legacy_k_grouped_tail_cuda_b300.json records the 50-case BF16 CUDA
+        # run. This file still exercises only the 128-aligned BF16 cases.
         if use_psum_layout or k_alignment != 128 or not accumulate or out_dtype != torch.float:
             continue
 

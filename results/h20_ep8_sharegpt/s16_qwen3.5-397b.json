@@ -1,0 +1,53 @@
+{
+ "hw_id": "h20",
+ "device": "h20",
+ "cells": {
+  "qwen3.5-397b__S16": {
+   "model": "qwen3.5-397b",
+   "S": 16,
+   "official_dg_us": 126.05,
+   "weave_default_us": 123.1,
+   "weave_costmodel_us": 125.97,
+   "weave_costmodel_variant": "h64+comm",
+   "weave_best_us": 114.45,
+   "weave_best_variant": "h32x64+comm",
+   "speedup_default": 1.024,
+   "speedup_costmodel": 1.0006,
+   "speedup_best": 1.1014,
+   "bound_dedup_us": 40.9,
+   "bound_dedup_res": "memory",
+   "bound_raw_us": 40.9,
+   "bound_raw_res": "memory",
+   "pct_bound_dedup_best": 35.74,
+   "pct_bound_raw_best": 35.74,
+   "pct_bound_dedup_cm": 32.47,
+   "pct_bound_dedup_def": 33.23,
+   "all_us": {
+    "official_dg": 126.05,
+    "weave_default": 123.1,
+    "weave_costmodel": 125.97,
+    "h32": 118.02,
+    "h32+comm": 122.58,
+    "h32x64": 114.93,
+    "h32x64+comm": 114.45,
+    "h64": 133.62,
+    "h64+comm": 126.14,
+    "h16": 117.87,
+    "h16+comm": 121.34
+   },
+   "all_cos": {
+    "official_dg": 0.999624,
+    "weave_default": 0.999624,
+    "weave_costmodel": 0.999624,
+    "h32": 0.999624,
+    "h32+comm": 0.999624,
+    "h32x64": 0.999624,
+    "h32x64+comm": 0.999624,
+    "h64": 0.999624,
+    "h64+comm": 0.999624,
+    "h16": 0.999624,
+    "h16+comm": 0.999624
+   }
+  }
+ }
+}

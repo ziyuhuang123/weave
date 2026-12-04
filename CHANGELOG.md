@@ -18,13 +18,16 @@ Dates are commit dates.
 - Rank-imbalance cost term (`Variant.imbal_us`) and synthetic `hotrank` calibration points;
   archived final SM103 `fp8xfp4` (`results/costmodel/knobs_b300/`, holdout 54 cells geomean
   1.01159 / max regret 4.94%) and native `fp4xfp4` + `bf16` (`results/costmodel/b300_ep4_fp4/`,
-  8/8 holdout pass) datasets.
+  8/8 holdout sets pass the offline cost-model criteria) datasets.
 - Documentation set for first-time readers: [architecture](docs/architecture.md),
   [cost model](docs/cost-model.md) with a fully recomputed worked example,
   [benchmarks and reproduction](docs/benchmarks.md), [SGLang integration](docs/SGLANG_INTEGRATION.md),
   [FAQ](docs/faq.md), [CONTRIBUTING](CONTRIBUTING.md), [NOTICE](NOTICE), and this changelog.
-- `scripts/verify_docs_numbers.py`: recomputes every performance number quoted in the
-  documentation from the receipts in `results/` and `data/`. No GPU, no third-party dependency.
+- `scripts/verify_docs_numbers.py`: recomputes the published performance numbers from the
+  receipts in `results/`, `data/` and `tests/fixtures/` (302 checks). No GPU, no third-party
+  dependency. The documented numbers it does not cover are the `WEAVE_COMBINE_MERGE` prototype
+  measurements and columns 2-4 of the tuning guide's L0 comparison table, neither of which has
+  a shipped receipt; both places say so.
 - Runnable [`examples/`](examples/README.md): `minimal_multigpu.py` (single-node multi-GPU MoE
   checked against a PyTorch reference), `calibrate_costmodel.sh` (L0 → L1 → L2, with an
   `--offline-demo` L2 preview that needs no GPU), and `framework_integration.py` (the stable
@@ -91,7 +94,7 @@ Dates are commit dates.
   Temporal 3, Implementation 6), down from 21 earlier in the month. Knobs that did not survive
   ablation were removed from the public surface.
 - Global barriers between fused MoE operators removed on SM90.
-- MI308X two-node EP16 V70 kernel.
+- MI308X two-node EP16 champion kernel (`results/ep16_mi308x_v70_16gpu_champion.json`).
 - Two-stage auto-calibrator across SM10x / SM90 / CDNA3 and a runtime selector that needs no
   environment variables to be set by hand.
 - 90-cell three-hardware measurement ledger and four-panel WeaveProfiler timelines checked in.

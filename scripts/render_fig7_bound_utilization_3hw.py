@@ -23,8 +23,9 @@ The ledger ``results/bound_utilization_90cells_3hw.json`` is self-contained:
 re-rendering needs no external path.  ``--copy-to PATH`` additionally copies the PNG.
 
 Data provenance (all measured; nothing is estimated or simulated):
-  * latencies: the exact same files and selection rules as the paper Fig. 7
-    renderer (``render_fig1_speedup.py``: load_b300 / load_h20 / load_mi308x_ep16);
+  * latencies: the same upstream files and selection rules as the paper Fig. 7
+    speedup renderer, implemented here as load_sm103_latencies / load_h20_latencies /
+    load_mi308x_latencies (only reached with --rebuild);
   * bounds, all three rows: ``scripts/weave_bound.py`` (one function, theoretical
     peaks only, remote-only interconnect bytes, per-direction max(tx, rx)) on the
     ShareGPT ``*_S262144.pt`` routing sliced to [:S]; EP8 on SM103 / H20 (one node),

@@ -21,11 +21,12 @@ from . import costmodel as cm
 from .config import (SCATTER_COMM, WeaveConfig, act_row_bytes, get_startup_env,
                      sm_fraction, static_legal)
 from .fingerprint import default_mma_type, query_fingerprint, resolve_model_preset
+from .v2 import buffer_kernel_base
 
 BLACKWELL_TUPLES = [
-    ("bm16", "16:8:256", None), ("bm32", "32:16:128", None), ("bm64", "64:16:128", None),
-    ("bm80", "80:8:128:0:2", None), ("bm96", "96:16", "96:8"), ("bm128", "128:32:128:0:1", None),
-    ("bm192", "192:32", None), ("bm240", "240:24", "240:8"),
+    ("bm16", "16:8:128", None), ("bm32", "32:16:128", None), ("bm64", "64:16:128", None),
+    ("bm80", "80:8:128", None), ("bm96", "96:16:128", "96:8:128"), ("bm128", "128:32:128", None),
+    ("bm192", "192:32:128", None), ("bm240", "240:40:128", None),
 ]
 BLACKWELL_NVFP4_TUPLES = [
     ("bm16", "16:8", None), ("bm32", "32:16", None), ("bm64", "64:16", None),
@@ -74,33 +75,14 @@ def _blackwell_tuples_for(mma_type: str):
     return BLACKWELL_TUPLES
 
 
-# Extended-oracle knob combinations measured on B300 EP4 fp8xfp4 (full-knob sweep +
-# coordinate descent, 3 models x S{1024,16384} x {uniform,concentrated,zipf:1.5};
-# raw data results/costmodel/knobs_b300/). Entry: (name, GEMM1, GEMM2, extra WEAVE_* env).
-# Gating in _blackwell_knob_combos: rp must divide the token row; decoupled BM1!=BM2 is
-# excluded platform-wide pending correctness fix; dedup needs static conditions
-# (E/ep>=18, K<=10, H%512==0). WEAVE_READY_GROUP_SIZE is deliberately absent (>0 drops
-# tokens on SM103 until fixed).
+# Extended v2 knob combinations for Blackwell fp8xfp4 (derived from isolated ablation on v2
+# base + L0 hardware curves: BK=256 mid-small tiles, L0 dispatch SM throttle, and safe 20-warp
+# WEAVE_DISPATCH_WARPS=8 with <=60416 register pool and 4-chunk combine).
+# Entry: (name, GEMM1, GEMM2, extra WEAVE_* env).
 BLACKWELL_KNOB_COMBOS = [
-    ("bm256", "256:32", "256:32", {}),
-    ("bm64+bk256", "64:16:256:0:1", "64:16:256:0:1", {}),
-    ("bm128+rp1024", "128:32:128:0:1", "128:32:128:0:1", {"WEAVE_REG_PULL_BYTES": "1024"}),
-    ("bm32+rp4096", "32:16:128", "32:16:128", {"WEAVE_REG_PULL_BYTES": "4096"}),
-    ("bm96+epi3+rp4096", "96:16:128:0:3", "96:8:128:0:3", {"WEAVE_REG_PULL_BYTES": "4096"}),
-    # WEAVE_DEDUP_MODE=1 is measured but NOT shipped: its gain needs the rank's rows spread evenly
-    # over its experts (hot-expert share <=0.06 -> 0.82x at S=16384 concentrated), and it costs
-    # 10-27% as soon as one expert dominates (share >=0.17, every zipf cell measured). The runtime
-    # feature matrix carries no hot-expert column, so no non-negative coefficient on the available
-    # features separates the two regimes; offering it produced 30.3% max regret on the reference
-    # grid. See results/costmodel/knobs_b300/README.md and docs/TUNABLE_PARAMETERS.md section 8.
-    ("bm192+rp2048+d128", "192:32", "192:32",
-     {"WEAVE_REG_PULL_BYTES": "2048", "WEAVE_DISPATCH_ACTIVE_SMS": "128"}),
-    ("bm192+s24+epi2+rp2048+d128", "192:24:128:0:2", "192:24:128:0:2",
-     {"WEAVE_REG_PULL_BYTES": "2048", "WEAVE_DISPATCH_ACTIVE_SMS": "128"}),
-    ("bm192+s16+epi4+rp2048+d96", "192:16:128:6:4", "192:16:128:6:4",
-     {"WEAVE_REG_PULL_BYTES": "2048", "WEAVE_DISPATCH_ACTIVE_SMS": "96"}),
-    ("bm240+epi4+rp2048+d128", "240:24:128:0:4", "240:8:128:0:4",
-     {"WEAVE_REG_PULL_BYTES": "2048", "WEAVE_DISPATCH_ACTIVE_SMS": "128"}),
+    ("bm16+bk256", "16:8:256", "16:8:256", {}),
+    ("bm32+bk256", "32:16:256", "32:16:256", {}),
+    ("bm240asym", "240:24:128", "240:8:128", {}),
 ]
 
 
@@ -172,35 +154,79 @@ HOPPER_KNOB_COMBOS = [
 ]
 
 
+def _fp8_reg_pull_4w(hwp, row_bytes: int) -> int:
+    """Preferred 4-warp register-pull chunk from L0 b_w curve: 4096B when divisible and
+    at least as fast as the saturation floor, else hwp.reg_pull_bytes(4)."""
+    if hwp is None:
+        return 0
+    q = hwp.reg_pull_bytes(4, row_bytes=row_bytes)
+    if q <= 0:
+        return 0
+    if (row_bytes <= 0 or row_bytes % 4096 == 0) and hwp.b_w(4096) >= hwp.b_w(q):
+        return 4096
+    return q
+
+
 def _blackwell_knob_combos(ep: int, row_bytes: int, model_dims, hwp) -> List[cm.Variant]:
+    del model_dims
     out: List[cm.Variant] = []
-    # Decoupled BM1!=BM2 tiles are excluded from the B300 variant set and extended oracle
-    # until the correctness fix is verified.
-    dec_allow: set = set()  # TODO: re-enable after decoupled correctness fix
-    dedup_ok = True
-    if model_dims is not None:
-        E, K, H, I = model_dims
-        dedup_ok = (E // max(1, ep)) >= 18 and K <= 10 and H % 512 == 0
     for name, g1, g2, extra in BLACKWELL_KNOB_COMBOS:
         bm1, bm2 = cm.tuple_block_m(g1), cm.tuple_block_m(g2)
-        if bm1 != bm2 and name not in dec_allow:
-            continue
-        if extra.get("WEAVE_DEDUP_MODE") == "1" and not dedup_ok:
+        if bm1 != bm2:
             continue
         rp = int(extra.get("WEAVE_REG_PULL_BYTES", "0") or 0)
         if rp and row_bytes and row_bytes % rp:
             continue
         env = {"WEAVE_GEMM1_CONFIG": g1, "WEAVE_GEMM2_CONFIG": g2, **extra}
         out.append(cm.Variant(name=name, env=env, block_m=bm1, block_m2=bm2))
-    # L0-derived dispatch throttle on the large tile (B_in(D) plateaus near 96-128 SMs).
     if ep > 1 and hwp is not None:
-        d = hwp.dispatch_active_sms(4)
-        if 0 < d < hwp.num_sms:
-            out.append(cm.Variant(
-                name=f"bm192+d{d}",
-                env={"WEAVE_GEMM1_CONFIG": "192:32", "WEAVE_GEMM2_CONFIG": "192:32",
-                     "WEAVE_DISPATCH_ACTIVE_SMS": str(d)},
-                block_m=192, block_m2=192))
+        rp4 = _fp8_reg_pull_4w(hwp, row_bytes)
+        d4 = hwp.dispatch_active_sms(4)
+        # L0-derived 4-warp SM throttle on large tiles (avoids all-SM ingress contention)
+        if 0 < d4 < hwp.num_sms:
+            if rp4 > 0:
+                for bname, g1, g2 in (("bm192", "192:32:128", "192:32:128"),
+                                      ("bm240", "240:40:128", "240:40:128")):
+                    bm = cm.tuple_block_m(g1)
+                    out.append(cm.Variant(
+                        name=f"{bname}+rp{rp4}+d{d4}",
+                        env={"WEAVE_GEMM1_CONFIG": g1, "WEAVE_GEMM2_CONFIG": g2,
+                             "WEAVE_REG_PULL_BYTES": str(rp4),
+                             "WEAVE_DISPATCH_ACTIVE_SMS": str(d4)},
+                        block_m=bm, block_m2=bm))
+            else:
+                out.append(cm.Variant(
+                    name=f"bm192+d{d4}",
+                    env={"WEAVE_GEMM1_CONFIG": "192:32:128", "WEAVE_GEMM2_CONFIG": "192:32:128",
+                         "WEAVE_DISPATCH_ACTIVE_SMS": str(d4)},
+                    block_m=192, block_m2=192))
+        # L0-derived 8-warp ingress (20-warp CTA with <=60416 reg pool, rp capped at 2048B)
+        b_in_8 = hwp.b_in_gbps.get("8") or []
+        b_in_4 = hwp.b_in_gbps.get("4") or []
+        peak_8 = max((float(b) for _, b in b_in_8), default=0.0)
+        peak_4 = max((float(b) for _, b in b_in_4), default=0.0)
+        if peak_8 > 1.05 * peak_4:
+            rp8 = 2048 if (row_bytes <= 0 or row_bytes % 2048 == 0) else 0
+            d8 = hwp.dispatch_active_sms(8)
+            dw_tag = f"+dw8+rp{rp8}" if rp8 else "+dw8"
+            dw_env: Dict[str, str] = {"WEAVE_DISPATCH_WARPS": "8"}
+            if rp8:
+                dw_env["WEAVE_REG_PULL_BYTES"] = str(rp8)
+            for bname, g1, g2 in (("bm64", "64:16:128", "64:16:128"),
+                                  ("bm128", "128:32:128", "128:32:128"),
+                                  ("bm192", "192:32:128", "192:32:128"),
+                                  ("bm240", "240:40:128", "240:40:128")):
+                bm = cm.tuple_block_m(g1)
+                out.append(cm.Variant(
+                    name=f"{bname}{dw_tag}",
+                    env={"WEAVE_GEMM1_CONFIG": g1, "WEAVE_GEMM2_CONFIG": g2, **dw_env},
+                    block_m=bm, block_m2=bm))
+            if 0 < d8 < hwp.num_sms:
+                out.append(cm.Variant(
+                    name=f"bm192{dw_tag}+d{d8}",
+                    env={"WEAVE_GEMM1_CONFIG": "192:32:128", "WEAVE_GEMM2_CONFIG": "192:32:128",
+                         **dw_env, "WEAVE_DISPATCH_ACTIVE_SMS": str(d8)},
+                    block_m=192, block_m2=192))
     return out
 
 
@@ -219,13 +245,24 @@ def variants_roofline(family: str, hw=None, hwp=None, ep: int = 1, row_bytes: in
             out.append(cm.Variant(name=name, env={"WEAVE_GEMM1_CONFIG": g1, "WEAVE_GEMM2_CONFIG": g2},
                                   block_m=cm.tuple_block_m(g1), block_m2=cm.tuple_block_m(g2)))
         if ep > 1:
-            if mma != "fp4xfp4" and hwp is not None:
+            if mma == "bf16" and hwp is not None:
                 q = hwp.reg_pull_bytes(4, row_bytes=row_bytes)
                 if q > 0:
                     for name, g1, g2 in tuples:
                         bm = cm.tuple_block_m(g1)
                         if bm < 64:
                             continue
+                        g2 = g2 or g1
+                        out.append(cm.Variant(
+                            name=f"{name}+rp{q}",
+                            env={"WEAVE_GEMM1_CONFIG": g1, "WEAVE_GEMM2_CONFIG": g2,
+                                 "WEAVE_REG_PULL_BYTES": str(q)},
+                            block_m=bm, block_m2=cm.tuple_block_m(g2)))
+            elif mma not in ("fp4xfp4", "bf16") and hwp is not None:
+                q = _fp8_reg_pull_4w(hwp, row_bytes)
+                if q > 0:
+                    for name, g1, g2 in tuples:
+                        bm = cm.tuple_block_m(g1)
                         g2 = g2 or g1
                         out.append(cm.Variant(
                             name=f"{name}+rp{q}",
@@ -405,6 +442,17 @@ def design_roofline(num_experts: int, num_topk: int, world: int, s_max: int,
             pts.append(dict(kind="comm", a=a_c, t_r=t_r, kr=num_topk))
             if a_c >= (num_topk + 1) // 2:
                 pts.append(dict(kind="concentrated", a=a_c, t_r=t_r))
+            # Hotspot points: same experts/rows/k_tiles range as the comm points above,
+            # but one expert carries hot_pct% of the tokens, so hot_rows >> rows/experts.
+            # Without these the `hot` coefficient is only identified where hot_rows equals
+            # the mean, and every variant is mispredicted on skewed traffic.
+            # A token hits an expert at most once, so the hot expert tops out at
+            # rows/num_topk while the mean is rows/a_c: hot_pct must exceed
+            # 100*num_topk/a_c for the hotspot to rise above the mean at all.
+            if a_c > num_topk:
+                for hp in (55, 90):
+                    if hp * a_c > 100 * num_topk:
+                        pts.append(dict(kind="skew", a=a_c, t_r=t_r, hot_pct=hp))
             # Rank imbalance: the hot rank carries >=2x (and ~3x) the mean row count.
             # fp4xfp4/bf16 and cdna3 add their own imbalanced points below; cover other paths here.
             if _canon_mma(mma_type) not in ("fp4xfp4", "bf16") and family != "cdna3":
@@ -433,7 +481,7 @@ def design_roofline(num_experts: int, num_topk: int, world: int, s_max: int,
                                (0.40, 0.65), (0.30, 0.65)):
                     pts.append(dict(kind="imbalanced", a=a_c, t_r=t_r,
                                     hot_share=hs, hot_expert_share=he))
-    # Purely synthetic k-hot-of-m points (COMMON_RULES #12: zero natural/validation routings).
+    # Purely synthetic k-hot-of-m points: no natural or validation routing generator is used.
     # Covers the "many active experts + few very hot experts" regime across all 3 platforms
     # using off-grid S values strictly disjoint from HOLDOUT_S and REFERENCE_S.
     a_c = min(250, epr)
@@ -494,7 +542,8 @@ def build_calibration_topk(point: Dict[str, Any], num_experts: int, num_topk: in
                            world: int, seed: int = 20261126) -> Tuple[List[List[int]], int, str, int]:
     """Build deterministic purely synthetic ``(topk, S, tag, weight_seed)`` for one calibration point.
 
-    Never invokes ``workload.make_routing`` (COMMON_RULES #12).
+    Never invokes ``workload.make_routing``, so calibration shares no routing generator
+    with validation.
     """
     p = point
     kind = p["kind"]
@@ -537,6 +586,9 @@ def build_calibration_topk(point: Dict[str, Any], num_experts: int, num_topk: in
     if kind == "concentrated":
         topk, s = cm.grid_topk_concentrated(num_experts, num_topk, world, p["a"], p["t_r"])
         return topk, s, f"conc_a{p['a']}_t{p['t_r']}", seed + 43 * p["t_r"] + p["a"]
+    if kind == "skew":
+        topk, s = cm.grid_topk_skew(num_experts, num_topk, world, p["a"], p["t_r"], p["hot_pct"])
+        return topk, s, f"skew_a{p['a']}_t{p['t_r']}_h{p['hot_pct']}", seed + 59 * p["t_r"] + p["a"] + p["hot_pct"]
     if kind == "hotrank":
         topk, s = cm.grid_topk_hotrank(num_experts, num_topk, world, p["a"], p["t_r"], p["k_hot"], p["hot_rank"])
         return topk, s, f"hot_a{p['a']}_t{p['t_r']}_k{p['k_hot']}", seed + 59 * p["t_r"] + 7 * p["k_hot"] + p["a"]
@@ -767,7 +819,9 @@ def worker(local_rank: int, args):
                     "+ Graham single-CU straggler span_us + global combine mean_rows")
             method["amd_artifacts"] = {name: wl.artifacts[name] for name in arm_names}
         prof = cm.OpProfile(
-            hw_id=hw.hw_id, model=dict(E=E, K=K, H=H, I=I, shared=0, mma_type=mma, ep=world),
+            hw_id=hw.hw_id,
+            model=dict(E=E, K=K, H=H, I=I, shared=0, mma_type=mma, ep=world,
+                       kernel_base=buffer_kernel_base(wl.buffer)),
             base_env=base, variants=variants, method=method)
         startup = get_startup_env()
         out = Path(args.out) if args.out else cm.op_profile_path(

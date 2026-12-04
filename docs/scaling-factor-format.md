@@ -1,6 +1,17 @@
-# DeepGEMM Scaling Factor Format
+# Scaling Factor Format
 
-This document specifies the scaling factor (SF) tensor contract for DeepGEMM's FP8/FP4 GEMM APIs: required shapes, dtypes, strides, the transform pipeline, and how to call the APIs correctly. Source of truth:
+This document specifies the scaling factor (SF) tensor contract for the FP8/FP4 GEMM APIs in
+this repository (`weave_moe`, inherited from DeepGEMM): required shapes, dtypes, strides, the
+transform pipeline, and how to call the APIs correctly. All examples import `weave_moe`.
+
+The low-level GEMM and SF entry points (`transform_sf_into_required_layout`,
+`k_grouped_fp8_gemm_tn_contiguous`, `set_mk_alignment_for_contiguous_layout`, ...) are
+re-exported from the compiled `weave_moe._C` extension and only exist when it loaded
+(`weave_moe/__init__.py:134`). On a CPU-only or ROCm install the layout helpers raise
+`RuntimeError: weave_moe._C.<name> requires the compiled CUDA extension` rather than
+returning a wrong result (`weave_moe/utils/layout.py:14-29`).
+
+Source of truth:
 
 - `csrc/apis/layout.hpp` — SF transform dispatch (`transform_sf_into_required_layout`, `transform_k_grouped_sf_into_required_layout`)
 - `csrc/utils/layout.hpp` — SF layout validation (`check_sf_layout`)
@@ -237,7 +248,7 @@ Note the k-grouped packed SF is plain contiguous `[packed_sf_k, mn]` — unlike 
 ### 5.3 Example: k-grouped with float32 SFs (non-PSUM)
 
 ```python
-import torch, deep_gemm
+import torch, weave_moe
 
 gran_k, k_alignment = 32, 128
 weave_moe.set_mk_alignment_for_contiguous_layout(k_alignment)

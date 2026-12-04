@@ -10,6 +10,7 @@ import torch.distributed as dist
 
 import weave_moe
 from weave_moe.mega import SymmBuffer
+from weave_moe.mega.precision import symm_buffer_precision
 from weave_moe.utils import per_token_cast_to_fp4, per_token_cast_to_fp8
 from weave_moe.utils.dist import init_dist
 
@@ -357,13 +358,24 @@ def _worker(local_rank, port):
                 _graph_lifecycle(fixture, buffer, case, clamp)
             finally:
                 buffer.destroy()
-        # The SM10x fp8xfp8 weight spelling and the situ activation were removed;
-        # both must be refused on the host instead of launched (see corr07_1_situ).
-        _assert_rejected(lambda: SymmBuffer(group, NUM_EXPERTS, NUM_TOKENS, 2, HIDDEN,
-                                            INTERMEDIATE, mma_type='fp8xfp8'), 'legacy fp8xfp8 buffer')
+        # The situ activation must be refused on the host instead of launched
+        # (item_corr07_1_situ in test_corr_gpu_contracts.py covers exactly that).
         _assert_rejected(lambda: SymmBuffer(group, NUM_EXPERTS, NUM_TOKENS, 2, HIDDEN,
                                             INTERMEDIATE, mma_type='fp8xfp4',
                                             activation='situ'), 'situ activation')
+        # The SM10x fp8xfp8 weight spelling is kept on purpose: it builds the
+        # fp8xfp4-layout buffer for FP8-E4M3 weights (precision.py module docstring),
+        # and csrc/apis/mega_moe.hpp:411 generates it itself for FP8 weights. It is
+        # backend 0, not the SM90 backend 2, so it must be accepted here.
+        legacy = SymmBuffer(group, NUM_EXPERTS, NUM_TOKENS, 2, HIDDEN, INTERMEDIATE,
+                            mma_type='fp8xfp8')
+        try:
+            if legacy.mma_type != 'fp8xfp8':
+                raise AssertionError(f'legacy fp8xfp8 buffer mma_type={legacy.mma_type!r}')
+            if symm_buffer_precision(legacy.mma_type) != 'fp8xfp4':
+                raise AssertionError('the legacy fp8xfp8 buffer must serve the fp8xfp4 backend')
+        finally:
+            legacy.destroy()
         _base_reuse(group)
         for mma_type in ('bf16xbf16', 'fp8xfp4'):
             buffer = SymmBuffer(group, NUM_EXPERTS, NUM_TOKENS, 3, HIDDEN, INTERMEDIATE,

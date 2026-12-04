@@ -13,7 +13,7 @@ Accepted spellings (case-insensitive, surrounding blanks ignored):
 ====  ===========  =============  ==================================  ===========
 code  canonical    aliases        backend kernel                      hardware
 ====  ===========  =============  ==================================  ===========
-0     fp8xfp4      --             sm100_fp8_fp4_mega_moe.cuh          SM10x
+0     fp8xfp4      --             sm100_fp8_fp4_mega_moe_inference.cuh SM10x
 1     fp4xfp4      nvfp4          sm100_fp4_fp4_mega_moe.cuh          SM10x
 2     fp8xfp8      fp8            sm90_fp8_mega_moe.cuh / gfx942 .co  SM90 / MI308X
 3     bf16         bf16xbf16      sm100_bf16_mega_moe.cuh             SM10x
@@ -72,7 +72,7 @@ SUPPORTED_PRECISIONS: Mapping[str, Tuple[str, ...]] = {
     "cdna3": ("fp8xfp8",),
 }
 _BACKEND_KERNELS: Mapping[str, str] = {
-    "fp8xfp4": "sm100_fp8_fp4_mega_moe.cuh",
+    "fp8xfp4": "sm100_fp8_fp4_mega_moe_inference.cuh",
     "fp4xfp4": "sm100_fp4_fp4_mega_moe.cuh",
     "fp8xfp8": "sm90_fp8_mega_moe.cuh",
     "bf16": "sm100_bf16_mega_moe.cuh",
@@ -135,6 +135,10 @@ def arch_from_capability(capability, is_hip: bool = False) -> Optional[GpuArch]:
     return None
 
 
+_ARCH_MISS = object()
+_GPU_ARCH_CACHE: dict = {}
+
+
 def current_gpu_arch(device=None) -> Optional[GpuArch]:
     """Family of ``device`` (default: the current CUDA device); ``None`` if unknown."""
     try:
@@ -142,15 +146,32 @@ def current_gpu_arch(device=None) -> Optional[GpuArch]:
     except Exception:
         return None
     try:
-        if not torch.cuda.is_available():
+        cuda_mod = torch.cuda
+        is_avail_fn = cuda_mod.is_available
+        get_cap_fn = cuda_mod.get_device_capability
+        hip_ver = getattr(torch.version, "hip", None)
+        if device is not None:
+            if getattr(device, "type", "cuda") != "cuda":
+                return None
+            dev_key = getattr(device, "index", device)
+        else:
+            dev_key = None
+        props_fn = getattr(cuda_mod, "get_device_properties", None) if hip_ver else None
+        cache_key = (id(is_avail_fn), id(get_cap_fn), id(props_fn), hip_ver, dev_key)
+        hit = _GPU_ARCH_CACHE.get(cache_key, _ARCH_MISS)
+        if hit is not _ARCH_MISS:
+            return hit
+        if not is_avail_fn():
             return None
-        if device is not None and getattr(device, "type", "cuda") != "cuda":
-            return None
-        if getattr(torch.version, "hip", None):
-            props = torch.cuda.get_device_properties(device)
+        if hip_ver:
+            props = cuda_mod.get_device_properties(device)
             gcn = str(getattr(props, "gcnArchName", "") or "").split(":")[0].lower()
-            return GpuArch("cdna3", gcn) if gcn.startswith("gfx94") else None
-        return arch_from_capability(torch.cuda.get_device_capability(device))
+            res = GpuArch("cdna3", gcn) if gcn.startswith("gfx94") else None
+        else:
+            res = arch_from_capability(get_cap_fn(device))
+        if len(_GPU_ARCH_CACHE) < 64:
+            _GPU_ARCH_CACHE[cache_key] = res
+        return res
     except Exception:
         return None
 
@@ -217,6 +238,12 @@ def resolve_weave_precision(mma_type=None, precision_mode=None,
     layout mismatch and raises ``ValueError`` instead of launching the wrong
     kernel on the buffer.
     """
+    if (mma_type is None and precision_mode is None and buffer_precision is not None
+            and environ is None
+            and os.environ.get("WEAVE_PRECISION_MODE") is None
+            and os.environ.get("WEAVE_KNOB_PRECISION_MODE") is None
+            and (arch is None or buffer_precision in SUPPORTED_PRECISIONS[arch.family])):
+        return buffer_precision
     explicit = []
     if not is_auto(mma_type):
         explicit.append((canonical_precision(mma_type), f"mma_type={mma_type!r}"))
@@ -293,6 +320,23 @@ def amd_ep8_prebuilt_supported(num_experts: int, num_topk: int,
     return (int(num_experts), int(num_topk), int(hidden), int(intermediate_hidden)) in AMD_EP8_PREBUILT_SHAPES
 
 
+def fp8xfp4_intermediate_align(kernel_base: Optional[str] = None) -> int:
+    """Required ``intermediate_hidden`` alignment for SM10x fp8xfp4, per kernel base.
+
+    v1 stores one UE8M0 byte per 32 elements in M-major rows that must be 16B TMA
+    aligned, so ``I % 512`` (``layout/mega_moe.cuh:390`` asserts ``num_bytes % 16``).
+    The v2 bases only assert ``intermediate_hidden % block_k == 0`` with a default
+    ``block_k`` of 128 (``csrc/apis/mega_moe_v2.cpp:214-219,305``).
+
+    Measured on b300 at H=2048: I=768 fails to build on v1 with that assertion, and
+    builds, launches and matches the FP32 reference on v2 (cos 0.9968442916870117).
+    See ``results/mega_moe/fp8xfp4_i_alignment_v1_v2.json``.
+    """
+    from .v2 import kernel_base as _env_base, normalize_kernel_base
+    base = normalize_kernel_base(kernel_base, default=_env_base(), allow_sgl=True)
+    return 512 if base == "v1" else 128
+
+
 def check_shape_precision_supported(
     num_experts: int,
     num_topk: int,
@@ -301,12 +345,15 @@ def check_shape_precision_supported(
     precision: str,
     family: str,
     ep: int,
+    *,
+    kernel_base: Optional[str] = None,
 ) -> Optional[str]:
     """Return a human-readable rejection reason if ``(shape, precision, family, ep)`` violates
     the C++/CUDA/HIP kernel legality assertions, or ``None`` if fully legal.
 
     Sources verified:
-      - SM10x fp8xfp4: ``sm100_fp8_fp4_mega_moe.cuh:2416``, ``csrc/apis/mega_moe.hpp``
+      - SM10x fp8xfp4: ``v2_inference/impls/sm100_fp8_fp4_mega_moe_inference.cuh``,
+        ``csrc/apis/mega_moe.hpp`` (the legacy v1 fp8xfp4 kernel was removed)
       - SM10x fp4xfp4: ``csrc/jit_kernels/heuristics/nvfp4_mega_moe.hpp:58,129``
       - SM10x bf16:    ``csrc/apis/mega_moe.hpp:94``, ``sm100_bf16_mega_moe.cuh:1312-1322``
       - SM90  fp8xfp8: ``csrc/apis/sm90_mega.hpp:34-43``, ``sm90_mega_moe.hpp:612-613``
@@ -338,8 +385,10 @@ def check_shape_precision_supported(
         if prec == "fp8xfp4":
             if H % 512 != 0:
                 return f"fp8xfp4 on SM10x requires hidden % 512 == 0 (got H={H})"
-            if I % 128 != 0:
-                return f"fp8xfp4 on SM10x requires intermediate_hidden % 128 == 0 (got I={I})"
+            i_align = fp8xfp4_intermediate_align(kernel_base)
+            if I % i_align != 0:
+                return (f"fp8xfp4 on SM10x requires intermediate_hidden % {i_align} == 0 "
+                        f"(got I={I})")
         elif prec == "fp4xfp4":
             if H % 512 != 0:
                 return f"fp4xfp4 on SM10x requires hidden % 512 == 0 (got H={H})"

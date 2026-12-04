@@ -346,10 +346,11 @@ __device__ __forceinline__ void wave_join() {
     __builtin_amdgcn_wave_barrier();
 }
 
-// 128-byte FIC2 RC RDMA_WRITE descriptor.  The 2026-11-09 2x1 probe captured
-// a successful CPU SQE, replaced only GPU-owned fields, and proved the exact
-// GPU WQE with zero-byte expected/actual diff, a successful CQE and 64 KiB
-// full-byte verification in both directions.  For a non-inline one-SGE write:
+// 128-byte FIC2 RC RDMA_WRITE descriptor.  The layout was validated by capturing
+// a successful CPU SQE, replacing only GPU-owned fields, and diffing the resulting
+// GPU WQE against it (zero-byte expected/actual difference), with a successful CQE
+// and 64 KiB full-byte verification in both directions.  That probe's receipt is not
+// shipped with this repository.  For a non-inline one-SGE write:
 // word0 byte1 is the SGE count (1), word1 has ctrl=0 followed by the 24-bit
 // local cid, word3 carries OSN in bits 31:16, and word4 bit24 is SE.  Word 0
 // bits 31:16 carry our completion request tag in the provider request-id field.

@@ -2,10 +2,14 @@
 
 Reads the raw per-cell arm measurements written by tests/bench_costmodel_e2e.py and recomputes
 geomean(model/oracle), max regret and model/compiled_default, separately for the two disjoint
-grids required by COMMON_RULES 12:
+grids (calibration is synthetic-only and shares no routing with either):
 
   hold9  S 2048/6144/12288 x zipf:0.7/1.2/2.0   <- pass/fail is judged here
   ref24  S 1024/4096/8192/16384 x uniform/skew/zipf:1.0/zipf:1.5/concentrated/spread
+
+The raw per-model receipts are not shipped (raw-data rule). For hold9 the tool falls back to
+the shipped per-cell projection ``val2_hold9_summary.json``; ref24 raw stays on the calibration
+source branch and is reported missing when absent.
 
 Also reports the speedup over the W3 selection, defined as the cost-model argmin restricted to
 the W3 candidate set (the BM ladder + its L0 register-pull rungs), and audits that the operator
@@ -27,7 +31,7 @@ HOLD_ROUTING = ("zipf:0.7", "zipf:1.2", "zipf:2.0")
 REF_S = (1024, 4096, 8192, 16384)
 REF_ROUTING = ("uniform", "skew", "zipf:1.0", "zipf:1.5", "concentrated", "spread")
 W3_NAMES = {"bm16", "bm32", "bm64", "bm80", "bm96", "bm128", "bm192", "bm240"}
-SYNTHETIC_KINDS = {"grid", "comm", "concentrated", "hotrank"}
+SYNTHETIC_KINDS = {"grid", "comm", "concentrated", "hotrank", "skew"}
 
 
 def geomean(xs: List[float]) -> Optional[float]:
@@ -66,6 +70,15 @@ def cell_metrics(cell: Dict) -> Optional[Dict]:
     )
 
 
+def _expand_summary_cell(c: Dict) -> Dict:
+    """Expand a shipped hold9 summary cell into the raw cell shape cell_metrics reads."""
+    arms = {n: dict(median_us=v, status=c.get("arms_bad", {}).get(n, "ok"))
+            for n, v in c["arms_us"].items()}
+    return dict(S=c["S"], routing=c["routing"], arms=arms,
+                model=dict(pick=c["pick"], us=c["model_us"], accuracy_cos=c["accuracy_cos"]),
+                predicted_us=c.get("predicted_us"))
+
+
 def summarize(rows: List[Dict]) -> Dict:
     ok = [r for r in rows if r]
     if not ok:
@@ -96,7 +109,7 @@ def audit_calibration(op: Dict) -> Dict:
            or v.get("env", {}).get("WEAVE_DISPATCH_WARPS") == "8"
            or v.get("env", {}).get("WEAVE_SCATTER_WARPS") == "8"
            or v.get("env", {}).get("WEAVE_READY_GROUP_SIZE", "0") not in ("0", "", None)]
-    # COMMON_RULES 12: calibration must cover a rank carrying >= 2x the mean row count.
+    # Calibration must cover a rank carrying >= 2x the mean row count, built synthetically.
     pm = op.get("model") or {}
     K, world = int(pm.get("K", 0)), int(pm.get("ep", 0))
     hot = []
@@ -159,11 +172,21 @@ def main() -> int:
         per_model, all_rows = {}, []
         for m in args.models.split(","):
             p = root / f"val2_{m}_{grid}.json"
-            if not p.is_file():
+            if p.is_file():
+                doc = json.loads(p.read_text(encoding="utf-8"))
+                cells = doc.get("cells") or []
+                hw_id = (doc.get("hw") or {}).get("hw_id")
+                device = (doc.get("hw") or {}).get("device_name")
+            elif grid == "hold9" and (root / "val2_hold9_summary.json").is_file():
+                # The raw per-model hold9 receipts are not shipped (raw-data rule); the
+                # per-cell summary projection carries the same medians/predictions.
+                summ = json.loads((root / "val2_hold9_summary.json").read_text(encoding="utf-8"))
+                cells = [_expand_summary_cell(c) for c in summ["cells"] if c["model"] == m]
+                hw_id = (summ.get("per_model") or {}).get(m, {}).get("hw_id")
+                device = (summ.get("per_model") or {}).get(m, {}).get("device")
+            else:
                 report["missing"].append(str(p))
                 continue
-            doc = json.loads(p.read_text(encoding="utf-8"))
-            cells = doc.get("cells") or []
             rows = [cell_metrics(c) for c in cells]
             got = {(r["S"], r["routing"]) for r in rows if r}
             want = {(s, r) for s in s_exp for r in r_exp}
@@ -171,8 +194,7 @@ def main() -> int:
                                 failed_cells=[dict(S=c["S"], routing=c["routing"], error=c.get("error"))
                                               for c in cells if c.get("error")],
                                 missing_cells=sorted(want - got),
-                                hw_id=(doc.get("hw") or {}).get("hw_id"),
-                                device=(doc.get("hw") or {}).get("device_name"))
+                                hw_id=hw_id, device=device)
             all_rows.extend(rows)
         report["grids"][grid] = dict(per_model=per_model, overall=summarize(all_rows))
     for m in args.models.split(","):

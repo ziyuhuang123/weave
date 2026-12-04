@@ -522,8 +522,8 @@ sm100_bf16_mega_moe_impl(void* y,
             ? weave_total_tokens
             : cute::min(selected_v_head, weave_total_tokens);
 
-        // SM 0 streaming scheduler & independent partial-SM dispatch throttle
-        // (mirrors sm100_fp8_fp4_mega_moe): with WEAVE_SM0_STREAM_SCHED = 1,
+        // SM 0 streaming scheduler & independent partial-SM dispatch throttle:
+        // with WEAVE_SM0_STREAM_SCHED = 1,
         // SM 0 leaves the pull queue and SMs 1..N-1 own the dense warp-start
         // range; with WEAVE_DISPATCH_ACTIVE_SMS = D > 0, only D SMs pull
         // remote tokens while the rest proceed to the GEMM / cleanup barriers.

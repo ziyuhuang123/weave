@@ -162,13 +162,45 @@ def get_ext_modules():
         CUDAExtension(
             name="weave_moe._C",
             sources=["csrc/python_api.cpp", "csrc/apis/mega_moe_v2.cpp", "csrc/v2/python_api_v2.cpp"],
+            depends=_extension_depends(),
             include_dirs=build_include_dirs,
-            libraries=["cudart"],
+            # csrc/jit/compiler.hpp calls NVRTC directly. Without -lnvrtc the
+            # extension carries undefined nvrtc* symbols and only imports when
+            # something else already loaded libnvrtc globally; otherwise
+            # weave_moe silently degrades to its CPU-only API.
+            libraries=["cudart", "nvrtc"],
             library_dirs=[f"{CUDA_HOME}/lib64"],
             extra_compile_args=cxx_flags,
             extra_link_args=link_flags,
         )
     ]
+
+
+def _extension_depends() -> list:
+    """Headers the extension is built from, so editing one triggers a rebuild.
+
+    setuptools only compares `sources + depends` against the built .so; without
+    this, touching a header leaves the extension "up to date" and silently ships
+    the old binary. Every include root that reaches the three translation units
+    is listed, including the device headers under weave_moe/include.
+    """
+    roots = [
+        "csrc",
+        "weave_moe/include",
+        "third-party/deep_jit/include",
+        "third-party/cutlass/include",
+    ]
+    suffixes = {".h", ".hpp", ".cuh", ".inl"}
+    depends = []
+    for root in roots:
+        base = Path(current_dir) / root
+        if not base.is_dir():
+            continue
+        depends.extend(
+            str(path) for path in sorted(base.rglob("*"))
+            if path.is_file() and path.suffix in suffixes
+        )
+    return depends
 
 
 def _copy_tree_overwrite(src: Path, dst: Path) -> None:

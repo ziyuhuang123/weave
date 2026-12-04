@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""NVFP4 per-row link benchmark and A/B harness (Section C / WEAVE_PULL_EARLY_WEIGHT).
+"""NVFP4 per-row link benchmark and A/B harness for ``WEAVE_PULL_EARLY_WEIGHT``.
 
-Routing modes (kept separate on purpose, COMMON_RULES rule 12):
+Routing modes (kept separate on purpose, so calibration never sees a holdout routing):
   synth      exactly `a` active local experts x `r` *received* rows each, built as a
              synthetic grid (calibration-legal, never the holdout generator)
   zipf:x     natural Zipf routing from weave_moe.mega.workload.make_routing (holdout)

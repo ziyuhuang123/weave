@@ -125,16 +125,32 @@ python scripts/release.py --build --sdist-only --check --verify \
 
 ### What `--check` and `--verify` validate
 
-1. **Archive audit (`--check`)**:
-   - `twine check` (when `twine` is installed) + built-in structural validation.
-   - Required files present: `LICENSE`, `NOTICE`, `THIRD_PARTY_LICENSES`, CUTLASS `LICENSE.txt`,
-     CUTLASS/CuTe & DeepJIT headers, AMD EP8/EP16 sources, `hwprobe/{mb.cu,mb.hip}`, bundled
-     `profiles/*.json`, and `_C.pyi`.
-   - Research/test/proprietary directories absent (`tests/`, `data/`, `results/`, `docs/`,
-     `ablation/`, `baselines/`, `examples/`, `third-party/cutlass/python/`, `tilelang_ops/`).
-   - No stale `.so`/`.co`/`.cubin`/`.o` binaries in sdist, LF line endings on all `.sh` files,
-     and `nm -D` confirms CUDA wheel `_C.so` exports only `PyInit__C`.
-   - Zero hits on sanitization scan across all packaged text files.
+1. **Archive audit (`--check`)**: `twine check` (when `twine` is installed) + built-in structural
+   validation. The sdist and the wheel are audited separately and do not require the same files:
+   `weave_moe/THIRD_PARTY_LICENSES` and `weave_moe/_C.pyi` are *generated* by `build_py`
+   (`setup.py` `prepare_licenses()` / `generate_pyi_file()`), so they exist in the wheel only.
+   The sdist instead carries their sources (`NOTICE`, `scripts/generate_pyi.py`), plus the
+   DeepJIT headers that are compiled into `weave_moe._C` at build time and are therefore not
+   needed in the wheel.
+
+   | Check | sdist | wheel |
+   |---|---|---|
+   | Required by name | `LICENSE`, `NOTICE`, `README.md`, `pyproject.toml`, `setup.py`, `MANIFEST.in`, `scripts/generate_pyi.py`, CUTLASS `LICENSE.txt`, `hwprobe/mb.cu`, `hwprobe/mb.hip` | `weave_moe/THIRD_PARTY_LICENSES`, `hwprobe/mb.cu`, `hwprobe/mb.hip` |
+   | CuTe / CUTLASS headers | ≥ 100 / ≥ 600 | same, but only for a CUDA wheel (compiled `_C`) |
+   | DeepJIT headers | ≥ 20 | not shipped, not required |
+   | Bundled `profiles/*.json` | ≥ 28 | ≥ 28 |
+   | AMD EP8 / EP16 sources | ≥ 15 / ≥ 40 | ≥ 15 / ≥ 40 |
+   | `_C.pyi` | not shipped | ≥ 1 |
+   | License files (`LICENSE`, `NOTICE`, `THIRD_PARTY_LICENSES`, `LICENSE.txt`) | not counted (`LICENSE`/`NOTICE`/CUTLASS `LICENSE.txt` are required by name above) | ≥ 2 |
+   | Research/test/proprietary directories rejected | yes | not audited (excluded by construction) |
+   | Stale `.so`/`.co`/`.cubin`/`.o`/`.pyc`/`.pyo` rejected | yes | not audited (a CUDA wheel legitimately carries `_C.so`) |
+   | `nm -D --defined-only` exports exactly `PyInit__C` | n/a | yes, when `_C.so` is present and `nm` is installed |
+
+   The rejected directories are `tests/`, `data/`, `results/`, `docs/`, `ablation/`, `baselines/`,
+   `examples/`, `third-party/cutlass/python/` and `third-party/tilelang_ops/`. Both audits also
+   require LF line endings on every packaged `.sh` file and zero hits on the sanitization scan
+   across all packaged text files. A failure reports `missing_required`, `bad_paths`, `crlf_sh`
+   and `sanitize_hits` so the offending entries can be identified.
 2. **Post-install verification (`--verify`, via [`scripts/verify_pkg.py`](../scripts/verify_pkg.py))**:
    - Fresh `venv_sdist` and `venv_wheel`, installed with `pip install --no-build-isolation --no-deps`.
    - Executed from `cwd=/tmp` (outside the source tree) with an empty `WEAVE_COSTMODEL_DIR` so

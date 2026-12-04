@@ -21,6 +21,7 @@ from __future__ import annotations
 import sys
 import types
 import unittest
+import warnings
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -136,6 +137,77 @@ class RegretGuardTest(unittest.TestCase):
         loaded_h20 = types.SimpleNamespace(
             profile=p_h20, coeff_table=cm.pack_coeff_table(p_h20, tuple(p_h20.block_ms())))
         self.assertEqual(per._host_default_guard(loaded_h20, 2048, 256, 8, 8), (None, None))
+
+    def test_python_block_m_copies_still_match_the_cpp_heuristic(self):
+        # The v1 fp8xfp4 ladder and the NVFP4 bucket table are Python copies of host
+        # heuristics. They are only allowed to exist while they agree with C++; this
+        # pins that agreement so a host-side change cannot silently drift the guard.
+        # Measured on a b300 extension: 138 comparisons (2 precisions x 9 shapes x 8
+        # token counts, minus the ones where nt > cap), 0 mismatches.
+        try:
+            from weave_moe import _C
+            from weave_moe.mega import periodic as real_per
+            from weave_moe.mega.config import WeaveConfig, to_cpp_config
+        except ImportError:
+            self.skipTest("CUDA extension not built")
+        if not hasattr(_C, "get_block_m_for_mega_moe"):
+            self.skipTest("extension has no get_block_m_for_mega_moe")
+        cfg = to_cpp_config(WeaveConfig.from_env({"WEAVE_KERNEL_BASE": "v1"}, allow_extra=True))
+        cap = 2048
+        shapes = [(128, 8, 4), (256, 8, 4), (256, 8, 8), (512, 10, 4), (128, 4, 8),
+                  (256, 6, 4), (512, 10, 8), (64, 2, 1), (32, 2, 2)]
+        checked = 0
+        for mma in ("fp8xfp4", "fp4xfp4"):
+            model = {"mma_type": mma, "kernel_base": "v1"}
+            loaded = types.SimpleNamespace(
+                coeff_table=types.SimpleNamespace(default_idx=-1),
+                profile=types.SimpleNamespace(model=model))
+            for E, K, W in shapes:
+                for gt in (64, 128, 256, 512, 1024, 2048, 4096, 8192):
+                    nt = gt // W
+                    if nt > cap:
+                        continue  # C++ asserts num_tokens <= num_max_tokens_per_rank
+                    guard, _ = real_per._host_default_guard(loaded, gt, E, K, W, cap)
+                    cpp = _C.get_block_m_for_mega_moe(W, E, cap, nt, K, mma, cfg)
+                    self.assertEqual(guard, cpp, (mma, E, K, W, gt, guard, cpp))
+                    checked += 1
+        self.assertGreaterEqual(checked, 100)
+
+    def test_v2_guard_queries_the_cpp_heuristic(self):
+        # The v2 ladder differs from the v1 mirror, so the guard must ask C++ for the
+        # base the profile was measured on. Measured on b300 (E=256 K=8 EP4 cap=2048,
+        # 2048 global tokens): v1 -> BLOCK_M 80, v2 -> BLOCK_M 128.
+        try:
+            from weave_moe import _C
+            # The stub package used by load_mega() has no _C, so the query can only
+            # be exercised through the real package import.
+            from weave_moe.mega import periodic as real_per
+        except ImportError:
+            self.skipTest("CUDA extension not built")
+        if not hasattr(_C, "get_block_m_for_mega_moe"):
+            self.skipTest("extension has no get_block_m_for_mega_moe")
+
+        def loaded(base):
+            prof = cm.OpProfile(
+                "sm103_nvidia_b300_148sm_ep4",
+                {"E": 256, "K": 8, "H": 2048, "I": 512, "shared": 0,
+                 "mma_type": "fp8xfp4", "ep": 4, "kernel_base": base},
+                {},
+                [cm.Variant("bm128", {"WEAVE_GEMM1_CONFIG": "128:16"}, 128, t0_us=50.0)],
+            )
+            return types.SimpleNamespace(
+                profile=prof, coeff_table=cm.pack_coeff_table(prof, tuple(prof.block_ms())))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.assertEqual(real_per._host_default_guard(loaded("v2"), 2048, 256, 8, 4, 2048),
+                             (128, real_per.NOISE_MARGIN))
+            self.assertEqual(real_per._host_default_guard(loaded("v1"), 2048, 256, 8, 4, 2048),
+                             (80, real_per.NOISE_MARGIN))
+            # The public "bf16" spelling must reach C++ as "bf16xbf16"; passing it
+            # through unchanged used to trip a host assert and silently return None.
+            self.assertIsInstance(real_per._cpp_default_block_m("bf16", "v2", 256, 8, 4, 2048, 2048), int)
+            self.assertIsInstance(real_per._cpp_default_block_m("fp8xfp4", "v2", 256, 8, 4, 2048, 2048), int)
 
 
 if __name__ == "__main__":

@@ -327,14 +327,33 @@ class Ep8IpcViews:
         if len(self.meta) != world_size:
             raise RuntimeError("IPC metadata rank count mismatch")
         self.aliases: dict[str, dict[int, int]] = {name: {} for name in self.NAMES}
+        # open_view can fail on one rank only, so the barrier below must still be reached:
+        # raising out of the loop would leave every peer waiting in dist.barrier().
+        open_error: Exception | None = None
         for name in self.NAMES:
             for peer in range(world_size):
                 if peer == self.rank:
                     self.aliases[name][peer] = int(self.local[name]["base_addr"])
-                else:
+                    continue
+                try:
                     self.aliases[name][peer] = self.driver.open_view(
                         self.meta[peer][name]["handle"])
+                except Exception as exc:
+                    open_error = exc
+                    break
+            if open_error is not None:
+                break
         dist.barrier()
+        if open_error is not None:
+            for name in self.NAMES:
+                for peer, alias in self.aliases[name].items():
+                    if peer != self.rank and alias:
+                        try:
+                            self.driver.close_view(alias)
+                        except Exception:
+                            pass
+                self.aliases[name].clear()
+            raise RuntimeError(f"ep8_ipc open_view failed: {open_error}")
 
     def pointer(self, name: str, peer: int, offset: int = 0) -> int:
         base = self.aliases[name][peer]
@@ -345,12 +364,20 @@ class Ep8IpcViews:
         return base + base_off + int(offset)
 
     def close(self) -> None:
+        # A failed close must not skip the remaining aliases or the barrier: the peers are
+        # waiting in dist.barrier(), so raising early hangs the whole job.
+        errors: list[str] = []
         for name in self.NAMES:
             for peer, alias in self.aliases[name].items():
                 if peer != self.rank and alias:
-                    self.driver.close_view(alias)
+                    try:
+                        self.driver.close_view(alias)
+                    except Exception as exc:
+                        errors.append(f"{name} peer {peer}: {exc}")
             self.aliases[name].clear()
         dist.barrier()
+        if errors:
+            raise RuntimeError("ep8_ipc close_view failed: " + "; ".join(errors))
 
     def receipt(self) -> dict[str, Any]:
         return {
@@ -371,7 +398,10 @@ class Ep8IpcViews:
                 }
                 for name in self.NAMES
             },
+            # kernel_info / sdma_info come from the no-op driver entry points, so these are
+            # driver-reported placeholders (zeros / fixed world), not measured properties.
             "kernel": self.driver.kernel_info(),
+            "kernel_and_sdma_source": "ep8_ipc_driver stub entry points; not a measurement",
             "sdma_transport": {
                 "implementation": "V401/C2 hipMemcpyPeerAsync",
                 "runtime": self.driver.sdma_info(),
@@ -380,6 +410,16 @@ class Ep8IpcViews:
 
 
 class Ep8IpcExecutor:
+    """Legacy comm arm, NOT WIRED UP and NOT FUNCTIONAL.
+
+    Nothing in this repository instantiates it. The driver entry point it calls,
+    ``ep8_ipc_launch``, is a no-op stub in ep8_ipc_driver.cpp that returns 0 without
+    moving any data, so ``launch_hidden`` / ``launch_meta`` / ``launch_combine`` would
+    silently transfer nothing. The shipped MI308X EP8 path does its transport inside the
+    megamoe HIP kernel via the frozen host launcher, not through this class. Do not use it
+    as a benchmark arm without implementing the driver side first.
+    """
+
     def __init__(self, ctx: dict, views: Ep8IpcViews) -> None:
         self.ctx = ctx
         self.views = views
@@ -453,12 +493,18 @@ class Ep8IpcExecutor:
 
 
 class SdmaExecutor:
-    """C2 transport on the same receive-buffer IPC views as EP8 IPC.
+    """Legacy C2 transport arm, NOT WIRED UP and NOT FUNCTIONAL.
 
-    Each destination peer gets one persistent non-blocking stream.  The caller's
-    current stream is bridged with an event so the SDMA engine sees all work that
-    produced the source buffer.  The transfer is complete before this method
-    returns, matching C2's timed-stage synchronization.
+    Nothing in this repository instantiates it. The design below describes the intended
+    behaviour, but ``ep8_ipc_sdma_init`` / ``ep8_ipc_sdma_copy`` / ``ep8_ipc_sdma_shutdown``
+    are no-op stubs in ep8_ipc_driver.cpp that return 0 without creating streams or copying
+    anything, so no transfer happens and nothing is synchronized. Do not use it as a
+    benchmark arm without implementing the driver side first.
+
+    Intended design: each destination peer gets one persistent non-blocking stream, the
+    caller's current stream is bridged with an event so the SDMA engine sees all work that
+    produced the source buffer, and the transfer is complete before the method returns,
+    matching C2's timed-stage synchronization.
     """
 
     def __init__(self, ctx: dict, views: Ep8IpcViews) -> None:

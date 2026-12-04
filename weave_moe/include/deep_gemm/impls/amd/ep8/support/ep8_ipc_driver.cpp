@@ -47,6 +47,14 @@ extern "C" int ep8_ipc_close_view(void* alias, char* err, size_t err_cap) {
     return 0;
 }
 
+// Vestigial entry points, kept only so the ABI version below stays loadable by an older
+// ep8_ipc.py. They are NO-OPS: they move no data, create no streams and report no kernel.
+// The real MI308X EP8 transport lives in the megamoe HIP kernel plus frozen_host_launcher;
+// this driver only exports/imports IPC handles (get_view / open_view / close_view above).
+// Ep8IpcExecutor and SdmaExecutor in ep8_ipc.py call these and are themselves unwired, so
+// nothing in the shipped path depends on them. kernel_info and sdma_info therefore return
+// zeros / a fixed world count, which Ep8IpcViews.receipt() records as driver-reported, not
+// as a measurement. Implement these before using either executor as a benchmark arm.
 extern "C" int ep8_ipc_launch(uint64_t*, uint64_t*, uint64_t*, int, int, int, void*, char*, size_t) { return 0; }
 extern "C" int ep8_ipc_sdma_init(int, char*, size_t) { return 0; }
 extern "C" int ep8_ipc_sdma_copy(uint64_t*, uint64_t*, uint64_t*, int, int, void*, char*, size_t) { return 0; }

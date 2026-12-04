@@ -8,7 +8,8 @@
   "I": 512,
   "shared": 0,
   "mma_type": "fp4xfp4",
-  "ep": 4
+  "ep": 4,
+  "kernel_base": "v1"
  },
  "base_env": {},
  "variants": [

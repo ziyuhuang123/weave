@@ -33,9 +33,9 @@ def mega(monkeypatch):
     path = Path(importlib.util.find_spec('weave_moe').origin).parent / 'mega/__init__.py'
     # __init__.py imports the pure-Python submodules relatively; resolve the real
     # files under the mock package in dependency order (selector pulls agreement /
-    # costmodel / config / features / fingerprint, amd_ep8 pulls amd_co).
+    # costmodel / config / features / fingerprint / periodic / v2, amd_ep8 pulls amd_co).
     for sub in ('precision', 'fingerprint', 'costmodel', 'knobs', 'agreement',
-                'features', 'config', 'periodic', 'v2', 'amd_co', 'selector', 'amd_ep8'):
+                'features', 'config', 'amd_co', 'v2', 'periodic', 'selector', 'amd_ep8'):
         sub_spec = importlib.util.spec_from_file_location(
             f'{package.__name__}.{sub}', path.parent / f'{sub}.py')
         sub_module = importlib.util.module_from_spec(sub_spec)
@@ -353,11 +353,11 @@ def test_nv_moe_launch_preserves_stream_dependency(kernel):
     assert '.enable_pdl = false,' in source
 
 
-@pytest.mark.parametrize('kernel', ['sm90_fp8_mega_moe', 'sm100_fp4_fp4_mega_moe',
-                                  'sm100_bf16_mega_moe', 'sm100_fp8_fp4_mega_moe'])
+@pytest.mark.parametrize('kernel', ['impls/sm90_fp8_mega_moe', 'impls/sm100_fp4_fp4_mega_moe',
+                                  'impls/sm100_bf16_mega_moe'])
 def test_moe_combine_waits_for_readers_before_refill(kernel):
     source = (Path(__file__).resolve().parents[1] /
-              f'weave_moe/include/deep_gemm/impls/{kernel}.cuh').read_text(encoding='utf-8')
+              f'weave_moe/include/deep_gemm/{kernel}.cuh').read_text(encoding='utf-8')
     refill = source.split('const auto move_mask_and_load =', 1)[1].split('return true;', 1)[0]
     assert refill.index('__syncwarp();') < refill.index('cute::elect_one_sync()')
     assert refill.index('cute::elect_one_sync()') < refill.index('ptx::tma_load_1d(')

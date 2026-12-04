@@ -109,8 +109,15 @@ public:
         return true;
     }
 
-    ~KernelRuntime() noexcept(false) {
-        unload_library(library);
+    // These live in the process-wide kernel_runtime_cache, so this runs during
+    // static destruction. unload_library already tolerates the unloaded-driver
+    // case, but any other error would still throw out of a static destructor and
+    // call std::terminate. See Runtime::~Runtime.
+    ~KernelRuntime() noexcept {
+        try {
+            unload_library(library);
+        } catch (...) {
+        }
     }
 };
 
@@ -124,9 +131,10 @@ public:
         auto code = Derived::generate_impl(args);
 
         // NOTES: we require that `generate_impl`'s includes never change
-        static std::string include_hash;
-        if (include_hash.empty())
-            include_hash = include_parser->get_hash_value(code);
+        // A guarded magic static, not `if (empty()) assign`: the JIT generates code
+        // with the GIL released, and two threads assigning the same std::string race
+        // on its buffer. Initialization is still once-per-instantiation.
+        static const std::string include_hash = include_parser->get_hash_value(code);
 
         // TODO: optimize string concat performance
         code = fmt::format("// Includes' hash value: {}\n{}", include_hash, code);

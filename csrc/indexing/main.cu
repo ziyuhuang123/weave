@@ -23,7 +23,7 @@
 #include <deep_gemm/impls/smxx_layout.cuh>
 
 // Mega kernels
-#include <deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh>
+#include <deep_gemm/v2_inference/impls/sm100_fp8_fp4_mega_moe_inference.cuh>
 #include <deep_gemm/impls/sm100_bf16_mega_moe.cuh>
 #include <deep_gemm/impls/sm100_bf16_mega_gate.cuh>
 

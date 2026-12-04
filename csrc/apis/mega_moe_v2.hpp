@@ -23,9 +23,10 @@ using SlicerFn = std::function<std::tuple<
     torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
     torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>(const torch::Tensor&)>;
 
-// Select the MegaMoE fp8xfp4 kernel base from WEAVE_KERNEL_BASE:
-//   - "v2" (default): verbatim upstream DeepGEMM 09e7d8e inference base + v2 extensions
-//   - "v1": legacy Weave sm100_fp8_fp4_mega_moe kernel
+// Validate WEAVE_KERNEL_BASE for SM100 fp8xfp4/fp8xfp8. Unset / "v2" / "2" are
+// accepted; "v1" is rejected because the legacy fp8xfp4 kernel was removed after
+// v2 beat it on all 30 B200 EP4 ShareGPT cells. fp4xfp4 and bf16 still accept v1
+// and do not route through here.
 // Checks explicit per-launch config first, then process startup env.
 inline bool is_v2_kernel_base(const WeaveLaunchConfig& cfg) {
     const char* raw = cfg.raw("WEAVE_KERNEL_BASE");
@@ -35,9 +36,8 @@ inline bool is_v2_kernel_base(const WeaveLaunchConfig& cfg) {
         return true;
     if (std::strcmp(raw, "v2") == 0 or std::strcmp(raw, "2") == 0)
         return true;
-    if (std::strcmp(raw, "v1") == 0 or std::strcmp(raw, "1") == 0)
-        return false;
-    DG_HOST_ASSERT(false and "Invalid WEAVE_KERNEL_BASE (expected 'v2' or 'v1')");
+    DG_HOST_ASSERT(false and "Invalid WEAVE_KERNEL_BASE for fp8xfp4/fp8xfp8 "
+                             "(only 'v2' is supported; the legacy fp8xfp4 v1 kernel was removed)");
     return true;
 }
 

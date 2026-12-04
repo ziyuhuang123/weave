@@ -52,9 +52,9 @@ class SituFailClosedTests(unittest.TestCase):
             mega.SymmBuffer(fake_group, 4, 64, 1, 1024, 512, activation="situ")
 
         api_src = (REPO / "csrc" / "apis" / "mega_moe.hpp").read_text(encoding="utf-8")
-        impl_src = (REPO / "csrc" / "jit_kernels" / "impls" / "sm100_fp8_fp4_mega_moe.hpp").read_text(encoding="utf-8")
+        v2_src = (REPO / "csrc" / "apis" / "mega_moe_v2.cpp").read_text(encoding="utf-8")
         self.assertIn('activation == "swiglu"', api_src)
-        self.assertIn("DG_HOST_ASSERT(not use_situ", impl_src)
+        self.assertIn('DG_HOST_ASSERT(activation == "swiglu");', v2_src)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,12 @@ _PUBLIC_SM103_RE = re.compile(r"\b(?:g?b300[a-z0-9]*|sm103[a-z]?|blackwell)\b", 
 _PUBLIC_SM100_RE = re.compile(r"\b(?:g?b[12]00[a-z0-9]*|sm100[a-z]?|blackwell)\b", re.IGNORECASE)
 _PUBLIC_SM10X_RE = re.compile(r"\b(?:g?b\d{3}[a-z0-9]*|sm10\d[a-z]?|blackwell)\b", re.IGNORECASE)
 _PUBLIC_SM90_RE = re.compile(r"\b(?:g?h(?:20|100|200|800)[a-z0-9]*|sm90[a-z]?|hopper)\b", re.IGNORECASE)
+# Public marketing names for families outside SM90 / SM10x (Ampere, Ada, consumer
+# Blackwell, ...). Anything that does not match is treated as an engineering-sample
+# SKU and replaced, so a raw driver string can never reach a generated hw_id.
+_PUBLIC_NVIDIA_PRODUCT_RE = re.compile(
+    r"\b(?:geforce|rtx|quadro|tesla|titan|grace|gh200|gb200|a(?:100|800|30|40|10|16|2)"
+    r"|l(?:40s|40|4)|v100|t4|p(?:100|40|4))\b", re.IGNORECASE)
 
 
 def slug(text: str) -> str:
@@ -51,7 +57,13 @@ def normalize_device_name(device_name: str, cc_major: int, cc_minor: int,
         if _PUBLIC_SM90_RE.search(raw):
             return raw
         return "NVIDIA H20" if int(num_sms) == 78 else "NVIDIA SM90"
-    return raw or f"SM{int(cc_major)}{int(cc_minor)}"
+    if gcn:
+        return f"AMD {gcn.upper()}"
+    if _PUBLIC_NVIDIA_PRODUCT_RE.search(raw):
+        return raw
+    if int(cc_major) > 0:
+        return f"NVIDIA SM{int(cc_major)}{int(cc_minor)}"
+    return "GPU"
 
 
 def arch_family(cc_major: int, gcn_arch: str = "") -> Optional[str]:
@@ -144,9 +156,15 @@ def align_down(x: int, a: int) -> int:
 
 
 def sm_fraction(frac: float, hw: HardwareFingerprint) -> int:
-    """round(frac * num_sms), aligned down to the cluster size, clamped to [align, num_sms]."""
-    v = align_down(int(round(frac * hw.num_sms)), hw.sm_align)
-    return int(min(max(v, hw.sm_align), align_down(hw.num_sms, hw.sm_align)))
+    """Alias of :func:`config.sm_fraction`, the one implementation calibration uses.
+
+    This used to round-then-align-down while ``config`` aligns the quotient, so the two
+    disagreed on 1896 of 8844 sampled (num_sms, sm_align, frac) combinations -- including
+    frac=0.8 at 148 SM / align 4 (120 vs 116), a fraction ``costmodel_calibrate`` actually
+    requests. Only ``config``'s version ever reached a kernel.
+    """
+    from .config import sm_fraction as _sm_fraction
+    return _sm_fraction(frac, hw)
 
 
 PAPER_MODELS: Tuple[str, ...] = (

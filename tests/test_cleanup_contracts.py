@@ -8,6 +8,9 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -95,10 +98,11 @@ def test_tunable_params_doc_matches_code_1_to_1():
     sh_var = re.compile(r"\b(WEAVE_[A-Z0-9_]+)\b")
     files = [
         "csrc/apis/mega_moe.hpp",
+        "csrc/apis/mega_moe_v2.hpp",
+        "csrc/apis/mega_moe_v2.cpp",
         "csrc/jit_kernels/heuristics/weave_knob_config.hpp",
         "csrc/jit_kernels/heuristics/mega_moe.hpp",
         "csrc/jit_kernels/heuristics/nvfp4_mega_moe.hpp",
-        "csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp",
         "csrc/jit_kernels/impls/sm100_fp4_fp4_mega_moe.hpp",
         "csrc/jit_kernels/impls/sm100_bf16_mega_moe.hpp",
         "csrc/jit_kernels/heuristics/sm90_mega_moe.hpp",
@@ -144,3 +148,57 @@ def test_eval_cost_model_vs_oracle_selftest():
         capture_output=True, text=True, timeout=30,
     ).returncode
     assert rc == 0
+
+
+def test_pruned_fp8xfp4_v1_is_gone_and_fails_closed():
+    """The retired v1 fp8xfp4 kernel must stay deleted and reject v1 clearly.
+
+    v2_inference beat v1 on all 30 B200 EP4 ShareGPT cells, so the kernel and its
+    host launcher were removed. fp4xfp4 and bf16 still have a v1 path and must keep
+    accepting it.
+    """
+    for rel in (
+        "weave_moe/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh",
+        "csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp",
+    ):
+        assert not (ROOT / rel).exists(), f"retired v1 fp8xfp4 file must be deleted: {rel}"
+
+    # The surviving fp8xfp4 entry is the v2 inference kernel.
+    assert (ROOT / "weave_moe/include/deep_gemm/v2_inference/impls/"
+                   "sm100_fp8_fp4_mega_moe_inference.cuh").is_file()
+    precision = (ROOT / "weave_moe/mega/precision.py").read_text(encoding="utf-8")
+    assert '"fp8xfp4": "sm100_fp8_fp4_mega_moe_inference.cuh"' in precision
+
+    # C++ fails closed instead of silently falling back to a deleted kernel.
+    v2_hpp = (ROOT / "csrc/apis/mega_moe_v2.hpp").read_text(encoding="utf-8")
+    assert 'std::strcmp(raw, "v1") == 0' not in v2_hpp
+    assert "only 'v2' is supported" in v2_hpp
+    api = (ROOT / "csrc/apis/mega_moe.hpp").read_text(encoding="utf-8")
+    assert "sm100_fp8_fp4_mega_moe(" not in api
+    assert api.count("DG_HOST_ASSERT(mega_v2::is_v2_kernel_base(") == 4
+
+    # Python rejects the request before any allocation, and says what to use instead.
+    sys.path.insert(0, str(ROOT))
+    sys.path.insert(0, str(ROOT / "tests"))
+    import weave_moe.mega as mega
+
+    made = []
+    with mock.patch.object(mega, "SymmBuffer", side_effect=lambda *a, **k: made.append(k) or object()), \
+         mock.patch.object(mega, "SymmBufferV2", side_effect=lambda *a, **k: made.append(k) or object()):
+        for spelling in ("v1", "1", "legacy"):
+            with pytest.raises(ValueError) as ctx:
+                mega.create_sm100_symm_buffer(None, 8, 64, 2, 512, 256,
+                                              canonical_precision="fp8xfp4", kernel_base=spelling)
+            msg = str(ctx.value)
+            assert "WEAVE_KERNEL_BASE=v1" in msg
+            assert "fp8xfp4" in msg and "v2" in msg
+        assert made == [], "a rejected fp8xfp4 v1 request must not allocate anything"
+
+        # fp4xfp4 and bf16 keep their v1 fallback.
+        mega.create_sm100_symm_buffer(None, 8, 64, 2, 512, 256,
+                                      canonical_precision="fp4xfp4", kernel_base="v1")
+        mega.create_sm100_symm_buffer(None, 8, 64, 2, 512, 256,
+                                      canonical_precision="bf16", kernel_base="v1")
+    assert len(made) == 2
+    assert made[0]["mma_type"] == "fp4xfp4"
+    assert made[1]["mma_type"] == "bf16xbf16"

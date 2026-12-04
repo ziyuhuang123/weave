@@ -67,7 +67,8 @@ static void sm100_tf32_hc_prenorm_gemm(const torch::Tensor& a,
     DG_HOST_ASSERT(num_stages > 0);
 
     // Print configs
-    if (deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS")) {
+    static const bool kPrintConfigs = deep_jit::get_env<int>("WEAVE_PRINT_CONFIGS", 0) != 0;
+    if (kPrintConfigs) {
         printf("M: %d, N: %d, K: %d -> "
                "block M: %d, block N: %d, block K: %d, split K: %d"
                "stages: %d, shared memory: %d, swizzle CD: %d\n",

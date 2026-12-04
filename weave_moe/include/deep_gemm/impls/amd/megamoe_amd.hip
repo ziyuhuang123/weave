@@ -600,11 +600,11 @@ __device__ __forceinline__ bool v1864_wave_wait_ge(
 // via v1262_subwave_barrier.hpp, so suppress the winner's redeclaration.
 // ===========================================================================
 #define WEAVE_BK64_ARENA_DECLARED 1
-#include "gemm_bk64_winner.hpp"
+#include "gemm_bk64.hpp"
 #define WEAVE_STAGE1_GATHER_IDS(env) \
   (reinterpret_cast<int*>((env).ck.ck_sorted_token_ids))
 #include "direct_gather_and_greedy_tiles.hpp"
-#include "weave_comm_4wave_turbo.hpp"
+#include "weave_comm_4wave.hpp"
 // EP16-only: let v1864_validate_envelope_general accept num_shared_experts in
 // ck_flags[3:0] (v59).  The EP8 TU includes the same header without this macro
 // and therefore keeps the original `ck.ck_flags != 0u` fail-closed check.

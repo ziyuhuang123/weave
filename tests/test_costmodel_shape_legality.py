@@ -2,6 +2,7 @@
 
 Regression: the L0 rule picked 2048 B for every model on B300, so Qwen3.5-122B (H=3072, FP8 rows
 of 3072 B) failed to compile in every variant."""
+import os
 import pathlib
 import sys
 import unittest
@@ -142,6 +143,106 @@ class TwelveModelRegistryAndPrecisionGating(unittest.TestCase):
                             tk, s, _, _ = cc.build_calibration_topk(p, E, K, ep)
                             self.assertEqual(len(tk), s)
                             self.assertEqual(len(set(tk[0])), K)
+
+
+class Fp8xfp4IntermediateAlignmentIsBaseDependent(unittest.TestCase):
+    """v1 needs I%512, the v2 bases need I%128 -- measured, not assumed.
+
+    b300, H=2048, E=8, K=2, S=256: v1 I=768 fails at buffer construction with
+    "num_bytes % 16 == 0 or not require_tma_alignment" (layout/mega_moe.cuh:390);
+    v2 I=768 builds, launches and matches the FP32 reference (cos 0.9968442916870117).
+    Evidence: results/mega_moe/fp8xfp4_i_alignment_v1_v2.json.
+    """
+
+    def test_align_per_base(self):
+        self.assertEqual(prec.fp8xfp4_intermediate_align("v1"), 512)
+        self.assertEqual(prec.fp8xfp4_intermediate_align("legacy"), 512)
+        self.assertEqual(prec.fp8xfp4_intermediate_align("v2"), 128)
+        self.assertEqual(prec.fp8xfp4_intermediate_align("v2_sgl"), 128)
+
+    def test_the_calibration_legality_gate_follows_the_base(self):
+        # I=768 is legal on v2 and illegal on v1; the enumerators in recalibrate.py
+        # and costmodel_calibrate.py use this gate, so it must not advertise a shape
+        # that cannot be built on the base being calibrated.
+        self.assertIsNone(prec.check_shape_precision_supported(
+            8, 2, 2048, 768, "fp8xfp4", "sm10x", 1, kernel_base="v2"))
+        why = prec.check_shape_precision_supported(
+            8, 2, 2048, 768, "fp8xfp4", "sm10x", 1, kernel_base="v1")
+        self.assertIsNotNone(why)
+        self.assertIn("512", why)
+        # I=384 separates %128 from %256.
+        self.assertIsNone(prec.check_shape_precision_supported(
+            8, 2, 2048, 384, "fp8xfp4", "sm10x", 1, kernel_base="v2"))
+        self.assertIsNotNone(prec.check_shape_precision_supported(
+            8, 2, 2048, 384, "fp8xfp4", "sm10x", 1, kernel_base="v1"))
+        # hidden alignment is 512 on both bases (H=768 is %256 but not %512).
+        for base in ("v1", "v2"):
+            self.assertIsNotNone(prec.check_shape_precision_supported(
+                8, 2, 768, 512, "fp8xfp4", "sm10x", 1, kernel_base=base))
+
+    def test_both_gates_agree_across_the_whole_catalog_on_both_bases(self):
+        import weave_moe
+        names = list(fp.PAPER_MODELS) + [n for n in getattr(fp, "OSS_MODELS", ())
+                                         if n not in fp.PAPER_MODELS]
+        self.assertGreaterEqual(len(names), 12)
+        changed = []
+        for name in names:
+            E, K, H, I = fp.resolve_model_preset(name)
+            ops = {}
+            for base in ("v1", "v2"):
+                os.environ["WEAVE_KERNEL_BASE"] = base
+                try:
+                    rep = weave_moe.supports_moe_config(
+                        num_experts=E, top_k=K, hidden_size=H, intermediate_size=I,
+                        ep_size=4, precision_mode="fp8xfp4", backend_override="sm100")
+                    legal = prec.check_shape_precision_supported(
+                        E, K, H, I, "fp8xfp4", "sm10x", 4, kernel_base=base) is None
+                finally:
+                    os.environ.pop("WEAVE_KERNEL_BASE", None)
+                self.assertEqual(bool(rep.supported), legal, (name, base, rep.reason))
+                ops[base] = bool(rep.supported)
+            if ops["v1"] != ops["v2"]:
+                changed.append((name, I))
+        # Measured: qwen3-30b-a3b (I=768) is the only catalog model whose verdict differs
+        # by base. I=1536 is a multiple of 512, so those models were never affected.
+        self.assertEqual(changed, [("qwen3-30b-a3b", 768)], changed)
+
+    def test_the_gate_defaults_to_the_ambient_base(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"WEAVE_KERNEL_BASE": "v1"}):
+            self.assertEqual(prec.fp8xfp4_intermediate_align(), 512)
+            self.assertIsNotNone(prec.check_shape_precision_supported(
+                8, 2, 2048, 768, "fp8xfp4", "sm10x", 1))
+        with mock.patch.dict(os.environ, {"WEAVE_KERNEL_BASE": "v2"}):
+            self.assertEqual(prec.fp8xfp4_intermediate_align(), 128)
+            self.assertIsNone(prec.check_shape_precision_supported(
+                8, 2, 2048, 768, "fp8xfp4", "sm10x", 1))
+
+
+class LegacySm10xFp8WeightSpelling(unittest.TestCase):
+    """``SymmBuffer(mma_type='fp8xfp8')`` on SM10x is kept on purpose, not removed.
+
+    precision.py's module docstring documents it as the fp8xfp4-layout buffer for
+    FP8-E4M3 weights (backend 0, not the SM90 backend 2), and the SM10x fp8xfp4
+    host generates that spelling itself when the weights are FP8.
+    test_mega_moe_main_contracts used to assert the opposite.
+    """
+
+    def test_sm10x_accepts_it_and_serves_the_fp8xfp4_backend(self):
+        sm10x = prec.GpuArch("sm10x", "sm_103")
+        self.assertEqual(prec.resolve_symm_buffer_mma_type("fp8xfp8", sm10x), "fp8xfp8")
+        self.assertEqual(prec.symm_buffer_precision("fp8xfp8"), "fp8xfp4")
+        self.assertEqual(prec.LEGACY_SM10X_FP8_WEIGHT_BUFFER, "fp8xfp8")
+
+    def test_it_is_refused_on_sm90_which_has_its_own_buffer(self):
+        sm90 = prec.GpuArch("sm90", "sm_90")
+        with self.assertRaises(ValueError):
+            prec.resolve_symm_buffer_mma_type("fp8xfp8", sm90)
+
+    def test_the_cxx_api_still_generates_the_spelling_for_fp8_weights(self):
+        text = (REPO / "csrc" / "apis" / "mega_moe_v2.cpp").read_text(encoding="utf-8")
+        self.assertIn('l1_weights.scalar_type() == torch::kFloat8_e4m3fn ? "fp8xfp8" : "fp8xfp4"', text)
 
 
 if __name__ == "__main__":

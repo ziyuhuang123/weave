@@ -324,11 +324,15 @@ class MoEWorkload:
         """Build (JIT) the kernel for ``config`` without launching it."""
         cfg = _as_config(config)
         if self.family == "blackwell":
+            prev = os.environ.get("WEAVE_JIT_COMPILE_ONLY")
             os.environ["WEAVE_JIT_COMPILE_ONLY"] = "1"
             try:
                 self.launch(config=cfg)
             finally:
-                os.environ.pop("WEAVE_JIT_COMPILE_ONLY", None)
+                if prev is None:
+                    os.environ.pop("WEAVE_JIT_COMPILE_ONLY", None)
+                else:
+                    os.environ["WEAVE_JIT_COMPILE_ONLY"] = prev
         else:
             from .config import to_cpp_config
             self.dg._C.fp8_mega_moe_compile_only(

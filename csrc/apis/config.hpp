@@ -5,6 +5,9 @@
 #include "../jit/kernel_runtime.hpp"
 #include "../jit_kernels/heuristics/runtime.hpp"
 #include "../runtime/runtime.hpp"
+// Device-header-free shim chain, so this stays legal in weave's main TU. The v2
+// heuristics singleton is separate from the v1 one and must be written too.
+#include "../v2/jit_kernels/heuristics/runtime.hpp"
 
 namespace deep_gemm::config {
 
@@ -33,25 +36,35 @@ static void register_apis(pybind11::module_& m) {
     m.def("get_tc_util", [&]() {
         return runtime->get_tc_util();
     });
-    m.def("set_pdl", [](const bool& new_enable_pdl) {
+    m.def("set_pdl", [&](const bool& new_enable_pdl) {
         jit->default_launch_options.enable_pdl = new_enable_pdl;
+        // Legacy JIT launches read device_runtime->get_pdl() (jit/kernel_runtime.hpp),
+        // so both runtimes must be updated, exactly like set_num_sms above.
+        device_runtime->set_pdl(new_enable_pdl);
     });
     m.def("get_pdl", []() {
         return *jit->default_launch_options.enable_pdl;
     });
+    // Each setter writes both heuristics singletons: v1 kernels read deep_gemm's,
+    // v2 kernels (the default WEAVE_KERNEL_BASE) read deep_gemm::v2's. Writing only
+    // one made the knob a silent no-op on the other base, like set_num_sms above.
     m.def("use_deterministic_algorithms", [&](const bool enabled) {
         heuristics_runtime->use_deterministic_algorithms(enabled);
+        v2::heuristics_runtime->use_deterministic_algorithms(enabled);
     });
     m.def("set_ignore_compile_dims", [&](const bool& new_value) {
         heuristics_runtime->set_ignore_compile_dims(new_value);
+        v2::heuristics_runtime->set_ignore_compile_dims(new_value);
     });
     m.def("set_block_size_multiple_of", [&](const std::variant<int, std::tuple<int, int>>& new_value) {
         if (std::holds_alternative<int>(new_value)) {
             auto x = std::get<int>(new_value);
             heuristics_runtime->set_block_size_multiple_of(x, x);
+            v2::heuristics_runtime->set_block_size_multiple_of(x, x);
         } else {
             auto [x, y] = std::get<std::tuple<int, int>>(new_value);
             heuristics_runtime->set_block_size_multiple_of(x, y);
+            v2::heuristics_runtime->set_block_size_multiple_of(x, y);
         }
     });
 }

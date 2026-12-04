@@ -29,7 +29,7 @@ that cost model on the routing of the current step.
 │ Python: weave_moe.mega                                               │
 │   weave_mega_moe()  ──►  RuntimeSelector.select()                    │
 │                            L0 hardware profile + L1 op profile       │
-│                            + fixed-lag L2 routing → WeaveConfig      │
+│                            + batched L2 routing → WeaveConfig        │
 ├──────────────────────────────────────────────────────────────────────┤
 │ Host C++: csrc/jit_kernels                                           │
 │   heuristics/weave_knob_config.hpp  parse and validate WeaveConfig   │
@@ -37,7 +37,7 @@ that cost model on the routing of the current step.
 │   impls/*.hpp                       JIT compile and launch           │
 ├──────────────────────────────────────────────────────────────────────┤
 │ Device: weave_moe/include/deep_gemm                                  │
-│   impls/sm100_fp8_fp4_mega_moe.cuh   SM100/SM103 FP8xMXFP4 kernel    │
+│   v2_inference/impls/sm100_fp8_fp4_mega_moe_inference.cuh FP8xMXFP4  │
 │   impls/sm100_fp4_fp4_mega_moe.cuh   SM100/SM103 NVFP4 megakernel    │
 │   impls/sm100_bf16_mega_moe.cuh      SM100/SM103 BF16 megakernel     │
 │   impls/sm90_fp8_mega_moe.cuh        H20 megakernel                  │
@@ -52,10 +52,12 @@ that cost model on the routing of the current step.
 
 `RuntimeSelector.select` in [`weave_moe/mega/selector.py`](../weave_moe/mega/selector.py)
 chooses a verified variant across all four precisions (`fp8xfp4`, `fp4xfp4`, `fp8xfp8`, `bf16`)
-from fixed-lag all-reduced routing features (`weave_moe/mega/features.py`, default lag
-`WEAVE_COSTMODEL_LAG=1`) and returns an immutable `WeaveConfig` (`weave_moe/mega/config.py`)
-passed directly to C++ (no `os.environ` mutation). Every rank executes the exact same collective
-count even when a rank holds 0 tokens. The cost model itself is
+from all-reduced routing features that `PeriodicEngine` (`weave_moe/mega/periodic.py`) extracts
+once every `RECOMPUTE_N=16` steps through `BatchedFeaturePipeline`
+(`weave_moe/mega/features.py`), and returns an immutable `WeaveConfig`
+(`weave_moe/mega/config.py`) passed directly to C++ (no `os.environ` mutation). Steps between
+recomputes return the cached selection with no collective and no D2H. Every rank executes the
+exact same collective count even when a rank holds 0 tokens. The cost model itself is
 [`weave_moe/mega/costmodel.py`](../weave_moe/mega/costmodel.py); see
 [cost-model.md](cost-model.md) for the formula and a worked example.
 
@@ -122,7 +124,7 @@ Numeric format is selected separately by `WEAVE_PRECISION_MODE`.
 
 | Platform | Architecture | Language | Kernel entry |
 |---|---|---|---|
-| NVIDIA SM100 / SM103 | 148 SM | CUDA C++ | `impls/sm100_fp8_fp4_mega_moe.cuh`, `impls/sm100_fp4_fp4_mega_moe.cuh`, `impls/sm100_bf16_mega_moe.cuh` |
+| NVIDIA SM100 / SM103 | Blackwell; SM count read from the device (148 on the measured SM103 part) | CUDA C++ | `v2_inference/impls/sm100_fp8_fp4_mega_moe_inference.cuh`, `impls/sm100_fp4_fp4_mega_moe.cuh`, `impls/sm100_bf16_mega_moe.cuh` |
 | NVIDIA H20 | SM90, 78 SM | CUDA C++ | `impls/sm90_fp8_mega_moe.cuh` |
 | AMD MI308X | CDNA3 gfx942, 80 CU | HIP C++ | `impls/amd/ep8/megamoe_amd_ep8.hip`, `impls/amd/ep16/` |
 
@@ -135,5 +137,7 @@ which supports `--dry-run` on a host without a ROCm toolchain.
 
 - End-to-end latency and bound utilization: [benchmarks.md](benchmarks.md).
 - Cost-model accuracy and a complete worked example: [cost-model.md](cost-model.md).
-- Every quoted number is recomputed from checked-in receipts by
-  [`scripts/verify_docs_numbers.py`](../scripts/verify_docs_numbers.py).
+- The published performance numbers are recomputed from checked-in receipts by
+  [`scripts/verify_docs_numbers.py`](../scripts/verify_docs_numbers.py). The one exception is
+  the `WEAVE_COMBINE_MERGE` prototype section of [benchmarks.md](benchmarks.md), whose receipt
+  is not shipped and which is labelled accordingly.

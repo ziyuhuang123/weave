@@ -11,16 +11,27 @@
 
 namespace deep_gemm {
 
+// Every DG_*_CHECK below throws, so a handle created before the failing call would
+// otherwise leak. Destructors must not throw, hence the ignored destroy status.
+template <typename Handle>
+struct CublasLtOwner {
+    Handle handle;
+    cublasStatus_t (*destroy)(Handle);
+    ~CublasLtOwner() { if (handle != nullptr) destroy(handle); }
+};
+
 static auto get_cublaslt_layout(const cudaDataType& type, const int& rows, const int& cols, const int64_t& ld,
                                 const std::optional<int>& batch_count = std::nullopt,
                                 const std::optional<int64_t>& batch_offset = std::nullopt) {
     cublasLtMatrixLayout_t layout;
     DG_CUBLASLT_CHECK(cublasLtMatrixLayoutCreate(&layout, type, rows, cols, ld));
     if (batch_count.has_value()) {
+        CublasLtOwner<cublasLtMatrixLayout_t> owner{layout, cublasLtMatrixLayoutDestroy};
         DG_HOST_ASSERT(batch_offset.has_value());
 
         DG_CUBLASLT_CHECK(cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch_count.value(), sizeof(batch_count.value())));
         DG_CUBLASLT_CHECK(cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &batch_offset.value(), sizeof(batch_offset.value())));
+        owner.handle = nullptr;
     }
     return layout;
 }
@@ -39,6 +50,12 @@ static void call_cublaslt_api(const cublasOperation_t& trans_a,
                               // (i.e. the already-swapped column-major operands), `nullptr` means no block scaling
                               const void* a_block_sf = nullptr,
                               const void* b_block_sf = nullptr) {
+    // Owned here so that a throw from any check below (including a failed heuristic
+    // lookup) releases the caller's layouts as well as our own descriptors.
+    CublasLtOwner<cublasLtMatrixLayout_t> layout_a_owner{layout_a, cublasLtMatrixLayoutDestroy};
+    CublasLtOwner<cublasLtMatrixLayout_t> layout_b_owner{layout_b, cublasLtMatrixLayoutDestroy};
+    CublasLtOwner<cublasLtMatrixLayout_t> layout_d_owner{layout_d, cublasLtMatrixLayoutDestroy};
+
     const bool with_block_sf = a_block_sf != nullptr;
     DG_HOST_ASSERT(with_block_sf == (b_block_sf != nullptr));
 
@@ -49,6 +66,7 @@ static void call_cublaslt_api(const cublasOperation_t& trans_a,
     // Operation description
     cublasLtMatmulDesc_t desc;
     DG_CUBLASLT_CHECK(cublasLtMatmulDescCreate(&desc, compute_type, scale_type));
+    CublasLtOwner<cublasLtMatmulDesc_t> desc_owner{desc, cublasLtMatmulDescDestroy};
     DG_CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)));
     DG_CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)));
     DG_CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_SCALE_TYPE, &scale_type, sizeof(scale_type)));
@@ -82,6 +100,7 @@ static void call_cublaslt_api(const cublasOperation_t& trans_a,
     int num_heuristic_results = 0;
     uint32_t reduction_scheme_mask = CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
     DG_CUBLASLT_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+    CublasLtOwner<cublasLtMatmulPreference_t> pref_owner{pref, cublasLtMatmulPreferenceDestroy};
     DG_CUBLASLT_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                            &workspace_bytes, sizeof(workspace_bytes)));
     DG_CUBLASLT_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
@@ -103,13 +122,6 @@ static void call_cublaslt_api(const cublasOperation_t& trans_a,
                                      &heuristic.algo,                       // Algorithm
                                      workspace.data_ptr(), workspace_bytes, // Workspace
                                      stream));                              // Stream
-
-    // Free memory
-    DG_CUBLASLT_CHECK(cublasLtMatmulPreferenceDestroy(pref));
-    DG_CUBLASLT_CHECK(cublasLtMatrixLayoutDestroy(layout_a));
-    DG_CUBLASLT_CHECK(cublasLtMatrixLayoutDestroy(layout_b));
-    DG_CUBLASLT_CHECK(cublasLtMatrixLayoutDestroy(layout_d));
-    DG_CUBLASLT_CHECK(cublasLtMatmulDescDestroy(desc));
 }
 
 static void cublaslt_gemm(const torch::Tensor& lhs, const torch::Tensor& rhs,

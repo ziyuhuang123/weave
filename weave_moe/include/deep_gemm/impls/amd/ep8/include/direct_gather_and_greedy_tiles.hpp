@@ -23,7 +23,7 @@
 
 // Cross-rank readiness budget.  s_memrealtime runs at 100 MHz on MI308X, so
 // 20,000,000 ticks = 200 ms.  This MUST match weave_comm_wait_ge_lane0's budget
-// (weave_comm_4wave_turbo.hpp): the route-plan / payload waits and the comm
+// (weave_comm_4wave.hpp): the route-plan / payload waits and the comm
 // dispatch waits are part of the same cross-rank rendezvous, so a host launch
 // skew that is tolerable for one must be tolerable for all.  The previous 20 ms
 // (meta/payload) and 40 ms (rp_wait) budgets fired spuriously under natural

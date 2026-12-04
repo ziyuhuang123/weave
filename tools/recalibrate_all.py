@@ -11,7 +11,7 @@ Examples:
 
     # Live GPU run with per-segment <=20 min cap and shared GPU lock release between segments:
     python tools/recalibrate_all.py --models all --work-dir results/recalib_b300 \\
-        --max-segment-s 1200 --gpu-lock-cmd "flock /tmp/wv_gpu.lock"
+        --max-segment-s 1200 --gpu-lock-cmd "flock /tmp/weave_gpu.lock"
 """
 from __future__ import annotations
 

@@ -333,7 +333,8 @@ static void fp4_fp4_mega_moe(
                            num_shared_experts, num_tokens, num_topk, hidden, intermediate_hidden,
                            activation_clamp, fast_math, l1_alphas_ptr, l2_alphas_ptr, a2_scales_ptr,
                            routed_scaling_factor, cfg);
-    if (deep_jit::get_env<int>("WEAVE_COMM_KERNEL_DEBUG"))
+    static const bool kCommDebug = deep_jit::get_env<int>("WEAVE_COMM_KERNEL_DEBUG", 0) != 0;
+    if (kCommDebug)
         sym_buffer.zero_();
 }
 

@@ -47,22 +47,52 @@ Useful build variables:
 | `WEAVE_USE_LOCAL_VERSION=1` | Opt in to appending `+git<rev>` to the package version (requires a clean git tree) |
 | `WEAVE_JIT_CACHE_DIR` | Where JIT-compiled kernels are cached (default `~/.cache/weave_moe/jit`) |
 
+### Convenience shell scripts
+
+Three scripts at the repository root wrap the same build. They are **git-checkout only**:
+`MANIFEST.in` does not ship them in the sdist. Each one `cd`s to its own directory and first
+deletes `build/`, `dist/` and `*.egg-info` **there**, so run them from a checkout you are willing
+to have cleaned.
+
+| Script | What it does | Extra prerequisite |
+|---|---|---|
+| `./develop.sh` | Symlinks `third-party/cutlass/include/{cutlass,cute}` into `weave_moe/include/`, runs `python setup.py build`, then symlinks the built `_C*.so` into `weave_moe/`. This is the in-tree way to make the runtime JIT find CUTLASS without installing. | none beyond the requirements above |
+| `./build.sh` | `python setup.py bdist_wheel`, leaving the wheel in `dist/`. | none |
+| `./install.sh` | `python -m build --wheel --no-isolation`, then `pip install dist/weave_moe-*.whl --force-reinstall --no-deps`. | the `build` frontend (`pip install build`). It is in neither `[build-system] requires` nor `[project.optional-dependencies]`, so a fresh venv fails with `No module named build` until you install it. |
+
+All three run under `set -e`, so a failing build step exits nonzero instead of leaving a stale
+wheel behind. `tests/test_weave_moe_packaging.py::test_build_scripts_fail_loudly_when_the_build_step_fails`
+pins that by running isolated copies with a `python` that exits 3.
+
 ## Tests that run without a GPU
 
 The selector, the cost model, packaging checks, and the documentation verifier are pure Python.
-These run on any CPU-only host and are the fastest way to check a change:
+These run on any CPU-only host and are the fastest way to check a change. This is the same
+command the `cpu-tests` CI lane runs:
 
 ```bash
-python -m pytest tests/test_costmodel.py tests/test_runtime_selector.py \
-                 tests/test_runtime_multiproc.py tests/test_bundled_profiles_discovery.py \
-                 tests/test_weave_moe_packaging.py tests/test_cleanup_contracts.py \
-                 tests/test_perf_link_c1.py tests/test_itest_harnesses.py \
-                 tests/test_weave_moe_coexistence.py tests/test_weave_moe_idle_rank_sync.py -q
+python -m pytest -q \
+    --deselect tests/test_weave_moe_idle_rank_sync.py::test_idle_rank_selector_lockstep \
+    tests/test_costmodel.py tests/test_runtime_selector.py \
+    tests/test_runtime_multiproc.py tests/test_bundled_profiles_discovery.py \
+    tests/test_weave_moe_packaging.py tests/test_cleanup_contracts.py \
+    tests/test_perf_link_c1.py tests/test_itest_harnesses.py \
+    tests/test_weave_moe_coexistence.py tests/test_weave_moe_idle_rank_sync.py
 python scripts/verify_docs_numbers.py
 ```
 
-The second command recomputes every performance number quoted in the documentation from the
-receipts in `results/` and `data/`.
+The deselect is required, not cosmetic: `test_idle_rank_selector_lockstep` spawns real NCCL
+ranks and needs the built `weave_moe._C` extension. It self-skips when no GPU is visible, but
+on a GPU-equipped host where the extension has not been built it fails with
+`WeaveIPCError: ... 'NoneType' object has no attribute 'get_token_alignment_for_mega_moe'`
+instead of skipping. Build the extension first if you want to run it.
+
+The second command recomputes the published performance numbers from the receipts in
+`results/`, `data/` and `tests/fixtures/`. Two documented places have no shipped receipt and
+are therefore not checked: the `WEAVE_COMBINE_MERGE` prototype section of
+[docs/benchmarks.md](docs/benchmarks.md), and columns 2-4 plus footnotes 5/7/8/9 of the L0
+comparison table in [docs/AUTOTUNE_AND_TUNING_GUIDE.md](docs/AUTOTUNE_AND_TUNING_GUIDE.md).
+Both say so. If you add a performance claim, ship its receipt and add a check here.
 
 Other CPU-only checks:
 

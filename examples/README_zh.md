@@ -51,11 +51,16 @@ examples/calibrate_costmodel.sh --offline-demo
   （`WEAVE_SM0_STREAM_SCHED`、`WEAVE_REDUCE_WARPS`、`WEAVE_REG_BALANCE`、`WEAVE_READY_QUEUE`、
   `WEAVE_COMBINE_SYNC_CHUNK`）。选择器把任何非豁免 `WEAVE_*` 变量都视为手动调参，因此运行预设时
   `Selection.source = "manual"`，代价模型不介入。想验证自动选参，请不要 source 这些预设。
-- **H20 预设跑的不是文件名所写的形状。** `h20_qwen38max_ep8_s1024.sh` 默认
-  `H20_FILTER=L3.h200_pro_m128`，实际运行 SM90 形状覆盖套件中 `hidden=7168`、
-  `intermediate_hidden=3072`、`E=48×ranks`、`K=6`、每卡 128 token 的用例，
-  而不是 Qwen3.8-Max（`E=512, K=10, H=8192, I=2048`）`S=1024`。
-  用 `H20_FILTER=...` 覆盖，或改用 `--filter` 选择其他用例。
+- **有两个预设跑的不是文件名所写的形状。**
+  - `h20_qwen38max_ep8_s1024.sh` 与 `h20_qwen38max_ep4_s1024.sh` 都默认
+    `H20_FILTER=L3.h200_pro_m128`，实际运行 SM90 形状覆盖套件中 `hidden=7168`、
+    `intermediate_hidden=3072`、`E=48×ranks`、`K=6`、每卡 128 token 的用例
+    （`tests/test_mega_moe_sm90.py:402`），而不是 Qwen3.8-Max
+    （`E=512, K=10, H=8192, I=2048`）`S=1024`。用 `H20_FILTER=...` 覆盖。
+  - `sm103_qwen38max_ep4_s1024.sh` 传的是 `--num-experts 256 --num-topk 8 --hidden 7168
+    --intermediate-hidden 2048`，即 `E=256, K=8, H=7168, I=2048`，不是 Qwen3.8-Max；
+    脚本自己的头部注释写的就是这个形状。`sm103_qwen38max_ep8_s1024.sh` 确实跑
+    Qwen3.8-Max（`E=512, K=10, H=8192, I=2048`），MI308X 各预设传的是 `--model qwen38max`。
 - 预设是**手工调参示例**，不是论文表格的复现入口。复现步骤见
   [../docs/benchmarks.md](../docs/benchmarks.md)。
 

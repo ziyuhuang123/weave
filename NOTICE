@@ -150,8 +150,7 @@ SOFTWARE.
 The configuration tables and operator excerpts under
 `weave_moe/include/deep_gemm/impls/amd/third_party_overlay/`
 (`v956_stage1_body.hpp`, `gemm2_configs_v1010_hip.hpp`,
-`official_m16_m32_configs_v1262.hpp`, `m16_packet_support.hpp`) and
-`weave_moe/include/deep_gemm/impls/amd/include/v1265_m16_raw_body.hpp`
+`official_m16_m32_configs_v1262.hpp`, `m16_packet_support.hpp`)
 are derived from ROCm/aiter (https://github.com/ROCm/aiter), MIT License,
 Copyright (c) 2024-2025, Advanced Micro Devices, Inc.
 
@@ -176,3 +175,83 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+--------------------------------------------------------------------------------
+6. Verbatim upstream MegaMoE snapshots ("v2" and "v2_inference" bases)
+--------------------------------------------------------------------------------
+
+Each imported file also carries its own attribution banner naming the source
+repository, the exact upstream commit and the MIT License; this section is the
+summary.
+
+Source repository : https://github.com/sgl-project/DeepGEMM
+Branch            : dev
+Commit            : 6b106787ad0fb9463a1e524083ccbf65169ea929
+License           : MIT
+
+Device headers, copied verbatim (only the include root is rewritten from
+<deep_gemm/...> to <deep_gemm/v2/...> so the snapshot compiles against its own
+infrastructure instead of weave's forked headers):
+
+    weave_moe/include/deep_gemm/v2/
+        comm/barrier.cuh
+        common/{compile,cute_tie,exception,math,packing,tma_copy,types,utils}.cuh
+        impls/sm100_fp8_fp4_mega_moe_inference.cuh
+        layout/{mega_moe_inference,sym_buffer}.cuh
+        mma/sm100.cuh
+        ptx/{ld_st,math,tcgen05,tma,utils}.cuh
+        scheduler/mega_moe/inference.cuh
+
+Host headers, copied verbatim (include root, enclosing namespace
+deep_gemm -> deep_gemm::v2, and a `_v2` JIT kernel name are the only changes):
+
+    csrc/v2/
+        utils/{math,layout}.hpp
+        runtime/{locality_domain,mlopart}.hpp
+        jit_kernels/heuristics/{common,utils,runtime,config,sm90,sm100,mega_moe}.hpp
+        jit_kernels/impls/{runtime_utils,sm100_fp8_fp4_mega_moe_inference}.hpp
+        apis/mega_moe_inference.hpp        (sliced from upstream csrc/apis/mega_moe_inference.hpp)
+
+Importers: tools/import_upstream_v2.py, tools/import_upstream_v2_host.py.
+Both prune files that upstream renamed or dropped, so the snapshot always matches
+the closure of the commit above.
+
+Previously this snapshot was taken from the same repository's release/v0.2.9
+(a40e4ac70513077d09d2b67f685ec4cef1d868e5). It was upgraded to dev;
+upstream renamed the kernel and its layout/scheduler headers to *_inference.
+
+weave-owned files in the same directories are NOT part of the verbatim snapshot and
+are weave's own MIT-licensed code:
+
+    csrc/v2/apis/pybind_glue.hpp        pybind adaptation of upstream's TORCH_LIBRARY wrappers
+    csrc/v2/apis/weave_v2_knobs.hpp     WEAVE_V2_* -> upstream offline hooks
+    csrc/v2/runtime/driver_compat.hpp   driver declarations missing from weave's DeepJIT pin
+    csrc/v2/register.hpp                declaration-only registration hook
+    csrc/v2/python_api_v2.cpp           the v2 translation unit
+    csrc/v2/{runtime/runtime.hpp,runtime/jit.hpp,utils/exception.hpp,utils/compatibility.hpp}
+                                        forwarding shims: shared with weave, not duplicated
+
+--------------------------------------------------------------------------------
+7. Verbatim official DeepGEMM snapshot ("v2_inference" base, fp8xfp4)
+--------------------------------------------------------------------------------
+
+Source repository : https://github.com/deepseek-ai/DeepGEMM
+Commit            : 09e7d8e7edfb12b84042526bff814844b2c1dbbf (Public release 26/11/26, #525)
+License           : MIT
+
+    weave_moe/include/deep_gemm/v2_inference/
+        the transitive include closure of impls/sm100_fp8_fp4_mega_moe_inference.cuh,
+        copied verbatim with the include root rewritten to <deep_gemm/v2_inference/...>
+
+Importer: tools/import_upstream_v2.py --profile fp8.
+
+--------------------------------------------------------------------------------
+8. Submodule pins the imported snapshots are compiled against
+--------------------------------------------------------------------------------
+
+NVIDIA CUTLASS   third-party/cutlass, pinned at f3fde58372d33e9a5650ba7b80fc48b3b49d40c8
+DeepJIT          third-party/deep_jit, pinned at e5bdee2bc4ca519eba00cfc5f0c6e950e6a96a16
+
+Note: sgl-project/DeepGEMM dev pins newer submodules (CUTLASS 2c85f497 = 4.8.1,
+DeepJIT 6e4bba88). weave keeps its own pins above; the v2 snapshot is compiled
+against them. See docs/v2_advantages.md for the measurement consequences.

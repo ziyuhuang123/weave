@@ -55,7 +55,7 @@ sleep 2
 ncu_args=(
     --config-file off
     --force-overwrite
-    --kernel-name sm100_fp8_fp4_mega_moe_impl
+    --kernel-name sm100_fp8_fp4_mega_moe_inference_impl
     --import-source yes
     --replay-mode application
     --section PmSampling

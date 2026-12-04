@@ -2,10 +2,15 @@
 
 `get_block_m_for_mega_moe` is pure host arithmetic (no device query), so this runs
 without a GPU and without occupying one.  It compares weave's `_C.v2` snapshot against
-the installed upstream (`deep_gemm`, sgl_deep_gemm 0.2.9) over the paper's model shapes,
-both precisions, decode-to-prefill token counts and EP sizes.
+the reference upstream (`import deep_gemm`) over the paper's model shapes, both
+precisions, decode-to-prefill token counts and EP sizes.
 
-Skipped when the installed upstream is not importable (e.g. a CPU-only CI runner).
+The fp4xfp4 control group is `sgl-project/DeepGEMM` `dev` (6b10678): put that checkout
+first on `PYTHONPATH` to compare against it.  Without it the installed
+`sgl_deep_gemm` 0.2.9 wheel is used, whose heuristic differs (dev added a 3-sigma
+routing margin above 240 expected tokens and capped NVFP4 tiles at 192 rows).
+
+Skipped when the reference upstream is not importable (e.g. a CPU-only CI runner).
 """
 import importlib
 import itertools
