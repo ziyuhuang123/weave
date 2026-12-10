@@ -1,0 +1,49 @@
+{
+  "cards": 1,
+  "compile": {
+    "reason": "",
+    "status": "not_run"
+  },
+  "cos": null,
+  "ep2": {
+    "log_tail": "",
+    "status": "not_run"
+  },
+  "finished_at": "2026-12-10T10:55:40Z",
+  "gpu_id": 6,
+  "gpu_ids": [
+    6
+  ],
+  "gpu_names": [
+    "NVIDIA L20D"
+  ],
+  "layer": "l2",
+  "max_abs_err": null,
+  "note": "real V0 comparison did not meet thresholds",
+  "pass": false,
+  "platform": "sm103",
+  "ratio": null,
+  "real_test": {
+    "reason": "runner JSON lacks cos/max_abs_err/v1_us/ratio",
+    "runner": "tests/gpu/run_l2_sm103_onecard.py",
+    "status": "fail"
+  },
+  "schema": "weave-gpu-gate/1",
+  "sha": "9cf63a45cb676b1fa32edb18e31555a9254bb568",
+  "smoke": {
+    "failed": 0,
+    "log_tail": "\n  ],\n  \"max_abs_err\": null,\n  \"note\": \"Traceback (most recent call last):\\n  File \\\"/root/weave_ci/9cf63a45cb676b1fa32edb18e31555a9254bb568/tests/gpu/run_l2_sm103_onecard.py\\\", line 449, in main\\n    result = run_parity(args)\\n             ^^^^^^^^^^^^^^^^\\n  File \\\"/root/weave_ci/9cf63a45cb676b1fa32edb18e31555a9254bb568/tests/gpu/run_l2_sm103_onecard.py\\\", line 327, in run_parity\\n    keep = Keepalive()\\n           ^^^^^^^^^^^\\n  File \\\"/root/weave_ci/9cf63a45cb676b1fa32edb18e31555a9254bb568/tests/gpu/run_l2_sm103_onecard.py\\\", line 150, in __init__\\n    self.stream = torch.cuda.Stream()\\n                  ^^^^^^^^^^^^^^^^^^^\\n  File \\\"/usr/local/lib/python3.12/dist-packages/torch/cuda/streams.py\\\", line 41, in __new__\\n    return super().__new__(cls, priority=priority, **kwargs)\\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\\ntorch.AcceleratorError: CUDA error: CUDA-capable device(s) is/are busy or unavailable\\nSearch for `cudaErrorDevicesUnavailable' in https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html for more information.\\nCUDA kernel errors might be asynchronously reported at some other API call, so the stacktrace below might be incorrect.\\nFor debugging consider passing CUDA_LAUNCH_BLOCKING=1\\nCompile with `TORCH_USE_CUDA_DSA` to enable device-side assertions.\\n\\n\",\n  \"ratio\": null,\n  \"schema\": \"weave-l2-sm103-parity/1\",\n  \"shape\": null,\n  \"started_at\": \"2026-12-10T10:55:30Z\",\n  \"status\": \"fail\",\n  \"v0_us\": null,\n  \"v1_us\": null\n}\n",
+    "skipped": 0,
+    "status": "skipped",
+    "tests": 0
+  },
+  "started_at": "2026-12-10T10:55:24Z",
+  "status": "fail",
+  "thresholds": {
+    "max_abs_err": 0.02,
+    "max_ratio": 1.05,
+    "min_cos": 0.99
+  },
+  "v0_us": null,
+  "v1_us": null
+}
