@@ -1,0 +1,10 @@
+{
+  "gpu_ids": [],
+  "layer": "l2",
+  "note": "no GPU_CI_RESULT block in mailbox transcript",
+  "pass": false,
+  "platform": "sm103",
+  "schema": "weave-gpu-gate/1",
+  "sha": "3ceaa614b11751600926a55c395427d09dd6af88",
+  "status": "error"
+}
