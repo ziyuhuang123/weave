@@ -51,6 +51,10 @@ __device__ __forceinline__ void weave_sm90_hbm_enqueue_descriptor(
                      :: "l"(hbm_queue_ready + ticket), "r"(1u) : "memory");
 }
 
+// Non-blocking probe of a scatter-handoff mbarrier phase (7.2a gap Reduce):
+// try_wait with a short suspend hint returns true once the phase completed,
+// false after <= ~128 ns, so the caller can interleave Reduce work.  The
+// result is per lane; the caller makes it warp-uniform and flips the parity.
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 __device__ __forceinline__ bool weave_sm90_scat_bar_try_wait(
     cutlass::arch::ClusterTransactionBarrier* bar, const uint32_t parity) {
@@ -67,6 +71,7 @@ __device__ __forceinline__ bool weave_sm90_scat_bar_try_wait(
         return done != 0u;
 }
 
+// One HBM scatter-queue row: stage -> remote combine buffer, then chunk accounting.
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS, typename T_combine_token_buffer, typename T_hbm_queue_completed, typename T_hbm_queue_desc, typename T_hbm_queue_ready, typename T_hbm_stage_base, typename T_lane_idx, typename T_sm_idx, typename T_sym_buffer, typename T_warp_idx, typename T_workspace>
 __device__ __forceinline__ void weave_sm90_hbm_queue_process_entry(
     const uint32_t queue_idx, T_combine_token_buffer& combine_token_buffer, T_hbm_queue_completed& hbm_queue_completed, T_hbm_queue_desc& hbm_queue_desc, T_hbm_queue_ready& hbm_queue_ready, T_hbm_stage_base& hbm_stage_base, T_lane_idx& lane_idx, T_sm_idx& sm_idx, T_sym_buffer& sym_buffer, T_warp_idx& warp_idx, T_workspace& workspace) {

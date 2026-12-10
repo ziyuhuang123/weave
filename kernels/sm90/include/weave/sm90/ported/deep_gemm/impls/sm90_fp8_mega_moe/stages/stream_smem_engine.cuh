@@ -4,6 +4,9 @@
 // Moved verbatim out of SM90MegaMoECoreRunner::run; the compile-time
 // constants it reads are re-declared from the same expressions so the
 // emitted SASS is unchanged.
+// Middle-of-kernel step on one item: reduce it iff every valid top-k row
+// has landed its column block (arrival >= popc(mask)) and this visitor has
+// not reduced it yet.  Returns true iff it reduced the item.
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS, typename T_lane_idx, typename T_stream_arrival, typename T_stream_claim, typename T_stream_combine_mask, typename T_stream_item_coords, typename T_stream_smem_reduce_rows>
 __device__ __forceinline__ bool weave_sm90_stream_smem_try_item(
     const uint32_t work_id, T_lane_idx& lane_idx, T_stream_arrival& stream_arrival, T_stream_claim& stream_claim, T_stream_combine_mask& stream_combine_mask, T_stream_item_coords& stream_item_coords, T_stream_smem_reduce_rows& stream_smem_reduce_rows) {
@@ -66,6 +69,15 @@ __device__ __forceinline__ bool weave_sm90_stream_smem_try_item(
         return false;
 }
 
+// v11 gap-Reduce form of the step above: the comm warps (W0/W1) are not tied
+// to their own 2-of-20 sole-visitor share of the item space.  They walk the
+// global gap partition (all kNumSMs * kNumReduceWarps gap warps, any owner's
+// items) and claim with a returning atom.or, so two gap warps never reduce the
+// same item.  The item's static owner (epilogue mid sweep / whole-CTA tail)
+// skips it once the claim bit is visible; if the owner raced past the claim
+// word before the bit landed, both visitors write bit-identical BF16 (all
+// top-k rows had landed and the FP32 summation order is fixed), so a race
+// only costs a redundant reduce, never a wrong value.
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS, typename T_lane_idx, typename T_stream_arrival, typename T_stream_claim, typename T_stream_combine_mask, typename T_stream_item_coords, typename T_stream_smem_reduce_rows>
 __device__ __forceinline__ bool weave_sm90_stream_smem_try_item_any(
     const uint32_t work_id, T_lane_idx& lane_idx, T_stream_arrival& stream_arrival, T_stream_claim& stream_claim, T_stream_combine_mask& stream_combine_mask, T_stream_item_coords& stream_item_coords, T_stream_smem_reduce_rows& stream_smem_reduce_rows) {
@@ -121,6 +133,8 @@ __device__ __forceinline__ bool weave_sm90_stream_smem_try_item_any(
         return false;
 }
 
+// One full middle sweep over this visitor's items (epilogue warps, and the
+// Reduce warps' rank-skew loop).
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS, typename T_num_tokens, typename T_stream_smem_try_item>
 __device__ __forceinline__ void weave_sm90_stream_smem_reduce_items(
     const uint32_t my_gid, const uint32_t stride, T_num_tokens& num_tokens, T_stream_smem_try_item& stream_smem_try_item) {
@@ -158,6 +172,29 @@ __device__ __forceinline__ void weave_sm90_stream_smem_reduce_items(
         }
 }
 
+// Ready-gated whole-CTA tail Combine (zero grid_sync, zero before-combine
+// NVLink barrier).  Every CTA warp (Dispatch, TMA-A/B, idle frontend, all
+// Math WGs) owns the static partition work_id = gid + k * kStreamParticipants
+// of the (token, item) space and reduces an item as soon as ALL of its
+// top-k rows have landed: the peers' scatter warps publish, per (warp, tile),
+// fence.acq_rel.sys + red.relaxed.sys.add on arrival[token, item] of the
+// token's home rank, and this warp acquires it with ld.acquire.sys
+// (arrival >= popc(topk mask) * kStreamTilesPerItem).  An SM that finishes
+// its last GEMM2 + Scatter tile early starts reducing ready items while the
+// straggler SMs / ranks are still scattering.
+//   Pass 1 visits the warp's items in order without blocking and records the
+//   not-yet-ready ones in a per-lane pending bitmask (item k -> lane k % 32,
+//   bit k / 32; items k >= 1024 are waited for in place); later passes
+//   revisit only pending items, sleeping briefly when a pass made no progress.
+//   Sole consumer (WEAVE_REDUCE_WARPS == 0): this warp is the only reader of
+//   arrival[item], and all `expected` red.adds of this launch have been
+//   acquired when it sees arrival >= expected, so it resets the word to 0
+//   right there: no end-of-kernel arrival clean (and no grid sync for it).
+//   The next launch's red.adds are ordered after this store by the
+//   end-of-kernel after-workspace-clean NVLink barrier (release on every rank).
+//   With WEAVE_REDUCE_WARPS > 0 the mid-kernel streaming Reduce may already
+//   have claimed an item (claim bit) and the end-of-kernel clean resets the
+//   arrival/claim words, so the tail only skips claimed items.
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS, typename T_lane_idx, typename T_num_tokens, typename T_sm_idx, typename T_stream_arrival, typename T_stream_claim, typename T_stream_combine_mask, typename T_stream_item_coords, typename T_stream_smem_reduce_rows>
 __device__ __forceinline__ void weave_sm90_run_stream_smem_tail_combine(
     const uint32_t warp_in_cta, T_lane_idx& lane_idx, T_num_tokens& num_tokens, T_sm_idx& sm_idx, T_stream_arrival& stream_arrival, T_stream_claim& stream_claim, T_stream_combine_mask& stream_combine_mask, T_stream_item_coords& stream_item_coords, T_stream_smem_reduce_rows& stream_smem_reduce_rows) {
@@ -272,6 +309,9 @@ __device__ __forceinline__ void weave_sm90_run_stream_smem_tail_combine(
         }
 }
 
+// WEAVE_REDUCE_WARPS: the last kNumReduceWarps dispatch warps leave Pull and
+// stream-reduce ready combine chunks during Middle, cooperatively draining the
+// HBM scatter queue (scatter SMs only) so no chunk can starve its senders.
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS, typename T_gap_reduce_gid, typename T_hbm_queue_process_entry, typename T_hbm_queue_try_claim, typename T_lane_idx, typename T_num_tokens, typename T_scat_meta_ptr, typename T_sm_idx, typename T_stream_reduce_token_range, typename T_stream_smem_try_item, typename T_stream_smem_try_item_any, typename T_workspace>
 __device__ __forceinline__ void weave_sm90_run_stream_reduce_warp(
     const uint32_t disp_warp_idx, T_gap_reduce_gid& gap_reduce_gid, T_hbm_queue_process_entry& hbm_queue_process_entry, T_hbm_queue_try_claim& hbm_queue_try_claim, T_lane_idx& lane_idx, T_num_tokens& num_tokens, T_scat_meta_ptr& scat_meta_ptr, T_sm_idx& sm_idx, T_stream_reduce_token_range& stream_reduce_token_range, T_stream_smem_try_item& stream_smem_try_item, T_stream_smem_try_item_any& stream_smem_try_item_any, T_workspace& workspace) {

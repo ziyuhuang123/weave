@@ -334,18 +334,10 @@ struct SM90MegaMoECoreRunner
     // v10 all-warp Head Dispatch (WEAVE_V_HEAD) role-interleaved slot mapping.
     // =========================================================================
 
-    // Role-interleaved head slot order.  The CTA warps are [Dispatch x kHD][TMA-A,
-    // TMA-B][WG0 x4][WG1 x4]...; rank r enumerates them round-robin over the role
-    // groups (D0, TMA-A, WG0.w0, WG1.w0, WG2.w0, WG3.w0, D1, TMA-B, WG0.w1, ...), and
-    // L = r * kNumSMs + sm_idx.  With a quota below the slot count (auto = N/2) every
-    // role -- both Dispatch warps, both TMA warps and all four Math WGs -- still owns
-    // head tokens on every SM, instead of only the lowest-numbered CTA warps.
     const auto head_warp_rank = [&](const uint32_t w) -> uint32_t {
         return weave_sm90_head_warp_rank<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>(w);
     };
 
-    // Per-warp inclusive token prefix of the local experts (kHeadEPL experts per
-    // lane, contiguous), from the SMEM expert cache.  Returns the received total.
     const auto head_token_prefix = [&](uint32_t (&pfx)[kHeadEPL]) -> uint32_t {
         return weave_sm90_head_token_prefix<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kHeadEPL, decltype(lane_idx), decltype(smem_expert_cache)>(pfx, lane_idx, smem_expert_cache);
     };
@@ -353,8 +345,6 @@ struct SM90MegaMoECoreRunner
         weave_sm90_head_pull_one<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kHeadEPL, decltype(input_sf_buffer), decltype(input_token_buffer), decltype(l1_sf_buffer), decltype(l1_token_buffer), decltype(l1_topk_weights_buffer), decltype(lane_idx), decltype(smem_expert_cache), decltype(sym_buffer), decltype(workspace)>(token_idx, pfx, input_sf_buffer, input_token_buffer, l1_sf_buffer, l1_token_buffer, l1_topk_weights_buffer, lane_idx, smem_expert_cache, sym_buffer, workspace);
     };
 
-    // Head loop of one NON-dispatch warp (TMA-A/B, Math+Epi).  prof_track is the
-    // WeaveProfiler role track this warp reports on (emitted only when prof_emit).
     const auto run_all_warp_head = [&](const uint32_t prof_track, const bool prof_emit) {
         weave_sm90_run_all_warp_head<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(head_pull_one), decltype(head_token_prefix), decltype(head_warp_rank), decltype(sm_idx), decltype(warp_idx)>(prof_track, prof_emit, head_pull_one, head_token_prefix, head_warp_rank, sm_idx, warp_idx);
     };
@@ -378,9 +368,6 @@ struct SM90MegaMoECoreRunner
         weave_sm90_for_each_selected_block_role<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(run_interleaved_l1_l2_blocks), decltype(run_single_phase_blocks), decltype(sm_idx)>(role_id, fused_tid, func, run_interleaved_l1_l2_blocks, run_single_phase_blocks, sm_idx);
     };
 
-    // Converts a cleanup range (pool block offset in this phase's BLOCK_M units and
-    // #m-blocks) into l1_full_count units (WEAVE_BLOCK_M_L1) for the split L2 kernel
-    // of a decoupled-BLOCK_M launch.  Identity when both phases share BLOCK_M.
     const auto to_l1_count_units = [&](uint32_t& pool_off, uint32_t& num_mb, const uint32_t num_tokens_e) {
         weave_sm90_to_l1_count_units<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>(pool_off, num_mb, num_tokens_e);
     };
@@ -425,17 +412,12 @@ struct SM90MegaMoECoreRunner
         weave_sm90_hbm_enqueue_descriptor<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(hbm_queue_desc), decltype(hbm_queue_ready), decltype(hbm_queue_tail)>(slot, dst_rank, dst_token, dst_topk, hbm_queue_desc, hbm_queue_ready, hbm_queue_tail);
     };
 
-    // Non-blocking probe of a scatter-handoff mbarrier phase (7.2a gap Reduce):
-    // try_wait with a short suspend hint returns true once the phase completed,
-    // false after <= ~128 ns, so the caller can interleave Reduce work.  The
-    // result is per lane; the caller makes it warp-uniform and flips the parity.
     const auto scat_bar_try_wait = [](cutlass::arch::ClusterTransactionBarrier* bar,
                                       const uint32_t parity) -> bool {
         return weave_sm90_scat_bar_try_wait<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>(bar, parity);
     };
 
 
-    // One HBM scatter-queue row: stage -> remote combine buffer, then chunk accounting.
     const auto hbm_queue_process_entry = [&](const uint32_t queue_idx) {
         weave_sm90_hbm_queue_process_entry<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(combine_token_buffer), decltype(hbm_queue_completed), decltype(hbm_queue_desc), decltype(hbm_queue_ready), decltype(hbm_stage_base), decltype(lane_idx), decltype(sm_idx), decltype(sym_buffer), decltype(warp_idx), decltype(workspace)>(queue_idx, combine_token_buffer, hbm_queue_completed, hbm_queue_desc, hbm_queue_ready, hbm_stage_base, lane_idx, sm_idx, sym_buffer, warp_idx, workspace);
     };
@@ -443,19 +425,9 @@ struct SM90MegaMoECoreRunner
         return weave_sm90_hbm_queue_try_claim<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(hbm_epilogue_done), decltype(hbm_queue_head), decltype(hbm_queue_ready), decltype(hbm_queue_tail), decltype(lane_idx)>(hbm_epilogue_done, hbm_queue_head, hbm_queue_ready, hbm_queue_tail, lane_idx);
     };
 
-    // ---- Chunked stream Combine Reduce, shared by the epilogue warps and the ----
-    // ---- WEAVE_REDUCE_WARPS dedicated streaming Reduce warps                  ----
-    // Global participant ids: epilogue warps [0, kNumSMs * kNumEpilogueWarps), reduce
-    // warps after them.  Every (token, sub-chunk) item of a ready chunk is reduced by
-    // exactly one participant (static stride kTotalStreamWarps), zero SMEM.
     const auto stream_combine_mask = [&](const uint32_t& token_idx) -> uint32_t {
         return weave_sm90_stream_combine_mask<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(input_topk_idx_buffer), decltype(lane_idx), decltype(sym_buffer)>(token_idx, input_topk_idx_buffer, lane_idx, sym_buffer);
     };
-    // stream_stride is the live participant count: kTotalStreamWarps when the
-    // Tier-3 gate keeps the dedicated Reduce lanes, kNumSMs*kNumEpilogueWarps
-    // when it gates them off (the epilogue warps then cover every item).  The
-    // chunk granularity kStreamChunks stays compile-time so all participants
-    // agree on the item space regardless of the runtime stride.
     const auto stream_reduce_token_range = [&](const uint32_t my_warp_gid,
                                                const uint32_t tok_lo, const uint32_t tok_hi,
                                                const uint32_t stream_stride) {
@@ -466,76 +438,28 @@ struct SM90MegaMoECoreRunner
         weave_sm90_stream_smem_reduce_rows<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(combine_token_buffer), decltype(lane_idx), decltype(y)>(token_idx, chunk, mask, combine_token_buffer, lane_idx, y);
     };
 
-    // Work item -> (token, column block).  Default: token-major (v9).  With
-    // COMBINE_SYNC_CHUNK = C > 0, tokens are grouped in C-token chunks and the
-    // items of one chunk are column-major (all C tokens of column block 0, then
-    // block 1, ...), so consecutive visitors poll the same L2 column block of a
-    // token run, i.e. the order in which the scatter warps land them.  It is a
-    // bijection on [0, num_tokens * kStreamSubChunks) (the last chunk may hold
-    // fewer than C tokens), and the middle and the tail use the same map, so the
-    // sole-visitor rule of the claim bits is unchanged.
     const auto stream_item_coords = [&](const uint32_t work_id, uint32_t& token_idx, uint32_t& chunk) {
         weave_sm90_stream_item_coords<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(num_tokens)>(work_id, token_idx, chunk, num_tokens);
     };
 
-    // Middle-of-kernel step on one item: reduce it iff every valid top-k row
-    // has landed its column block (arrival >= popc(mask)) and this visitor has
-    // not reduced it yet.  Returns true iff it reduced the item.
     const auto stream_smem_try_item = [&](const uint32_t work_id) -> bool {
         return weave_sm90_stream_smem_try_item<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(lane_idx), decltype(stream_arrival), decltype(stream_claim), decltype(stream_combine_mask), decltype(stream_item_coords), decltype(stream_smem_reduce_rows)>(work_id, lane_idx, stream_arrival, stream_claim, stream_combine_mask, stream_item_coords, stream_smem_reduce_rows);
     };
 
-    // v11 gap-Reduce form of the step above: the comm warps (W0/W1) are not tied
-    // to their own 2-of-20 sole-visitor share of the item space.  They walk the
-    // global gap partition (all kNumSMs * kNumReduceWarps gap warps, any owner's
-    // items) and claim with a returning atom.or, so two gap warps never reduce the
-    // same item.  The item's static owner (epilogue mid sweep / whole-CTA tail)
-    // skips it once the claim bit is visible; if the owner raced past the claim
-    // word before the bit landed, both visitors write bit-identical BF16 (all
-    // top-k rows had landed and the FP32 summation order is fixed), so a race
-    // only costs a redundant reduce, never a wrong value.
     const auto stream_smem_try_item_any = [&](const uint32_t work_id) -> bool {
         return weave_sm90_stream_smem_try_item_any<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(lane_idx), decltype(stream_arrival), decltype(stream_claim), decltype(stream_combine_mask), decltype(stream_item_coords), decltype(stream_smem_reduce_rows)>(work_id, lane_idx, stream_arrival, stream_claim, stream_combine_mask, stream_item_coords, stream_smem_reduce_rows);
     };
     const uint32_t gap_reduce_gid = sm_idx * kNumReduceWarps +
         ((warp_idx >= kNumDispatchWarps - kNumReduceWarps) ? (warp_idx - (kNumDispatchWarps - kNumReduceWarps)) : 0u);
 
-    // One full middle sweep over this visitor's items (epilogue warps, and the
-    // Reduce warps' rank-skew loop).
     const auto stream_smem_reduce_items = [&](const uint32_t my_gid, const uint32_t stride) {
         weave_sm90_stream_smem_reduce_items<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(num_tokens), decltype(stream_smem_try_item)>(my_gid, stride, num_tokens, stream_smem_try_item);
     };
 
-    // Ready-gated whole-CTA tail Combine (zero grid_sync, zero before-combine
-    // NVLink barrier).  Every CTA warp (Dispatch, TMA-A/B, idle frontend, all
-    // Math WGs) owns the static partition work_id = gid + k * kStreamParticipants
-    // of the (token, item) space and reduces an item as soon as ALL of its
-    // top-k rows have landed: the peers' scatter warps publish, per (warp, tile),
-    // fence.acq_rel.sys + red.relaxed.sys.add on arrival[token, item] of the
-    // token's home rank, and this warp acquires it with ld.acquire.sys
-    // (arrival >= popc(topk mask) * kStreamTilesPerItem).  An SM that finishes
-    // its last GEMM2 + Scatter tile early starts reducing ready items while the
-    // straggler SMs / ranks are still scattering.
-    //   Pass 1 visits the warp's items in order without blocking and records the
-    //   not-yet-ready ones in a per-lane pending bitmask (item k -> lane k % 32,
-    //   bit k / 32; items k >= 1024 are waited for in place); later passes
-    //   revisit only pending items, sleeping briefly when a pass made no progress.
-    //   Sole consumer (WEAVE_REDUCE_WARPS == 0): this warp is the only reader of
-    //   arrival[item], and all `expected` red.adds of this launch have been
-    //   acquired when it sees arrival >= expected, so it resets the word to 0
-    //   right there: no end-of-kernel arrival clean (and no grid sync for it).
-    //   The next launch's red.adds are ordered after this store by the
-    //   end-of-kernel after-workspace-clean NVLink barrier (release on every rank).
-    //   With WEAVE_REDUCE_WARPS > 0 the mid-kernel streaming Reduce may already
-    //   have claimed an item (claim bit) and the end-of-kernel clean resets the
-    //   arrival/claim words, so the tail only skips claimed items.
     const auto run_stream_smem_tail_combine = [&](const uint32_t warp_in_cta) {
         weave_sm90_run_stream_smem_tail_combine<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(lane_idx), decltype(num_tokens), decltype(sm_idx), decltype(stream_arrival), decltype(stream_claim), decltype(stream_combine_mask), decltype(stream_item_coords), decltype(stream_smem_reduce_rows)>(warp_in_cta, lane_idx, num_tokens, sm_idx, stream_arrival, stream_claim, stream_combine_mask, stream_item_coords, stream_smem_reduce_rows);
     };
 
-    // WEAVE_REDUCE_WARPS: the last kNumReduceWarps dispatch warps leave Pull and
-    // stream-reduce ready combine chunks during Middle, cooperatively draining the
-    // HBM scatter queue (scatter SMs only) so no chunk can starve its senders.
     const auto run_stream_reduce_warp = [&](const uint32_t disp_warp_idx) {
         weave_sm90_run_stream_reduce_warp<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(gap_reduce_gid), decltype(hbm_queue_process_entry), decltype(hbm_queue_try_claim), decltype(lane_idx), decltype(num_tokens), decltype(scat_meta_ptr), decltype(sm_idx), decltype(stream_reduce_token_range), decltype(stream_smem_try_item), decltype(stream_smem_try_item_any), decltype(workspace)>(disp_warp_idx, gap_reduce_gid, hbm_queue_process_entry, hbm_queue_try_claim, lane_idx, num_tokens, scat_meta_ptr, sm_idx, stream_reduce_token_range, stream_smem_try_item, stream_smem_try_item_any, workspace);
     };

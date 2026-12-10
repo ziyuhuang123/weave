@@ -4,6 +4,12 @@
 // Moved verbatim out of SM90MegaMoECoreRunner::run; the compile-time
 // constants it reads are re-declared from the same expressions so the
 // emitted SASS is unchanged.
+// Role-interleaved head slot order.  The CTA warps are [Dispatch x kHD][TMA-A,
+// TMA-B][WG0 x4][WG1 x4]...; rank r enumerates them round-robin over the role
+// groups (D0, TMA-A, WG0.w0, WG1.w0, WG2.w0, WG3.w0, D1, TMA-B, WG0.w1, ...), and
+// L = r * kNumSMs + sm_idx.  With a quota below the slot count (auto = N/2) every
+// role -- both Dispatch warps, both TMA warps and all four Math WGs -- still owns
+// head tokens on every SM, instead of only the lowest-numbered CTA warps.
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 __device__ __forceinline__ uint32_t weave_sm90_head_warp_rank(
     const uint32_t w) {
@@ -26,6 +32,8 @@ __device__ __forceinline__ uint32_t weave_sm90_head_warp_rank(
         return r;
 }
 
+// Per-warp inclusive token prefix of the local experts (kHeadEPL experts per
+// lane, contiguous), from the SMEM expert cache.  Returns the received total.
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS, uint32_t kHeadEPL, typename T_lane_idx, typename T_smem_expert_cache>
 __device__ __forceinline__ uint32_t weave_sm90_head_token_prefix(
     uint32_t (&pfx)[kHeadEPL], T_lane_idx& lane_idx, T_smem_expert_cache& smem_expert_cache) {
@@ -322,6 +330,8 @@ __device__ __forceinline__ void weave_sm90_head_pull_one(
         __syncwarp();
 }
 
+// Head loop of one NON-dispatch warp (TMA-A/B, Math+Epi).  prof_track is the
+// WeaveProfiler role track this warp reports on (emitted only when prof_emit).
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS, typename T_head_pull_one, typename T_head_token_prefix, typename T_head_warp_rank, typename T_sm_idx, typename T_warp_idx>
 __device__ __forceinline__ void weave_sm90_run_all_warp_head(
     const uint32_t prof_track, const bool prof_emit, T_head_pull_one& head_pull_one, T_head_token_prefix& head_token_prefix, T_head_warp_rank& head_warp_rank, T_sm_idx& sm_idx, T_warp_idx& warp_idx) {

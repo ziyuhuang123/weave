@@ -4,6 +4,11 @@
 // Moved verbatim out of SM90MegaMoECoreRunner::run; the compile-time
 // constants it reads are re-declared from the same expressions so the
 // emitted SASS is unchanged.
+// ---- Chunked stream Combine Reduce, shared by the epilogue warps and the ----
+// ---- WEAVE_REDUCE_WARPS dedicated streaming Reduce warps                  ----
+// Global participant ids: epilogue warps [0, kNumSMs * kNumEpilogueWarps), reduce
+// warps after them.  Every (token, sub-chunk) item of a ready chunk is reduced by
+// exactly one participant (static stride kTotalStreamWarps), zero SMEM.
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS, typename T_input_topk_idx_buffer, typename T_lane_idx, typename T_sym_buffer>
 __device__ __forceinline__ uint32_t weave_sm90_stream_combine_mask(
     const uint32_t& token_idx, T_input_topk_idx_buffer& input_topk_idx_buffer, T_lane_idx& lane_idx, T_sym_buffer& sym_buffer) {
@@ -84,6 +89,11 @@ __device__ __forceinline__ uint32_t weave_sm90_stream_combine_mask(
         return total_mask;
 }
 
+// stream_stride is the live participant count: kTotalStreamWarps when the
+// Tier-3 gate keeps the dedicated Reduce lanes, kNumSMs*kNumEpilogueWarps
+// when it gates them off (the epilogue warps then cover every item).  The
+// chunk granularity kStreamChunks stays compile-time so all participants
+// agree on the item space regardless of the runtime stride.
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS, typename T_combine_token_buffer, typename T_lane_idx, typename T_stream_combine_mask, typename T_y>
 __device__ __forceinline__ void weave_sm90_stream_reduce_token_range(
     const uint32_t my_warp_gid, const uint32_t tok_lo, const uint32_t tok_hi, const uint32_t stream_stride, T_combine_token_buffer& combine_token_buffer, T_lane_idx& lane_idx, T_stream_combine_mask& stream_combine_mask, T_y& y) {
@@ -333,6 +343,14 @@ __device__ __forceinline__ void weave_sm90_stream_smem_reduce_rows(
         }
 }
 
+// Work item -> (token, column block).  Default: token-major (v9).  With
+// COMBINE_SYNC_CHUNK = C > 0, tokens are grouped in C-token chunks and the
+// items of one chunk are column-major (all C tokens of column block 0, then
+// block 1, ...), so consecutive visitors poll the same L2 column block of a
+// token run, i.e. the order in which the scatter warps land them.  It is a
+// bijection on [0, num_tokens * kStreamSubChunks) (the last chunk may hold
+// fewer than C tokens), and the middle and the tail use the same map, so the
+// sole-visitor rule of the claim bits is unchanged.
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS, typename T_num_tokens>
 __device__ __forceinline__ void weave_sm90_stream_item_coords(
     const uint32_t work_id, uint32_t& token_idx, uint32_t& chunk, T_num_tokens& num_tokens) {

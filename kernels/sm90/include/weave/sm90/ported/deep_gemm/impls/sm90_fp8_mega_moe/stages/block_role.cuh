@@ -297,6 +297,9 @@ __device__ __forceinline__ void weave_sm90_for_each_selected_block_role(
         }
 }
 
+// Converts a cleanup range (pool block offset in this phase's BLOCK_M units and
+// #m-blocks) into l1_full_count units (WEAVE_BLOCK_M_L1) for the split L2 kernel
+// of a decoupled-BLOCK_M launch.  Identity when both phases share BLOCK_M.
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 __device__ __forceinline__ void weave_sm90_to_l1_count_units(
     uint32_t& pool_off, uint32_t& num_mb, const uint32_t num_tokens_e) {

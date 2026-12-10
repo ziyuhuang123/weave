@@ -912,9 +912,9 @@
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f"
     },
     "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe_kernel_body.cuh": {
-      "lines": 660,
-      "limit": 660,
-      "sha256": "ba69aab9ccad41eec0575bcbb29d7ef760a827821e2d795708780660e5db837d",
+      "lines": 584,
+      "limit": 584,
+      "sha256": "0f09b64685e3b574fff578ae4a56e9eb11ec915beec9812d56bed18f4b30a5b9",
       "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
       "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
       "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda",
@@ -1101,18 +1101,18 @@
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f"
     },
     "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/head_pull.cuh": {
-      "lines": 401,
+      "lines": 411,
       "limit": 600,
-      "sha256": "e184229e57b51a08a3843197ba9bf6968d509b166dbd2184f14183c91f956a67",
+      "sha256": "f195df84b527df9c94100868528fdfd6902692965a9c13d0bd69349adc07add4",
       "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
       "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",
       "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
     },
     "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/block_role.cuh": {
-      "lines": 310,
+      "lines": 313,
       "limit": 600,
-      "sha256": "0d6c5c97d49dba596ea79c1f27edb392cc69452f14acbac0797df90e66f6b185",
+      "sha256": "3ed145ab289953ab9a57197b26492c7a1cbbaabeaad51a90983d11f70a677e0f",
       "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
       "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",
@@ -1128,9 +1128,9 @@
       "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
     },
     "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/scatter_helpers.cuh": {
-      "lines": 184,
+      "lines": 189,
       "limit": 600,
-      "sha256": "f4b3160d31d80964d5f9ccb0c6fdc98cbbafb56f73a17737a71dea2f6913e082",
+      "sha256": "fbb8879b290b3e4b055081a4a66eca9a2cdcc473df6069099783f2d5b07e30c6",
       "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
       "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",
@@ -1155,18 +1155,18 @@
       "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
     },
     "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/stream_combine.cuh": {
-      "lines": 357,
+      "lines": 375,
       "limit": 600,
-      "sha256": "7f6651af0638470d26cdfc20e8cc3e648e9ea585722dccfc6ccd22fe6f438cd0",
+      "sha256": "0b048a4e5e435f7f12bfee6eca180ceacbeee8dce4bc32385b23cb977d10adaa",
       "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
       "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",
       "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
     },
     "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/stream_smem_engine.cuh": {
-      "lines": 521,
+      "lines": 561,
       "limit": 600,
-      "sha256": "cce0a8c947ca9945d14c59efb20dd49478ddc5bc029f044160fcaf946a7e5c0c",
+      "sha256": "e2dee801f3f91b751d79f4029909fffadde3b63843f75a70a390b785c32fa67e",
       "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
       "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",
