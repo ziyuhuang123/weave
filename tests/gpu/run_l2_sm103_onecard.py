@@ -37,6 +37,7 @@ import os
 import shutil
 import socket
 import statistics
+import subprocess
 import sys
 import tempfile
 import threading
@@ -220,10 +221,22 @@ class Arm:
         meta = json.loads((entry / "meta.json").read_text(encoding="utf-8"))
         dirs = meta["config"]["include_dirs"]
         resolved = (Path(dirs[0]) / V0_ENTRY).resolve()
+        usage = {}
+        res = subprocess.run(["cuobjdump", "-res-usage", str(entry / "kernel.cubin")],
+                             text=True, capture_output=True)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                if line.strip().startswith("REG:"):
+                    for item in line.split():
+                        key, _, value = item.partition(":")
+                        if value.isdigit():
+                            usage[key] = int(value)
+                    break
         out = {"jit_root": str(self.jit_root), "include_dirs": dirs,
                "entry_resolved": str(resolved), "cache_entry": entry.name,
                "cubin_sha256": sha256(entry / "kernel.cubin"),
                "sass_sha256": sha256(entry / "kernel.sass"),
+               "resources": usage,
                "nvcc": meta["compiler_info"]["version"].strip().splitlines()[-1]}
         if self.name == "v1" and not resolved.is_relative_to(PORTED_DIR.resolve()):
             raise RuntimeError(f"v1 arm did not compile this repo's ported headers: {resolved}")
@@ -361,7 +374,8 @@ def run_parity(args) -> dict:
                  "v0_cos_ref": v0.cos_ref >= jc.COS_GATE,
                  "v1_cos_ref": v1.cos_ref >= jc.COS_GATE,
                  "token_counts": v0.counts_ok and v1.counts_ok,
-                 "sass_identical": v0.evidence["sass_sha256"] == v1.evidence["sass_sha256"]}
+                 "sass_identical": sass_equal, "resources_le_v0": resources_ok,
+                 "binary_contract": sass_equal or resources_ok}
         result = {
             "schema": SCHEMA, "status": "pass" if all(gates.values()) else "fail",
             "cos": cos, "max_abs_err": max_abs, "v1_us": v1_us, "v0_us": v0_us,
