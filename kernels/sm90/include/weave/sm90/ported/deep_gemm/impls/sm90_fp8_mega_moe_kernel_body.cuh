@@ -41,6 +41,7 @@
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/gemm_scat_handoff.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/dispatch_idle_warps.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/tma_b_tile.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/tma_b_tail.cuh>
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 struct SM90MegaMoECoreRunner
     : WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS> {
@@ -573,25 +574,7 @@ struct SM90MegaMoECoreRunner
                 const uint32_t& pool_block_idx, const uint32_t& valid_m) {
             weave_sm90_tma_b_tile<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(advance_pipeline), decltype(empty_barriers), decltype(full_barriers), decltype(is_linear1_phase), decltype(lane_idx), decltype(local_expert_idx), decltype(m_block_idx), decltype(n_block_idx), decltype(num_k_blocks), decltype(phase), decltype(pool_block_idx), decltype(sm_idx), decltype(smem_b), decltype(smem_expert_cache), decltype(stage_idx), decltype(tensor_map_l1_weights), decltype(tensor_map_l2_weights), decltype(valid_m)>(advance_pipeline, empty_barriers, full_barriers, is_linear1_phase, lane_idx, local_expert_idx, m_block_idx, n_block_idx, num_k_blocks, phase, pool_block_idx, sm_idx, smem_b, smem_expert_cache, stage_idx, tensor_map_l1_weights, tensor_map_l2_weights, valid_m);
         });
-        if constexpr (kWeaveSm90Mcast == 2u) {
-            for (uint32_t i = 0; i < kNumStages; advance_pipeline(i))
-                empty_barriers[stage_idx]->wait(phase ^ 1);
-        }
-        if constexpr (kSmemStreamCombineActive) {
-            ptx::sync_unaligned(kNumCTAThreads, kAllWarpCombineBarrierIdx);
-            SM90_MOE_PROF_TMA_COMB_BEGIN(MegaMoEPhase, sm_idx, lane_idx, kWeaveSm90ProfTrackTmaB);
-            run_stream_smem_tail_combine(warp_idx);
-            SM90_MOE_PROF_TMA_COMB_END(MegaMoEPhase, sm_idx, lane_idx, kWeaveSm90ProfTrackTmaB);
-            ptx::sync_unaligned(kNumCTAThreads, kAllWarpCombineBarrierIdx);
-        } else if constexpr (kWeaveSm90AllIdleCombActive) {
-            ptx::sync_unaligned(kNumCTAThreads, kAllWarpCombineBarrierIdx);
-            SM90_MOE_PROF_TMA_COMB_BEGIN(MegaMoEPhase, sm_idx, lane_idx, kWeaveSm90ProfTrackTmaB);
-            run_all_idle_reg_combine(sm_idx * kAllCombWarpsPerSM + warp_idx,
-                                     kNumSMs * kAllCombWarpsPerSM);
-            SM90_MOE_PROF_TMA_COMB_END(MegaMoEPhase, sm_idx, lane_idx, kWeaveSm90ProfTrackTmaB);
-        }
-        SM90_MOE_PROF_TMA_CLOSE(MegaMoEPhase, sm_idx, lane_idx, kWeaveSm90ProfTrackTmaB);
-
+        weave_sm90_tma_b_tail<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(advance_pipeline), decltype(empty_barriers), decltype(lane_idx), decltype(phase), decltype(run_all_idle_reg_combine), decltype(run_stream_smem_tail_combine), decltype(sm_idx), decltype(stage_idx), decltype(warp_idx)>(advance_pipeline, empty_barriers, lane_idx, phase, run_all_idle_reg_combine, run_stream_smem_tail_combine, sm_idx, stage_idx, warp_idx);
     } else if (warp_idx < kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         weave_sm90_idle_nonepi_warps<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(run_all_idle_reg_combine), decltype(run_stream_smem_tail_combine), decltype(sm_idx), decltype(warp_idx)>(run_all_idle_reg_combine, run_stream_smem_tail_combine, sm_idx, warp_idx);
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
