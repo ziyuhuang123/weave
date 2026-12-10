@@ -912,9 +912,9 @@
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f"
     },
     "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe_kernel_body.cuh": {
-      "lines": 4495,
-      "limit": 4495,
-      "sha256": "c08e1e258760b1c5e14cf3e947f44365bf3ed5a48f64d6eb18117a0c66510902",
+      "lines": 4048,
+      "limit": 4048,
+      "sha256": "87d898adad6438ccd7fb5805d8a8a8890f175bf998ac1c4b3c173d569f5ee1ae",
       "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
       "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
       "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda",
