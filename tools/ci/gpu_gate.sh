@@ -175,15 +175,16 @@ def free_port():
         return sock.getsockname()[1]
 
 def worker(rank, world, port, path):
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
     dist.init_process_group("nccl", init_method=f"tcp://127.0.0.1:{port}",
-                            rank=rank, world_size=world)
+                            rank=rank, world_size=world, device_id=device)
     try:
-        device = torch.device("cuda", rank)
         value = torch.full((4,), float(rank + 1), device=device, dtype=torch.float32)
         dist.all_reduce(value)
-        got = (rank + 1) * world * (world + 1) / 2
+        got = world * (world + 1) / 2
         if not torch.allclose(value, torch.full_like(value, got)):
-            raise SystemExit(f"rank {rank}: all_reduce gave {value.tolist()}")
+            raise SystemExit(f"rank {rank}: all_reduce gave {value.tolist()} expected {got}")
         peer = (rank + 1) % world
         dist.broadcast(value, src=peer)
         print(f"rank {rank} device {device} peer {peer} ok sum={got}")
@@ -213,7 +214,8 @@ run_real_runner() {  # $1=runner path; contract: --out JSON with cos/max_abs_err
   fi
   eval "$(python3 - "$metrics" <<'PY'
 import json, shlex, sys
-mapping = {"cos": "R_COS", "max_abs_err": "R_ABS", "v1_us": "R_V1",
+mapping = {"status": "R_RUNNER_STATUS", "note": "R_RUNNER_NOTE",
+           "cos": "R_COS", "max_abs_err": "R_ABS", "v1_us": "R_V1",
            "v0_us": "R_V0", "ratio": "R_RATIO"}
 data = json.load(open(sys.argv[1]))
 for key, name in mapping.items():
@@ -221,6 +223,11 @@ for key, name in mapping.items():
     print(f"{name}={shlex.quote('' if value is None else str(value))}")
 PY
 )"
+  if [ "${R_RUNNER_STATUS:-}" = "no_gpu_available" ]; then
+    R_REAL_STATUS=no_gpu_available
+    R_REAL_REASON="${R_RUNNER_NOTE:-runner reported no_gpu_available}"
+    return 1
+  fi
   if [ -z "$R_COS" ] || [ -z "$R_RATIO" ] || [ -z "$R_V1" ] || [ -z "$R_ABS" ]; then
     R_REAL_STATUS=fail
     R_REAL_REASON="runner JSON lacks cos/max_abs_err/v1_us/ratio"
@@ -348,6 +355,9 @@ elif [ "${R_EP2_STATUS:-not_run}" = fail ]; then
 elif [ "$R_REAL_STATUS" = pass ]; then
   R_STATUS=pass
   R_NOTE="real V0 comparison met cos/abs/ratio thresholds"
+elif [ "$R_REAL_STATUS" = no_gpu_available ]; then
+  R_STATUS=no_gpu_available
+  R_NOTE="${R_REAL_REASON:-no usable GPU inside lease}"
 elif [ "$R_REAL_STATUS" = fail ]; then
   R_STATUS=fail
   R_NOTE="real V0 comparison did not meet thresholds"
