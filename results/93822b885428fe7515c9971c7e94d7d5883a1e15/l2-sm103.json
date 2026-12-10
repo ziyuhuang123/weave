@@ -1,0 +1,49 @@
+{
+  "cards": 1,
+  "compile": {
+    "reason": "",
+    "status": "not_run"
+  },
+  "cos": 1.0,
+  "ep2": {
+    "log_tail": "",
+    "status": "not_run"
+  },
+  "finished_at": "2026-12-10T10:59:40Z",
+  "gpu_id": 1,
+  "gpu_ids": [
+    1
+  ],
+  "gpu_names": [
+    "NVIDIA L20D"
+  ],
+  "layer": "l2",
+  "max_abs_err": 0.0,
+  "note": "real V0 comparison met cos/abs/ratio thresholds",
+  "pass": true,
+  "platform": "sm103",
+  "ratio": 1.0001860566318967,
+  "real_test": {
+    "reason": "",
+    "runner": "tests/gpu/run_l2_sm103_onecard.py",
+    "status": "pass"
+  },
+  "schema": "weave-gpu-gate/1",
+  "sha": "93822b885428fe7515c9971c7e94d7d5883a1e15",
+  "smoke": {
+    "failed": 0,
+    "log_tail": "0001860566318967,\n  \"reference\": {\n    \"v0_cos\": 0.999703049659729,\n    \"v0_token_counts_ok\": true,\n    \"v1_cos\": 0.999703049659729,\n    \"v1_token_counts_ok\": true\n  },\n  \"samples_us\": {\n    \"v0\": [\n      263.07201385498047,\n      258.0159902572632,\n      256.00001215934753,\n      258.14399123191833,\n      256.00001215934753,\n      260.127991437912,\n      256.22400641441345,\n      258.08000564575195,\n      256.1280131340027,\n      260.127991437912\n    ],\n    \"v1\": [\n      260.0640058517456,\n      256.03199005126953,\n      260.2880001068115,\n      256.00001215934753,\n      258.04799795150757,\n      258.11201333999634,\n      260.0640058517456,\n      256.1280131340027,\n      258.08000564575195,\n      258.14399123191833\n    ]\n  },\n  \"schema\": \"weave-l2-sm103-parity/1\",\n  \"shape\": {\n    \"E\": 512,\n    \"H\": 8192,\n    \"I\": 2048,\n    \"K\": 10,\n    \"S\": 8,\n    \"activation\": \"swiglu\",\n    \"activation_clamp\": 10.0,\n    \"ep\": 1,\n    \"fast_math\": true,\n    \"kernel_base\": \"v2\",\n    \"mma_type\": \"fp8xfp4\",\n    \"model\": \"qwen38\",\n    \"num_max_tokens_per_rank\": 1920,\n    \"num_tokens\": 8,\n    \"phase\": \"decode\",\n    \"routing_rows\": [\n      0,\n      8\n    ],\n    \"size\": 4,\n    \"touched_experts\": 50\n  },\n  \"started_at\": \"2026-12-10T10:58:23Z\",\n  \"status\": \"pass\",\n  \"thresholds\": {\n    \"max_abs_err\": 0.02,\n    \"max_ratio\": 1.05,\n    \"min_cos\": 0.99,\n    \"min_cos_ref\": 0.9995\n  },\n  \"v0_us\": 258.04799795150757,\n  \"v1_commit\": \"93822b885428fe7515c9971c7e94d7d5883a1e15\",\n  \"v1_us\": 258.09600949287415\n}\n",
+    "skipped": 0,
+    "status": "skipped",
+    "tests": 0
+  },
+  "started_at": "2026-12-10T10:58:17Z",
+  "status": "pass",
+  "thresholds": {
+    "max_abs_err": 0.02,
+    "max_ratio": 1.05,
+    "min_cos": 0.99
+  },
+  "v0_us": 258.04799795150757,
+  "v1_us": 258.09600949287415
+}
