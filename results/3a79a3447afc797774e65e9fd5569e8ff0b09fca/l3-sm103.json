@@ -1,0 +1,51 @@
+{
+  "cards": 2,
+  "compile": {
+    "reason": "",
+    "status": "not_run"
+  },
+  "cos": 0.9999999999999998,
+  "ep2": {
+    "log_tail": "",
+    "status": "fail"
+  },
+  "finished_at": "2026-12-10T13:16:21Z",
+  "gpu_id": 2,
+  "gpu_ids": [
+    2,
+    4
+  ],
+  "gpu_names": [
+    "NVIDIA L20D",
+    "NVIDIA L20D"
+  ],
+  "layer": "l3",
+  "max_abs_err": 0.0,
+  "note": "EP2 cross-card smoke failed",
+  "pass": false,
+  "platform": "sm103",
+  "ratio": 1.0,
+  "real_test": {
+    "reason": "",
+    "runner": "tests/gpu/run_l3_sm103_ep2_abba.py",
+    "status": "pass"
+  },
+  "schema": "weave-gpu-gate/1",
+  "sha": "3a79a3447afc797774e65e9fd5569e8ff0b09fca",
+  "smoke": {
+    "failed": 0,
+    "log_tail": "dy.cuh\",\n          \"include_dirs\": [\n            \"/tmp/l3_sm103_ep2_74m34bx3/rank1/v1_overlay/include\"\n          ],\n          \"resources\": {\n            \"CONSTANT[0]\": 11028,\n            \"CONSTANT[2]\": 48,\n            \"LOCAL\": 0,\n            \"REG\": 128,\n            \"SAMPLER\": 0,\n            \"SHARED\": 1024,\n            \"STACK\": 56,\n            \"SURFACE\": 0,\n            \"TEXTURE\": 0\n          },\n          \"sass_sha256\": \"533ce7b301c9369477aef45c23146566988503995084029a4294b41b5caac3cd\"\n        }\n      },\n      \"binary_contract\": true,\n      \"cos\": 1.0,\n      \"cos_ref\": 0.999578595161438,\n      \"max_abs_err\": 0.0,\n      \"provenance\": {\n        \"ported_files\": 29,\n        \"v1_entry\": \"/root/weave_ci/3a79a3447afc797774e65e9fd5569e8ff0b09fca/kernels/sm103/include/weave/sm103/ported/impls/mega_moe_kernel_body.cuh\",\n        \"v1_ported_sha256\": \"e73bf80119b96f6a9775d72bf1337b6431d8081c3bcf51c2558cf9b213ff6fe2\"\n      },\n      \"rank\": 1,\n      \"ratio\": 1.0,\n      \"resources_le_v0\": true,\n      \"sass_identical\": false,\n      \"status\": \"pass\",\n      \"v0_us\": 151.5520066022873,\n      \"v1_us\": 151.5520066022873\n    }\n  ],\n  \"ratio\": 1.0,\n  \"schema\": \"weave-l3-sm103-ep2-abba/1\",\n  \"shape\": {\n    \"E\": 64,\n    \"H\": 6144,\n    \"I\": 3072,\n    \"K\": 4,\n    \"S_per_rank\": 8,\n    \"ep\": 2\n  },\n  \"started_at\": \"2026-12-10T13:15:16Z\",\n  \"status\": \"pass\",\n  \"thresholds\": {\n    \"max_abs_err\": 0.02,\n    \"max_ratio\": 1.05,\n    \"min_cos\": 0.99\n  },\n  \"v0_us\": 151.5520066022873,\n  \"v1_us\": 151.5520066022873\n}\n",
+    "skipped": 0,
+    "status": "skipped",
+    "tests": 0
+  },
+  "started_at": "2026-12-10T13:10:11Z",
+  "status": "fail",
+  "thresholds": {
+    "max_abs_err": 0.02,
+    "max_ratio": 1.05,
+    "min_cos": 0.99
+  },
+  "v0_us": 151.5520066022873,
+  "v1_us": 151.5520066022873
+}
