@@ -36,9 +36,10 @@
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/dispatch_role.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/core_traits_base.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/core_traits.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/core_traits_ext.cuh>
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 struct SM90MegaMoECoreRunner
-    : WeaveSM90CoreTraits<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS> {
+    : WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS> {
     template <int kRoleMode>
     __device__ __noinline__ static void
     role3_noinline(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
@@ -345,6 +346,72 @@ struct SM90MegaMoECoreRunner
     constexpr uint32_t kDynBarrierOffset = kNumDispatchWarps + kNumStages * 2 + kNumEpilogueWarps * 2;
     constexpr uint32_t kTailBarrierOffset = kDynBarrierOffset + (kWeaveSm90DynSched ? 16u : 0u);
     constexpr uint32_t kScatBarrierOffset = kTailBarrierOffset + (kTailFuseMax > 0u ? 2u : 0u);
+    constexpr uint32_t kDispatchWithEpilogueBarrierIdx  = 1;
+    constexpr uint32_t kEpilogueFullBarrierIdx          = 2;
+    constexpr uint32_t kAllWarpCombineBarrierIdx        = 8;
+    constexpr uint32_t kNumCTAThreads =
+        kNumDispatchThreads + kNumNonEpilogueThreads + kNumEpilogueThreads;
+    constexpr uint32_t kAllCombWarpsPerSM = kNumCTAThreads / 32u;
+    constexpr uint32_t kLaunchRegisterGrantUpperBound =
+        (65536u / kNumCTAThreads / 8u) * 8u * kNumCTAThreads;
+    constexpr bool kCompactFrontendWarpgroup = (kNumMMANonEpilogueWarps == 2);
+    constexpr bool kSingleFrontendWarpgroup =
+        (kNumDispatchThreads == 64 and kNumNonEpilogueThreads == 64);
+    constexpr bool kWeaveSm90BoostFrontendRegs =
+        kWeaveSm90UseExpertCache or kWeaveSm90FastPull or kWeaveSm90DedupDisp or
+        kWeaveSm90FastSwapEpi or kWeaveSm90FastSwapL2 or kWeaveSm90FastClean or kWeaveSm90RegComb;
+    constexpr bool kWeaveSm90Boost2Wg4W =
+        (kNumEpilogueThreads == 256u) and (kNumDispatchWarps == 4u) and
+        (kNumNonEpilogueThreads == 128u) and kWeaveSm90BoostFrontendRegs;
+    constexpr bool kWeaveSm90TailFuse24Regs = kWeaveSm90Boost2Wg4W and (kTailFuseMax > 0u) and (kTailFuseMax <= 24u);
+    constexpr bool kWeaveSm90TailFuse32Regs = kWeaveSm90Boost2Wg4W and (kTailFuseMax > 24u);
+    constexpr uint32_t kDefaultDispatchRegisters =
+        kNumEpilogueThreads == 512
+            ? (kNumCTAThreads > 640u ? 24u : 32u)
+            : ((kNumDispatchThreads == 192)
+                   ? 56u
+                   : ((kNumDispatchWarps >= 8u)
+                          ? (kWeaveSm90DedupDispReq ? 56u : 48u)
+                          : ((kWeaveSm90BoostFrontendRegs and kSingleFrontendWarpgroup) ? 72u :
+                             (kWeaveSm90TailFuse32Regs ? 40u :
+                              (kWeaveSm90TailFuse24Regs ? 56u :
+                               (kWeaveSm90Boost2Wg4W ? 64u :
+                                (kWeaveSm90BoostFrontendRegs ? 56u : 48u)))))));
+#if defined(SM90_MOE_FRONT_REGS) && (SM90_MOE_FRONT_REGS > 0)
+    constexpr uint32_t kNumDispatchRegisters = static_cast<uint32_t>(SM90_MOE_FRONT_REGS);
+#else
+    constexpr uint32_t kNumDispatchRegisters = kDefaultDispatchRegisters;
+#endif
+    constexpr uint32_t kDefaultNonEpilogueRegisters = kCompactFrontendWarpgroup
+        ? kNumDispatchRegisters
+        : (kNumEpilogueThreads == 512 ? 24u :
+           ((kNumDispatchWarps >= 8u) ? 32u :
+            ((kWeaveSm90TailFuse24Regs or kWeaveSm90TailFuse32Regs) ? 40u :
+             (kWeaveSm90BoostFrontendRegs ? 32u : 40u))));
+#if defined(SM90_MOE_NON_EPI_REGS) && (SM90_MOE_NON_EPI_REGS > 0)
+    constexpr uint32_t kNumNonEpilogueRegisters = kCompactFrontendWarpgroup
+        ? kNumDispatchRegisters
+        : static_cast<uint32_t>(SM90_MOE_NON_EPI_REGS);
+#else
+    constexpr uint32_t kNumNonEpilogueRegisters = kDefaultNonEpilogueRegisters;
+#endif
+    constexpr bool kMath112Overflows =
+        kNumDispatchRegisters * kNumDispatchThreads + kNumNonEpilogueRegisters * kNumNonEpilogueThreads +
+        112u * kNumEpilogueThreads > kLaunchRegisterGrantUpperBound;
+    constexpr uint32_t kDefaultEpilogueRegisters =
+        kNumEpilogueThreads == 512
+            ? ((kNumCTAThreads > 640u or kMath112Overflows) ? 104u : 112u)
+            : ((kNumDispatchThreads == 192) ? 192u :
+               ((kNumDispatchWarps >= 8u) ? (kWeaveSm90DedupDispReq ? 168u : 176u) :
+                (kWeaveSm90TailFuse32Regs ? 216u : 208u)));
+#if defined(SM90_MOE_MATH_REGS) && (SM90_MOE_MATH_REGS > 0)
+    constexpr uint32_t kNumEpilogueRegisters = static_cast<uint32_t>(SM90_MOE_MATH_REGS);
+#else
+    constexpr uint32_t kNumEpilogueRegisters = kDefaultEpilogueRegisters;
+#endif
+    constexpr uint32_t kPreGemmSyncThreads    = kWeaveSm90UseExpertCache
+        ? (kNumDispatchThreads + 64u + kNumEpilogueThreads)
+        : (kNumDispatchThreads + kNumEpilogueThreads);
     const uint32_t sm_idx     = blockIdx.x;
     const uint32_t thread_idx = threadIdx.x;
     const uint32_t warp_idx   = cutlass::canonical_warp_idx_sync();
@@ -527,131 +594,6 @@ struct SM90MegaMoECoreRunner
         phase ^= stage_idx == 0;
     };
 
-    // Intra-SM barrier indices (mirroring SM100)
-    constexpr uint32_t kDispatchBarrierIdx              = 0;
-    constexpr uint32_t kDispatchWithEpilogueBarrierIdx  = 1;
-    constexpr uint32_t kEpilogueFullBarrierIdx          = 2;
-    constexpr uint32_t kEpilogueWGBarrierStartIdx       = 3;
-    // All-warp tail Combine rendezvous (indices 3..6 are the per-WG epilogue
-    // barriers, 7 is unused). CTA-local only: on the SMEM streaming engine every
-    // warp meets here at the tail entry and exit (no grid / NVLink barrier
-    // precedes it), so the ready-gated Combine runs on Dispatch + TMA-A/B + idle
-    // frontend + all WGs.
-    constexpr uint32_t kAllWarpCombineBarrierIdx        = 8;
-
-    // Cross-rank NVLink barrier tags
-    constexpr uint32_t kBeforeDispatchPullBarrierTag    = 1;
-    constexpr uint32_t kBeforeCombineReduceBarrierTag   = 2;
-    constexpr uint32_t kAfterWorkspaceCleanBarrierTag   = 3;
-
-    // Register allocations keep each launch within Hopper's quantized CTA launch grant.
-    constexpr uint32_t kNumCTAThreads =
-        kNumDispatchThreads + kNumNonEpilogueThreads + kNumEpilogueThreads;
-    // Every CTA warp joins the all-idle tail Combine: Dispatch warps first,
-    // then the GEMM TMA / idle frontend warps, then all Math/Epilogue warps.
-    constexpr uint32_t kAllCombWarpsPerSM = kNumCTAThreads / 32u;
-    // Streaming-Combine item space on the SMEM engine: one item = one BLOCK_N
-    // hidden-column block of one token, i.e. exactly the unit the comm warps
-    // scatter.  Readiness is therefore per (token, column block) -- a top-k row
-    // unlocks its slice of y as soon as that slice lands, without waiting for the
-    // row's other column blocks -- and a claimer keeps kStreamVecsPerLane uint4
-    // loads plus 4*kStreamVecsPerLane FP32x2 accumulators live.  Items are claimed
-    // through a per-token bitmask, so the mid-kernel Reduce warps, the epilogue
-    // warps and the whole-CTA tail pass share one partition without ever writing
-    // the same y element twice.
-    // v12: an item is kStreamItemCols = max(BLOCK_N, 256) hidden columns.  With the
-    // non-swap BLOCK_N = 128 tile (BLOCK_M = 128) one item spans two scatter column
-    // blocks, so a top-k row lands an item in kStreamTilesPerItem = 2 arrivals and
-    // the Reduce keeps whole-warp 256-column uint4 vectors (one per lane).
-    constexpr uint32_t kStreamItemCols = BLOCK_N >= 256u ? BLOCK_N : 256u;
-    constexpr uint32_t kStreamTilesPerItem = kStreamItemCols / BLOCK_N;
-    constexpr uint32_t kStreamRowBlocks = kHidden / kStreamItemCols;
-    constexpr uint32_t kStreamSubChunks = kStreamRowBlocks;
-    constexpr uint32_t kStreamVecsPerLane = kStreamItemCols / 256u;
-    constexpr uint32_t kStreamParticipants = kNumSMs * kAllCombWarpsPerSM;
-    constexpr uint32_t kSmemCombChunk = static_cast<uint32_t>(WEAVE_SMEM_COMB_CHUNK);
-    // COMBINE_SYNC_CHUNK=0: the documented "global barrier" form -- no middle
-    // streaming Reduce; the ready-gated tail reduces every item.
-    constexpr bool kStreamMidOff = kSmemCombChunk == 0u;
-    constexpr bool kStreamColMajor = (kSmemCombChunk != 0u) and (kSmemCombChunk != 0xFFFFFFFFu);
-    DG_STATIC_ASSERT((not kStreamColMajor) or kSmemCombChunk <= 128u,
-                     "WEAVE_COMBINE_SYNC_CHUNK on the SMEM engine must be <= 128 tokens");
-    DG_STATIC_ASSERT((not kSmemStreamCombineActive) or
-                     (kHidden % kStreamItemCols == 0u and (BLOCK_N % 256u == 0u or BLOCK_N == 128u) and
-                      kStreamRowBlocks > 0u and kStreamRowBlocks <= 32u),
-                     "Streaming Combine needs BLOCK_N of 128 or a 256-multiple and <= 32 items per token");
-    constexpr uint32_t kLaunchRegisterGrantUpperBound =
-        (65536u / kNumCTAThreads / 8u) * 8u * kNumCTAThreads;
-    constexpr bool kCompactFrontendWarpgroup = (kNumMMANonEpilogueWarps == 2);
-    constexpr bool kSingleFrontendWarpgroup =
-        (kNumDispatchThreads == 64 and kNumNonEpilogueThreads == 64);
-    constexpr bool kWeaveSm90BoostFrontendRegs =
-        kWeaveSm90UseExpertCache or kWeaveSm90FastPull or kWeaveSm90DedupDisp or
-        kWeaveSm90FastSwapEpi or kWeaveSm90FastSwapL2 or kWeaveSm90FastClean or kWeaveSm90RegComb;
-    constexpr bool kWeaveSm90Boost2Wg4W =
-        (kNumEpilogueThreads == 256u) and (kNumDispatchWarps == 4u) and
-        (kNumNonEpilogueThreads == 128u) and kWeaveSm90BoostFrontendRegs;
-    constexpr bool kWeaveSm90TailFuse24Regs = kWeaveSm90Boost2Wg4W and (kTailFuseMax > 0u) and (kTailFuseMax <= 24u);
-    constexpr bool kWeaveSm90TailFuse32Regs = kWeaveSm90Boost2Wg4W and (kTailFuseMax > 24u);
-    constexpr uint32_t kDefaultDispatchRegisters =
-        kNumEpilogueThreads == 512
-            ? (kNumCTAThreads > 640u ? 24u : 32u)
-            : ((kNumDispatchThreads == 192)
-                   ? 56u
-                   : ((kNumDispatchWarps >= 8u)
-                          ? (kWeaveSm90DedupDispReq ? 56u : 48u)
-                          : ((kWeaveSm90BoostFrontendRegs and kSingleFrontendWarpgroup) ? 72u :
-                             (kWeaveSm90TailFuse32Regs ? 40u :
-                              (kWeaveSm90TailFuse24Regs ? 56u :
-                               (kWeaveSm90Boost2Wg4W ? 64u :
-                                (kWeaveSm90BoostFrontendRegs ? 56u : 48u)))))));
-#if defined(SM90_MOE_FRONT_REGS) && (SM90_MOE_FRONT_REGS > 0)
-    constexpr uint32_t kNumDispatchRegisters = static_cast<uint32_t>(SM90_MOE_FRONT_REGS);
-#else
-    constexpr uint32_t kNumDispatchRegisters = kDefaultDispatchRegisters;
-#endif
-    constexpr uint32_t kDefaultNonEpilogueRegisters = kCompactFrontendWarpgroup
-        ? kNumDispatchRegisters
-        : (kNumEpilogueThreads == 512 ? 24u :
-           ((kNumDispatchWarps >= 8u) ? 32u :
-            ((kWeaveSm90TailFuse24Regs or kWeaveSm90TailFuse32Regs) ? 40u :
-             (kWeaveSm90BoostFrontendRegs ? 32u : 40u))));
-#if defined(SM90_MOE_NON_EPI_REGS) && (SM90_MOE_NON_EPI_REGS > 0)
-    constexpr uint32_t kNumNonEpilogueRegisters = kCompactFrontendWarpgroup
-        ? kNumDispatchRegisters
-        : static_cast<uint32_t>(SM90_MOE_NON_EPI_REGS);
-#else
-    constexpr uint32_t kNumNonEpilogueRegisters = kDefaultNonEpilogueRegisters;
-#endif
-    // v10: WEAVE_REG_BALANCE=1 raises the front-end warps to 40 registers; on the
-    // 4-WG (512 math threads) layout 112 math registers would then overflow the
-    // launch grant (512*112 + 128*40 > 640*96), so the math WGs step down to the
-    // already-supported 104.  Configurations that fit at 112 are unchanged.
-    constexpr bool kMath112Overflows =
-        kNumDispatchRegisters * kNumDispatchThreads + kNumNonEpilogueRegisters * kNumNonEpilogueThreads +
-        112u * kNumEpilogueThreads > kLaunchRegisterGrantUpperBound;
-    constexpr uint32_t kDefaultEpilogueRegisters =
-        kNumEpilogueThreads == 512
-            ? ((kNumCTAThreads > 640u or kMath112Overflows) ? 104u : 112u)
-            : ((kNumDispatchThreads == 192) ? 192u :
-               ((kNumDispatchWarps >= 8u) ? (kWeaveSm90DedupDispReq ? 168u : 176u) :
-                (kWeaveSm90TailFuse32Regs ? 216u : 208u)));
-#if defined(SM90_MOE_MATH_REGS) && (SM90_MOE_MATH_REGS > 0)
-    constexpr uint32_t kNumEpilogueRegisters = static_cast<uint32_t>(SM90_MOE_MATH_REGS);
-#else
-    constexpr uint32_t kNumEpilogueRegisters = kDefaultEpilogueRegisters;
-#endif
-    DG_STATIC_ASSERT(kNumDispatchRegisters * kNumDispatchThreads +
-                     kNumNonEpilogueRegisters * kNumNonEpilogueThreads +
-                     kNumEpilogueRegisters * kNumEpilogueThreads <= kLaunchRegisterGrantUpperBound,
-                     "Too many registers");
-
-    constexpr uint32_t kDispatchGridSyncIndex = 0;
-    constexpr uint32_t kEpilogueGridSyncIndex = 1;
-    constexpr uint32_t kPreGemmSyncThreads    = kWeaveSm90UseExpertCache
-        ? (kNumDispatchThreads + 64u + kNumEpilogueThreads)
-        : (kNumDispatchThreads + kNumEpilogueThreads);
-
     uint32_t dyn_slot = 0, dyn_phase = 0;
     const auto advance_dyn_ring = [&]() {
         dyn_slot = (dyn_slot + 1u) & 7u;
@@ -685,13 +627,6 @@ struct SM90MegaMoECoreRunner
     const auto head_token_prefix = [&](uint32_t (&pfx)[kHeadEPL]) -> uint32_t {
         return weave_sm90_head_token_prefix<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kHeadEPL, decltype(lane_idx), decltype(smem_expert_cache)>(pfx, lane_idx, smem_expert_cache);
     };
-
-    // One head token, register-direct (kVecs uint4 per lane in flight per round).
-    // Identical pool slot, SF layout, metadata and dedup leader protocol as the
-    // dispatch-warp fast pull; a dedup follower whose leader is still in flight
-    // re-pulls the (bit-identical) row instead of waiting, so no helper ever
-    // blocks on another warp.
-    constexpr uint32_t kVecs = 4u;   // uint4 loads in flight per lane per round (register-direct, 16 regs)
     const auto head_pull_one = [&](const uint32_t token_idx, const uint32_t (&pfx)[kHeadEPL]) {
         weave_sm90_head_pull_one<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kHeadEPL, decltype(input_sf_buffer), decltype(input_token_buffer), decltype(l1_sf_buffer), decltype(l1_token_buffer), decltype(l1_topk_weights_buffer), decltype(lane_idx), decltype(smem_expert_cache), decltype(sym_buffer), decltype(workspace)>(token_idx, pfx, input_sf_buffer, input_token_buffer, l1_sf_buffer, l1_token_buffer, l1_topk_weights_buffer, lane_idx, smem_expert_cache, sym_buffer, workspace);
     };
@@ -727,26 +662,11 @@ struct SM90MegaMoECoreRunner
     const auto to_l1_count_units = [&](uint32_t& pool_off, uint32_t& num_mb, const uint32_t num_tokens_e) {
         weave_sm90_to_l1_count_units<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>(pool_off, num_mb, num_tokens_e);
     };
-
-
-    constexpr bool kSwizzleScatL2 = ((WG_BLOCK_N % 64u) == 0u);
     const auto get_scat_l2_elem_idx = [](const uint32_t& wg_idx,
                                          const uint32_t& row_in_wg,
                                          const uint32_t& col_in_wg) -> uint32_t {
         return weave_sm90_get_scat_l2_elem_idx<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>(wg_idx, row_in_wg, col_in_wg);
     };
-
-    // ---- Global HBM/L2 dedup scatter staging -------------------------------
-    // Each logical (dst_rank, token) owns one full BF16 hidden vector in local
-    // HBM.  FC2 epilogues merge duplicate local-expert hits per WG-sized column
-    // chunk and the final chunk publishes one descriptor to a global FIFO.
-    constexpr uint32_t kHbmScatterChunks = kHidden / WG_BLOCK_N;
-    DG_STATIC_ASSERT(kHidden % WG_BLOCK_N == 0,
-                     "Scatter staging expects whole WG column chunks");
-    DG_STATIC_ASSERT((WG_BLOCK_N % 16u) == 0u,
-                     "Scatter staging expects 16-lane row coverage");
-    DG_STATIC_ASSERT(kHbmScatterChunks <= kHidden / 64u,
-                     "Scatter chunk counter capacity must cover WG chunks");
 
     auto* const hbm_stage_base = reinterpret_cast<uint8_t*>(workspace.get_scatter_stage_ptr());
     auto* const hbm_queue_desc = workspace.get_scatter_queue_desc_ptr();
@@ -770,11 +690,6 @@ struct SM90MegaMoECoreRunner
     // the flat num_scatter_slots array is only wide enough for claim.
     auto* const stream_arrival = workspace.get_scatter_chunk_count_ptr();
     auto* const stream_claim = workspace.get_scatter_chunks_done_ptr();
-    DG_STATIC_ASSERT((not kSmemStreamCombineActive) or
-                     (kNumMaxTokensPerRank * kStreamRowBlocks <=
-                          kNumRanks * kNumMaxTokensPerRank * (kHidden / 64u) and
-                      kNumMaxTokensPerRank <= kNumRanks * kNumMaxTokensPerRank),
-                     "Streaming Combine arrival/claim words must fit the scatter control region");
 
     const auto hbm_scatter_slot_idx = [](const uint32_t& dst_rank,
                                          const uint32_t& dst_token) -> uint32_t {
@@ -802,11 +717,6 @@ struct SM90MegaMoECoreRunner
     const auto hbm_queue_process_entry = [&](const uint32_t queue_idx) {
         weave_sm90_hbm_queue_process_entry<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(combine_token_buffer), decltype(hbm_queue_completed), decltype(hbm_queue_desc), decltype(hbm_queue_ready), decltype(hbm_stage_base), decltype(lane_idx), decltype(sm_idx), decltype(sym_buffer), decltype(warp_idx), decltype(workspace)>(queue_idx, combine_token_buffer, hbm_queue_completed, hbm_queue_desc, hbm_queue_ready, hbm_stage_base, lane_idx, sm_idx, sym_buffer, warp_idx, workspace);
     };
-
-    // Non-blocking HBM queue claim (warp-uniform result): a queue index, kQueueNone
-    // when nothing is claimable right now, or kQueueDrained once every epilogue has
-    // published and the queue is empty.
-    constexpr uint32_t kQueueNone = 0xffffffffu, kQueueDrained = 0xfffffffeu;
     const auto hbm_queue_try_claim = [&]() -> uint32_t {
         return weave_sm90_hbm_queue_try_claim<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(hbm_epilogue_done), decltype(hbm_queue_head), decltype(hbm_queue_ready), decltype(hbm_queue_tail), decltype(lane_idx)>(hbm_epilogue_done, hbm_queue_head, hbm_queue_ready, hbm_queue_tail, lane_idx);
     };
@@ -829,22 +739,6 @@ struct SM90MegaMoECoreRunner
                                                const uint32_t stream_stride) {
         weave_sm90_stream_reduce_token_range<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(combine_token_buffer), decltype(lane_idx), decltype(stream_combine_mask), decltype(y)>(my_warp_gid, tok_lo, tok_hi, stream_stride, combine_token_buffer, lane_idx, stream_combine_mask, y);
     };
-
-    // ---- Mid-kernel streaming Combine on the comm_owned SMEM engine ---------
-    // One item = (token, BLOCK_N hidden-column block) -- exactly the slice the
-    // comm warps scatter.  An item is ready once every valid top-k row has landed
-    // that column block (arrival >= popc(mask)); the per-token claim bitmask then
-    // hands it to exactly one participant, so the mid-kernel Reduce warps, the
-    // epilogue warps and the whole-CTA tail pass all walk the same static
-    // partition without double-writing y.
-    // Ownership: every participant (epilogue warp, Reduce warp, tail warp) uses
-    // gid = sm_idx * kAllCombWarpsPerSM + warp_in_cta with the same stride
-    // kStreamParticipants, in the middle and in the tail.  Each item therefore
-    // has exactly ONE visitor warp for the whole launch; the claim bit only
-    // stops that warp from redoing its own item, so it is set with a no-return
-    // red.or (the word's other bits belong to other warps) and read back in
-    // program order -- no contended atomic, no claim race.
-    constexpr uint32_t kStreamPairsPerVec = 4u;   // 8 bf16 lanes per uint4
     const auto stream_smem_reduce_rows = [&](const uint32_t token_idx, const uint32_t chunk,
                                              const uint32_t mask) {
         weave_sm90_stream_smem_reduce_rows<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(combine_token_buffer), decltype(lane_idx), decltype(y)>(token_idx, chunk, mask, combine_token_buffer, lane_idx, y);
@@ -881,7 +775,6 @@ struct SM90MegaMoECoreRunner
     const auto stream_smem_try_item_any = [&](const uint32_t work_id) -> bool {
         return weave_sm90_stream_smem_try_item_any<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(lane_idx), decltype(stream_arrival), decltype(stream_claim), decltype(stream_combine_mask), decltype(stream_item_coords), decltype(stream_smem_reduce_rows)>(work_id, lane_idx, stream_arrival, stream_claim, stream_combine_mask, stream_item_coords, stream_smem_reduce_rows);
     };
-    constexpr uint32_t kGapReduceParticipants = kNumSMs * (kNumReduceWarps > 0u ? kNumReduceWarps : 1u);
     const uint32_t gap_reduce_gid = sm_idx * kNumReduceWarps +
         ((warp_idx >= kNumDispatchWarps - kNumReduceWarps) ? (warp_idx - (kNumDispatchWarps - kNumReduceWarps)) : 0u);
 
