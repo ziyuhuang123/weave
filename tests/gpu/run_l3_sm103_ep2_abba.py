@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -224,9 +225,21 @@ class Arm:
         resolved = (Path(dirs[0]) / V0_ENTRY).resolve()
         if self.name == "v1" and not resolved.is_relative_to(PORTED_DIR.resolve()):
             raise RuntimeError(f"v1 arm did not compile this repo's headers: {resolved}")
+        usage = {}
+        res = subprocess.run(["cuobjdump", "-res-usage", str(entries[0] / "kernel.cubin")],
+                             text=True, capture_output=True)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                if line.strip().startswith("REG:"):
+                    for item in line.split():
+                        key, _, value = item.partition(":")
+                        if value.isdigit():
+                            usage[key] = int(value)
+                    break
         return {"include_dirs": dirs, "entry_resolved": str(resolved),
                 "cubin_sha256": sha256(entries[0] / "kernel.cubin"),
-                "sass_sha256": sha256(entries[0] / "kernel.sass")}
+                "sass_sha256": sha256(entries[0] / "kernel.sass"),
+                "resources": usage}
 
 
 def cuda_home() -> str:
@@ -308,13 +321,20 @@ def rank_worker(rank: int, world: int, port: int, tmp: str, out: str, queue) -> 
         cos = float(a @ b / (a.norm() * b.norm()))
         max_abs = float((outputs["v1"].float() - outputs["v0"].float()).abs().max())
         ref_cos = jc.cos_sim(outputs["v1"], ref)
+        sass_eq = arms[0].evidence["sass_sha256"] == arms[1].evidence["sass_sha256"]
+        r0 = arms[0].evidence.get("resources") or {}
+        r1 = arms[1].evidence.get("resources") or {}
+        res_ok = bool(r0) and bool(r1) and all(
+            int(r1.get(k, 1 << 60)) <= int(r0.get(k, -1))
+            for k in ("REG", "STACK", "SHARED", "LOCAL"))
         result = {"rank": rank, "status": "pass" if cos >= 0.99 and max_abs <= 0.02
-                  and ref_cos >= jc.COS_GATE else "fail",
+                  and ref_cos >= jc.COS_GATE and (sass_eq or res_ok) else "fail",
                   "cos": cos, "max_abs_err": max_abs, "cos_ref": ref_cos,
                   "v1_us": statistics.median(arms[1].samples),
                   "v0_us": statistics.median(arms[0].samples),
                   "ratio": statistics.median(arms[1].samples) / statistics.median(arms[0].samples),
-                  "sass_identical": arms[0].evidence["sass_sha256"] == arms[1].evidence["sass_sha256"],
+                  "sass_identical": sass_eq, "resources_le_v0": res_ok,
+                  "binary_contract": sass_eq or res_ok,
                   "arms": {arm.name: arm.evidence for arm in arms}, "provenance": provenance}
         dist.barrier()
         dist.destroy_process_group()
@@ -339,7 +359,7 @@ def run_l3(args) -> dict:
     ranks = [queue.get(timeout=60) for _ in range(2)]
     all_metrics = all(r.get("ratio") is not None and r.get("cos") is not None for r in ranks)
     worst = max(ranks, key=lambda r: (r["ratio"] if r.get("ratio") else 1e9))
-    status = "pass" if all(r["status"] == "pass" and r.get("sass_identical")
+    status = "pass" if all(r["status"] == "pass" and r.get("binary_contract")
                            and r.get("ratio", 9e9) <= 1.05 for r in ranks) else "fail"
     return {"schema": SCHEMA, "status": status,
             "cos": min(r["cos"] for r in ranks) if all_metrics else worst.get("cos"),

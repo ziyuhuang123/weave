@@ -163,18 +163,20 @@ run_smoke() {  # gpu1 tests on the leased cards
 
 run_ep2_smoke() {  # real two-card NCCL all-reduce across the leased pair
   log "ep2: two-rank NCCL all-reduce smoke"
-  timeout 300 python3 - >"$TMP/ep2.log" 2>&1 <<'PY'
-import os, socket, sys, tempfile
+  cat >"$TMP/ep2_smoke.py" <<'PY'
+import socket
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+
 
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
 
-def worker(rank, world, port, path):
+
+def worker(rank, world, port):
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", init_method=f"tcp://127.0.0.1:{port}",
@@ -191,10 +193,11 @@ def worker(rank, world, port, path):
     finally:
         dist.destroy_process_group()
 
-port = free_port()
-with tempfile.NamedTemporaryFile() as handle:
-    mp.spawn(worker, args=(2, port, handle.name), nprocs=2, join=True)
+
+if __name__ == "__main__":
+    mp.spawn(worker, args=(2, free_port()), nprocs=2, join=True)
 PY
+  timeout 300 python3 "$TMP/ep2_smoke.py" >"$TMP/ep2.log" 2>&1
   local rc=$?
   log "ep2 rc=$rc"
   if [ "$rc" -eq 0 ]; then R_EP2_STATUS=pass; else R_EP2_STATUS=fail; fi
