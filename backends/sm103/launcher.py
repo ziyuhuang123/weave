@@ -89,6 +89,40 @@ def spatial_plan(plan: WeavePlan, total_sms: int = 148, dispatch_sms: int | None
             "recipe": warp_recipe(plan.warp_split)}
 
 
+def block_m_for(m: int) -> int:
+    """Mirror of gemm1_profile_for_m's block_m table for host-side planning."""
+    if m <= 16:
+        return 16
+    if m <= 32:
+        return 32
+    if m <= 64:
+        return 64
+    if m <= 80:
+        return 80
+    if m <= 128:
+        return 128
+    if m <= 192:
+        return 192
+    return 256
+
+
+def formula_task_count(m_e: list[int]) -> int:
+    if any(m < 0 for m in m_e):
+        raise ValueError("expert row counts must be non-negative")
+    return sum(0 if m == 0 else (m + block_m_for(m) - 1) // block_m_for(m) for m in m_e)
+
+
+def temporal_plan(plan: WeavePlan, m_e: list[int], ready_group: int = 4) -> dict[str, object]:
+    """V_head prefix plus the SM0 FIFO payload (exactly the post-head tasks)."""
+    if ready_group <= 0:
+        raise ValueError("ready_group must be positive")
+    total = formula_task_count(m_e)
+    head = min(max(plan.v_head, 0), total)
+    return {"total_tasks": total, "head_tasks": head, "head_exit": head,
+            "queue": list(range(head, total)), "ready_group": ready_group,
+            "scheduler_mode": 1}
+
+
 @dataclass
 class Sm103Launcher:
     include_dir: Path = field(

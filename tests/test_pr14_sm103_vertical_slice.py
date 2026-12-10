@@ -15,7 +15,8 @@ from weave.testing.routing import expert_histogram, generate_routing
 ROOT = Path(__file__).resolve().parents[1]
 MEGAKERNEL = ROOT / "backends" / "sm103" / "include" / "weave" / "sm103" / "megakernel_entry.cuh"
 STAGES = ("abi_types", "dispatch_stage", "gemm1_swiglu_stage", "gemm2_stage",
-          "ring_buffer", "scatter_combine", "scheduler_formula", "spatial_scatter")
+          "ring_buffer", "scatter_combine", "scheduler_formula", "spatial_scatter",
+          "temporal_sm0_fifo")
 
 
 def test_megakernel_closure_is_complete_and_angle_bracket_clean():

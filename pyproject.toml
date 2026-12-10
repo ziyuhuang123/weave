@@ -10,3 +10,7 @@ requires-python = ">=3.10"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "gpu1: requires one B300-class GPU card",
+    "gpu8: requires eight B300-class GPU cards (EP4 ABBA gate)",
+]
