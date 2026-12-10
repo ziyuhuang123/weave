@@ -1,38 +1,49 @@
-name: V1-CPU
+name: Weave CI
+
+# Gate 1 (GitHub CPU): runs on every push and pull request (<30s).
+# Gate 2/3 (Real GPU L2/L3): runs on real B300/H20/MI308X hardware via
+# tools/ci/gpu_gate.sh and publishes verified JSON + summary tables to the
+# `ci-gpu-results` branch.
+
 on: [push, pull_request]
 
 jobs:
-  guard:
+  repo-rules:
+    name: Repo Structure & Anti-Bloat Rules
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0}
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install pytest
-      - name: mechanical guard (layout, 5 knobs, lines, fragments, sealed tests)
+      - name: Install test runner
+        run: pip install pytest
+      - name: Check 4-dir layout, line limits, 5-knob whitelist, and sealed tests
         run: |
           BASE=$(git rev-parse HEAD~1 2>/dev/null || echo 4b825dc642cb6eb9a060e54bf8d69288fbee4904)
           python3 tools/ci/guard.py --mode ci-ratchet --base "$BASE" --head HEAD
-      - name: negative control (touched tests fail on base, pass on head)
+      - name: Verify newly added tests fail before the change and pass after
         run: |
           BASE=$(git rev-parse HEAD~1 2>/dev/null || echo 4b825dc642cb6eb9a060e54bf8d69288fbee4904)
           python3 tools/ci/ncmg.py --base "$BASE" --head HEAD \
             --test-cmd "python3 -m pytest -q"
 
-  cpu-tests:
+  unit-tests:
+    name: CPU Unit Tests & C++ 0-Bit Parity
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install pytest numpy
-      - run: g++ --version
-      - name: pure CPU + C++ parity suite (no nvcc, no hipcc, no skips)
+      - name: Install Python dependencies
+        run: pip install pytest numpy
+      - name: Verify C++ compiler
+        run: g++ --version
+      - name: Run planner, runtime, guard, and 448-case C++ parity tests
         run: |
           PYTHONPATH=. python3 -m pytest -v --tb=short tests/ --ignore=tests/gpu \
             --junitxml=/tmp/weave_cpu.xml -p no:cacheprovider
-      - name: assert zero skipped tests
+      - name: Fail if any test was skipped
         run: |
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
@@ -46,5 +57,5 @@ jobs:
           assert tests > 0, "no tests ran"
           assert failures == 0, f"{failures} failing tests"
           assert skipped == 0, f"{skipped} skipped tests"
-          print(f"cpu suite: {tests} passed, 0 skipped")
+          print(f"All {tests} tests passed with 0 skipped.")
           PY
