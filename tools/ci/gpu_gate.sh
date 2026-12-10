@@ -208,23 +208,25 @@ run_real_runner() {  # $1=runner path; contract: --out JSON with cos/max_abs_err
   fi
   eval "$(python3 - "$metrics" <<'PY'
 import json, shlex, sys
+mapping = {"cos": "R_COS", "max_abs_err": "R_ABS", "v1_us": "R_V1",
+           "v0_us": "R_V0", "ratio": "R_RATIO"}
 data = json.load(open(sys.argv[1]))
-for key in ("cos", "max_abs_err", "v1_us", "v0_us", "ratio"):
+for key, name in mapping.items():
     value = data.get(key)
-    print(f"R_{key.upper()}={shlex.quote('' if value is None else str(value))}")
+    print(f"{name}={shlex.quote('' if value is None else str(value))}")
 PY
 )"
-  if [ -z "$R_COS" ] || [ -z "$R_RATIO" ] || [ -z "$R_V1" ]; then
+  if [ -z "$R_COS" ] || [ -z "$R_RATIO" ] || [ -z "$R_V1" ] || [ -z "$R_ABS" ]; then
     R_REAL_STATUS=fail
-    R_REAL_REASON="runner JSON lacks cos/ratio/v1_us"
+    R_REAL_REASON="runner JSON lacks cos/max_abs_err/v1_us/ratio"
     return 1
   fi
   R_REAL_STATUS=pass
-  awk -v cos="$R_COS" -v absv="${R_ABS:-0}" -v ratio="$R_RATIO" \
+  awk -v c="$R_COS" -v a="${R_ABS:-0}" -v r="$R_RATIO" \
       -v mc="$MIN_COS" -v ma="$MAX_ABS" -v mr="$MAX_RATIO" 'BEGIN {
-    if (cos + 0 < mc + 0) exit 1
-    if (absv + 0 > ma + 0) exit 2
-    if (ratio + 0 > mr + 0) exit 3
+    if (c + 0 < mc + 0) exit 1
+    if (a + 0 > ma + 0) exit 2
+    if (r + 0 > mr + 0) exit 3
     exit 0 }'
   rc=$?
   if [ "$rc" -ne 0 ]; then
