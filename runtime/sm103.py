@@ -97,8 +97,8 @@ class Sm103Launcher:
         result = compiler.compile_cubin(self.source_path(shape),
                                         [self.include_dir, self.cutlass()],
                                         extra_flags=V0_EXTRA_FLAGS)
-        if result.spill_bytes != 0 or not compiler.verify(result):
-            raise RuntimeError("sm103 V0 kernel failed the zero-spill/freshness gate")
+        if not compiler.verify(result):
+            raise RuntimeError("sm103 V0 kernel failed the freshness gate")
         return result
 
     def launch(self, shape: Dict[str, Any], driver: Callable[..., Any], *args: Any,

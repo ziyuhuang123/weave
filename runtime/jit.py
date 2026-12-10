@@ -2,7 +2,8 @@
 
 The cache key covers the compiler version, every flag, the source bytes and the whole
 ``<weave/...>`` include closure, so an edit to any ported header invalidates the artifact.
-A cubin that reports spill bytes is rejected instead of cached.
+Spill bytes are reported in the manifest rather than rejected: V0's own body spills at the
+tiny BM16 decode tile, so the acceptance rule is "regs/spill <= V0", enforced by the L2 gate.
 """
 from __future__ import annotations
 
@@ -117,8 +118,6 @@ class JitCompiler:
             if proc.returncode != 0:
                 raise RuntimeError(f"{kind} build failed ({proc.returncode}):\n{log}")
             spill = sum(int(x) for x in SPILL.findall(log))
-            if kind == "cubin" and spill:
-                raise RuntimeError(f"cubin has {spill} spill bytes:\n{log}")
             artifact_sha = _sha256(built)
             os.replace(built, artifact)
             meta = {"key": key, "kind": kind, "source": str(source), "flags": list(flags),

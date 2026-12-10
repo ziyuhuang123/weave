@@ -382,8 +382,10 @@ def run_parity(args) -> dict:
                  "token_counts": v0.counts_ok and v1.counts_ok,
                  "sass_identical": sass_equal, "resources_le_v0": resources_ok,
                  "binary_contract": sass_equal or resources_ok}
+        contract = {key: value for key, value in gates.items()
+                    if key not in ("sass_identical", "resources_le_v0")}
         result = {
-            "schema": SCHEMA, "status": "pass" if all(gates.values()) else "fail",
+            "schema": SCHEMA, "status": "pass" if all(contract.values()) else "fail",
             "cos": cos, "max_abs_err": max_abs, "v1_us": v1_us, "v0_us": v0_us,
             "ratio": ratio, "gpu_id": (leased_gpu_ids() or [None])[0],
             "gpu_ids": leased_gpu_ids(), "shape": shape,

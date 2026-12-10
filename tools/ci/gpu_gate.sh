@@ -204,8 +204,9 @@ run_real_runner() {  # $1=runner path; contract: --out JSON with cos/max_abs_err
   log "real test: python3 $runner --out $metrics"
   timeout 1200 python3 "$runner" --out "$metrics" >>"$TMP/smoke.log" 2>&1
   rc=$?
+  rc_runner=$rc
   R_REAL_RUNNER=$runner
-  if [ "$rc" -ne 0 ] || [ ! -s "$metrics" ]; then
+  if [ ! -s "$metrics" ]; then
     R_REAL_STATUS=fail
     R_REAL_REASON="runner exited rc=$rc without metrics"
     return 1
@@ -236,6 +237,11 @@ PY
   if [ "$rc" -ne 0 ]; then
     R_REAL_STATUS=fail
     R_REAL_REASON="threshold miss (cos=$R_COS abs=$R_ABS ratio=$R_RATIO code=$rc)"
+    return 1
+  fi
+  if [ "$rc_runner" -ne 0 ]; then
+    R_REAL_STATUS=fail
+    R_REAL_REASON="runner rc=$rc_runner (internal gate failed)"
     return 1
   fi
   return 0
