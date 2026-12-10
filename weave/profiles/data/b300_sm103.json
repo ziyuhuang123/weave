@@ -1,0 +1,25 @@
+{
+  "hw_id": "sm103_nvidia_b300_148sm_ep2",
+  "arch": "sm103",
+  "num_sms_or_cus": 148,
+  "ep": 2,
+  "mma": "fp8xfp4",
+  "b_mem_gbps": 6456.346135655149,
+  "b_combine_gbps": 20000.0,
+  "t0_us": 39.38063293350554,
+  "alpha_wave": 0.05,
+  "rho0": 0.13743687711711514,
+  "kappa_l2": 4.0,
+  "s_sm": 0.08,
+  "l2_bytes": 132644864,
+  "cu_out_eff": 1.0,
+  "tau_lut_by_bm": {
+    "16": {"base_us": 4.09, "per_row_us": 0.003, "cap_m": 16},
+    "32": {"base_us": 4.31, "per_row_us": 0.002, "cap_m": 32},
+    "64": {"base_us": 4.70, "per_row_us": 0.002, "cap_m": 64},
+    "128": {"base_us": 8.32, "per_row_us": 0.0007, "cap_m": 128},
+    "192": {"base_us": 9.58, "per_row_us": 0.0005, "cap_m": 192},
+    "240": {"base_us": 11.72, "per_row_us": 0.0005, "cap_m": 240}
+  },
+  "amd_wave_buckets": {}
+}

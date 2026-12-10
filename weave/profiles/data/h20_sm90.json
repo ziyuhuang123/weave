@@ -1,0 +1,24 @@
+{
+  "hw_id": "sm90_nvidia_h20_78sm_ep8",
+  "arch": "sm90",
+  "num_sms_or_cus": 78,
+  "ep": 8,
+  "mma": "fp8xfp8",
+  "b_mem_gbps": 3837.4102348168917,
+  "b_combine_gbps": 900.0,
+  "t0_us": 61.5798768783367,
+  "alpha_wave": 0.05,
+  "rho0": 0.027446331217248286,
+  "kappa_l2": 16.503729582850063,
+  "s_sm": 0.08367741900582075,
+  "l2_bytes": 62914560,
+  "cu_out_eff": 1.0,
+  "tau_lut_by_bm": {
+    "16": {"base_us": 8.0, "per_row_us": 0.02, "cap_m": 16},
+    "32": {"base_us": 9.5, "per_row_us": 0.015, "cap_m": 32},
+    "64": {"base_us": 12.0, "per_row_us": 0.01, "cap_m": 64},
+    "128": {"base_us": 20.0, "per_row_us": 0.006, "cap_m": 128},
+    "192": {"base_us": 28.0, "per_row_us": 0.004, "cap_m": 192}
+  },
+  "amd_wave_buckets": {}
+}
