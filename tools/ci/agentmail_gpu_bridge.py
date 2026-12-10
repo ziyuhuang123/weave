@@ -112,6 +112,9 @@ class Bridge:
         self.remote = args.remote
         self.ref = args.ref
         self.layers = {name: LAYER_CARDS[name] for name in args.layers.split(",") if name}
+        self.max_attempts = args.max_attempts
+        self.push = not args.no_push
+        self.retry_delay = args.retry_delay
 
     # -- plumbing -----------------------------------------------------------
     def log(self, message: str) -> None:
@@ -129,9 +132,10 @@ class Bridge:
         try:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return {"seen": {}, "done": {}}
+            return {"seen": {}, "done": {}, "attempts": {}}
         state.setdefault("seen", {})
         state.setdefault("done", {})
+        state.setdefault("attempts", {})
         return state
 
     def save_state(self, state: dict) -> None:
@@ -225,6 +229,88 @@ if [ -s "$OUT" ]; then cat "$OUT"; fi
                     "note": "no GPU_CI_RESULT block in mailbox transcript"}
         return normalize_result(result)
 
+    def dispatch_with_retry(self, sha: str, layer: str, cards: int) -> dict:
+        last = None
+        for attempt in (1, 2):  # transient agent-mail failures retry once
+            try:
+                return self.dispatch(sha, layer, cards)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                last = exc
+                self.log(f"dispatch attempt {attempt} failed: {exc}")
+                if attempt == 1:
+                    time.sleep(self.retry_delay)
+        return {"schema": "weave-gpu-gate/1", "status": "error", "layer": layer,
+                "platform": "sm103", "sha": sha, "gpu_ids": [],
+                "note": f"dispatch failed twice: {last}"}
+
+    # -- results branch -----------------------------------------------------
+    def read_branch(self, ref: str) -> dict[str, str]:
+        entries = {}
+        listing = self.git("ls-tree", "-r", "--name-only", ref)
+        if listing.returncode != 0:
+            return entries
+        for path in listing.stdout.splitlines():
+            if path.startswith("results/") and path.endswith(".json"):
+                blob = self.git("cat-file", "blob", f"{ref}:{path}")
+                if blob.returncode == 0:
+                    entries[path] = blob.stdout
+        return entries
+
+    def publish(self, sha: str, layer: str, platform: str, result: dict) -> None:
+        ref = "refs/heads/ci-gpu-results"
+        exists = self.git("rev-parse", "--verify", ref).returncode == 0
+        entries = self.read_branch(ref) if exists else {}
+        entries[f"results/{sha}/{layer}-{platform}.json"] = (
+            json.dumps(result, indent=2, sort_keys=True) + "\n")
+        entries["README.md"] = render_readme(entries)
+        index = self.ci / "index.tmp"
+        if index.exists():
+            index.unlink()
+        env = dict(os.environ, GIT_INDEX_FILE=str(index))
+        self.git("read-tree", "--empty", env=env)
+        for path, content in sorted(entries.items()):
+            blob = self.git("hash-object", "-w", "--stdin", input=content)
+            if blob.returncode != 0:
+                raise RuntimeError(f"hash-object failed for {path}: {blob.stderr[-200:]}")
+            add = self.git("update-index", "--add", "--cacheinfo", "100644",
+                           blob.stdout.strip(), path, env=env)
+            if add.returncode != 0:
+                raise RuntimeError(f"update-index failed for {path}: {add.stderr[-200:]}")
+        tree = self.git("write-tree", env=env).stdout.strip()
+        parent = ["-p", ref] if exists else []
+        message = f"gpu-ci: {sha} {layer}-{platform} {result.get('status')}"
+        commit = self.git("-c", "user.name=weave-gpu-ci", "-c", "user.email=weave-gpu-ci@localhost",
+                          "commit-tree", tree, *parent, "-m", message)
+        if commit.returncode != 0:
+            raise RuntimeError(f"commit-tree failed: {commit.stderr[-200:]}")
+        self.git("update-ref", ref, commit.stdout.strip())
+        self.log(f"results branch updated: results/{sha}/{layer}-{platform}.json")
+        if self.push:
+            pushed = self.git("push", "-q", "origin", f"{ref}:{ref}")
+            if pushed.returncode != 0:
+                self.log(f"push failed rc={pushed.returncode}: {pushed.stderr[-300:]}")
+            else:
+                self.log("pushed ci-gpu-results")
+
+    def commit_status(self, sha: str, layer: str, platform: str, result: dict) -> None:
+        token = os.environ.get("WEAVE_CI_STATUS_TOKEN")
+        if not token:
+            return
+        status = result.get("status")
+        state = STATUS_STATE.get(status, "pending")
+        description = f"{status}: cos={result.get('cos')} ratio={result.get('ratio')}"
+        body = json.dumps({"state": state, "context": f"gpu/{layer}-{platform}",
+                           "description": description[:140]}).encode("utf-8")
+        request = urllib.request.Request(
+            f"https://api.github.com/repos/ziyuhuang123/weave/statuses/{sha}", data=body,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                     "Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                self.log(f"commit status {layer}-{platform} {state} http={response.status}")
+        except Exception as exc:  # never echo the response body or the token
+            self.log(f"commit status failed: {type(exc).__name__}")
+
     # -- loop ---------------------------------------------------------------
     def run_once(self) -> int:
         sha = self.remote_head()
@@ -236,13 +322,51 @@ if [ -s "$OUT" ]; then cat "$OUT"; fi
             key = f"{sha}/{layer}"
             if key in state["done"]:
                 continue
-            result = normalize_result(self.dispatch(sha, layer, cards))
+            result = normalize_result(self.dispatch_with_retry(sha, layer, cards))
             result.setdefault("sha", sha)
             self.log(f"{key} status={result.get('status')} gpu_ids={result.get('gpu_ids')}")
-            state["done"][key] = {"status": result.get("status"), "at": utcnow()}
+            self.publish(sha, layer, "sm103", result)
+            self.commit_status(sha, layer, "sm103", result)
+            attempts = state["attempts"].get(key, 0) + 1
+            state["attempts"][key] = attempts
+            if result.get("status") == "no_gpu_available" and attempts < self.max_attempts:
+                self.log(f"{key} no card yet (attempt {attempts}/{self.max_attempts}); requeue next poll")
+            else:
+                state["done"][key] = {"status": result.get("status"), "at": utcnow()}
             self.save_state(state)
         self.save_state(state)
         return 0
+
+
+def render_readme(entries: dict[str, str]) -> str:
+    rows = []
+    for path, text in sorted(entries.items()):
+        if not path.startswith("results/") or not text.strip():
+            continue
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        rows.append(data)
+    rows.sort(key=lambda d: (d.get("finished_at") or "", d.get("sha") or ""), reverse=True)
+
+    def cell(value, spec="{}"):
+        return "-" if value is None else spec.format(value)
+
+    lines = ["# GPU CI results", "",
+             "Written by `tools/ci/agentmail_gpu_bridge.py`; one row per (commit, layer).", "",
+             "| sha | layer | platform | status | cos | v1_us | v0_us | ratio | cards | finished |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for row in rows:
+        sha = str(row.get("sha") or "")[:12]
+        cards = ",".join(str(c) for c in (row.get("gpu_ids") or [])) or "-"
+        lines.append("| " + " | ".join([
+            sha, str(row.get("layer", "")), str(row.get("platform", "")),
+            str(row.get("status", "")), cell(row.get("cos"), "{:.5f}"),
+            cell(row.get("v1_us"), "{:.2f}"), cell(row.get("v0_us"), "{:.2f}"),
+            cell(row.get("ratio"), "{:.3f}"), cards, str(row.get("finished_at", ""))]) + " |")
+    lines += ["", "`no_real_test` and `no_gpu_available` are **not** passes.", ""]
+    return "\n".join(lines)
 
 
 def main(argv=None) -> int:
@@ -258,10 +382,13 @@ def main(argv=None) -> int:
     parser.add_argument("--remote", default=REPO_URL)
     parser.add_argument("--ref", default=REF)
     parser.add_argument("--layers", default="l2,l3")
+    parser.add_argument("--max-attempts", type=int, default=3)
+    parser.add_argument("--retry-delay", type=float, default=15.0)
+    parser.add_argument("--no-push", action="store_true")
     args = parser.parse_args(argv)
     bridge = Bridge(args)
     bridge.log(f"bridge start device={bridge.device} layers={sorted(bridge.layers)} "
-               f"remote={bridge.remote} ref={bridge.ref}")
+               f"remote={bridge.remote} ref={bridge.ref} push={bridge.push}")
     while True:
         bridge.run_once()
         if args.once:
