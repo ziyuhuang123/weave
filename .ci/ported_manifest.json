@@ -912,9 +912,9 @@
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f"
     },
     "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe_kernel_body.cuh": {
-      "lines": 1504,
-      "limit": 1504,
-      "sha256": "7175474106dc04a6133537b7b80e52cfe60f3d40094a0738b498accd04666774",
+      "lines": 1156,
+      "limit": 1156,
+      "sha256": "e597433e7759b81e8bc02c21da5c990fc0630cb6c3a34fcb0b4fdae0c126dcb3",
       "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
       "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
       "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda",
@@ -1338,6 +1338,24 @@
       "lines": 568,
       "limit": 600,
       "sha256": "ea3257a0de33b837ff4a5e0a6f4604d4111e35f0d4eca9e39a0a6bccc97723b4",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/core_traits.cuh": {
+      "lines": 429,
+      "limit": 600,
+      "sha256": "4ea9814c3ea874761674685e79eb5d760ab934165df870b49131daffdceec02f",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/core_traits_base.cuh": {
+      "lines": 336,
+      "limit": 600,
+      "sha256": "3625e8c5725e0e76b80d91dbb12a70f73b0c8337cd88e23e9fb9ffa134e257c0",
       "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
       "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",

@@ -34,18 +34,21 @@
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/gemm_tile.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/dispatch_dedup_fifo.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/dispatch_role.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/core_traits_base.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/core_traits.cuh>
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
-struct SM90MegaMoECoreRunner {
+struct SM90MegaMoECoreRunner
+    : WeaveSM90CoreTraits<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS> {
     template <int kRoleMode>
     __device__ __noinline__ static void
     role3_noinline(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
         run<kRoleMode>(DG_SM90_FP8_MOE_KERNEL_ARGS);
     }
-
     template <int kRoleMode>
     CUTLASS_DEVICE static void
     run(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900) and (__CUDA_ARCH__ < 1000)) or defined(__CLION_IDE__)
+    // Compile-time prologue constants (see stages/core_traits*.cuh).
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     constexpr uint32_t L1_SHAPE_N = kIntermediateHidden * 2;
     constexpr uint32_t L1_SHAPE_K = kHidden;
@@ -55,118 +58,16 @@ struct SM90MegaMoECoreRunner {
     constexpr uint32_t kNumMMANonEpilogueWarps = kNumNonEpilogueThreads / 32;
     constexpr uint32_t kNumEpilogueWarps = kNumEpilogueThreads / 32;
     constexpr uint32_t kNumEpilogueWarpgroups = kNumEpilogueWarps / 4;
-    constexpr uint32_t kNumTokensPerWarp = 32 / kNumTopk;
     constexpr uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks;
-
-    // Template checks
-    DG_STATIC_ASSERT(kNumDispatchThreads == 64 or kNumDispatchThreads == 192 or kNumDispatchThreads % 128 == 0,
-                     "Invalid number of dispatch threads");
-    DG_STATIC_ASSERT((not MegaMoEPhase::runs_linear1) or WEAVE_BLOCK_M_L1 == 0 or WEAVE_BLOCK_M_L1 == BLOCK_M,
-                     "L1 BLOCK_M disagrees with WEAVE_BLOCK_M_L1");
-    DG_STATIC_ASSERT((not MegaMoEPhase::runs_linear2) or WEAVE_BLOCK_M_L2 == 0 or WEAVE_BLOCK_M_L2 == BLOCK_M,
-                     "L2 BLOCK_M disagrees with WEAVE_BLOCK_M_L2");
-    DG_STATIC_ASSERT(WEAVE_STORE_BLOCK_M_L1 == 0 or WEAVE_STORE_BLOCK_M_L1 == BLOCK_M,
-                     "H20 stores the full block M in one pass");
-    DG_STATIC_ASSERT(WEAVE_ADAPT_BM <= 1, "WEAVE_ADAPT_BM must be 0 or 1");
-    // Common expert-pool padding granularity of a decoupled split L1/L2 launch.
-    constexpr uint32_t kPoolBlockM =
-        (static_cast<uint32_t>(WEAVE_POOL_BLOCK_M) > BLOCK_M) ? static_cast<uint32_t>(WEAVE_POOL_BLOCK_M) : BLOCK_M;
-    DG_STATIC_ASSERT(kPoolBlockM % BLOCK_M == 0, "WEAVE_POOL_BLOCK_M must be a multiple of BLOCK_M");
-    DG_STATIC_ASSERT(kPoolBlockM == BLOCK_M or (not MegaMoEPhase::is_fused and WEAVE_ADAPT_BM == 0),
-                     "Decoupled pool granularity is only supported by the split L1/L2 kernels");
-    // l1_full_count is incremented by the L1 Dispatch pull in WEAVE_BLOCK_M_L1 units;
-    // the split L2 kernel clears it, so it must convert its pool offsets.
-    constexpr uint32_t kL1CountBlockM =
-        (MegaMoEPhase::runs_linear1 or WEAVE_BLOCK_M_L1 == 0) ? BLOCK_M : static_cast<uint32_t>(WEAVE_BLOCK_M_L1);
-    DG_STATIC_ASSERT(kPoolBlockM % kL1CountBlockM == 0, "L1 count granularity must divide the pool granularity");
-    DG_STATIC_ASSERT(WEAVE_LOCAL_SCATTER_DEDUP == 0 or WEAVE_HBM_SCATTER_QUEUE != 0 or WEAVE_SCATTER_STAGING == 2,
-                     "WEAVE_LOCAL_SCATTER_DEDUP requires the HBM scatter queue");
-    DG_STATIC_ASSERT(WEAVE_DISPATCH_WARPS == 0 or WEAVE_DISPATCH_WARPS == kNumDispatchWarps,
-                     "WEAVE_DISPATCH_WARPS disagrees with the launch thread layout");
-    DG_STATIC_ASSERT(kNumNonEpilogueThreads == 64 or kNumNonEpilogueThreads == 128,
-                     "Invalid number of GEMM TMA warps (2 or 4 warps expected)");
-    DG_STATIC_ASSERT(kNumEpilogueThreads % 128 == 0, "Invalid number of math/epilogue threads");
-    DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
-    DG_STATIC_ASSERT((BLOCK_M % 64 == 0) or (kFP8SwapAB and (BLOCK_M == 32 or BLOCK_M == 16)),
-                     "BLOCK_M must be a multiple of WGMMA::M (64), or 16/32 under swapAB");
-    DG_STATIC_ASSERT(BLOCK_N == 64 or BLOCK_N == 128 or BLOCK_N == 256 or
-                     BLOCK_N == 512,
-                     "BLOCK_N must be 64/128/256/512 for this SM90 path");
-    DG_STATIC_ASSERT(BLOCK_K == 128 or BLOCK_K == 256,
-                     "BLOCK_K must be 128 or 256");
-    DG_STATIC_ASSERT(kHidden % BLOCK_K == 0 and kIntermediateHidden % BLOCK_K == 0,
-                     "GEMM K dimensions must be divisible by BLOCK_K");
-    DG_STATIC_ASSERT(BLOCK_K % 128 == 0,
-                     "BLOCK_K must comprise whole BK128 TMA tiles");
-    DG_STATIC_ASSERT(BLOCK_N <= 512,
-                     "BLOCK_N exceeds the two-box TMA staging contract");
-
-    // Thread / warp identification
-    const uint32_t sm_idx     = blockIdx.x;
-    const uint32_t thread_idx = threadIdx.x;
-    const uint32_t warp_idx   = cutlass::canonical_warp_idx_sync();
-    const uint32_t lane_idx   = ptx::get_lane_idx();
-
-    if constexpr (kRoleMode <= 1) {
-        SM90_MOE_PROF_CTA_ENTRY(MegaMoEPhase, sm_idx, thread_idx, num_tokens);
-        // Prefetch the TMA descriptors used by this split phase.
-        if (warp_idx == 0 and cute::elect_one_sync()) {
-            if constexpr (MegaMoEPhase::runs_linear1) {
-                cute::prefetch_tma_descriptor(&tensor_map_l1_acts);
-                cute::prefetch_tma_descriptor(&tensor_map_l1_acts_sf);
-                cute::prefetch_tma_descriptor(&tensor_map_l1_weights);
-                cute::prefetch_tma_descriptor(&tensor_map_l1_output);
-            }
-            if constexpr (MegaMoEPhase::runs_linear2) {
-                cute::prefetch_tma_descriptor(&tensor_map_l2_acts);
-                cute::prefetch_tma_descriptor(&tensor_map_l2_acts_sf);
-                cute::prefetch_tma_descriptor(&tensor_map_l2_weights);
-            }
-        }
-    }
-
-    // L2 activation SFs use per-64 K granularity in the nv_dev workspace.
-    const auto workspace = layout::nv_moe::Workspace(
-        sym_buffer.get_base_ptr(), kNumRanks, kNumExperts, kNumMaxTokensPerRank,
-        kNumTopk, kNumMaxPoolTokens, kHidden);
-
-    // The policy header is appended after all existing workspace offsets.
-    auto* const weave_control = workspace.get_weave_policy_control_ptr();
-
     constexpr auto fp8_token_layout              = layout::Data(kHidden);
     constexpr auto fp8_intermediate_token_layout = layout::Data(kIntermediateHidden);
-    // MN-major pool SFs keep a TMA-aligned 128-token outer stride even when
-    // one logical token's SF byte count is not 16-byte aligned.
     constexpr auto fp8_sf_layout = layout::Data(kHidden / 32, false);
     constexpr auto fp8_intermediate_sf_layout = layout::Data(kIntermediateHidden / 16, false);
     constexpr auto input_topk_idx_layout         = layout::Data(kNumTopk * sizeof(int64_t), false);
     constexpr auto input_topk_weights_layout     = layout::Data(kNumTopk * sizeof(float), false);
     constexpr auto l1_topk_weights_layout        = layout::Data(sizeof(float), false);
-
-    // Registered input area
-    const auto input_token_buffer        = layout::Buffer(fp8_token_layout, 1, kNumMaxTokensPerRank, workspace.get_end_ptr());
-    const auto input_sf_buffer           = layout::Buffer(fp8_sf_layout, 1, kNumMaxTokensPerRank, input_token_buffer.get_end_ptr());
-    const auto input_topk_idx_buffer     = layout::Buffer(input_topk_idx_layout, 1, kNumMaxTokensPerRank, input_sf_buffer.get_end_ptr());
-    const auto input_topk_weights_buffer = layout::Buffer(input_topk_weights_layout, 1, kNumMaxTokensPerRank, input_topk_idx_buffer.get_end_ptr());
-
-    // L1 input area
-    const auto l1_token_buffer        = layout::Buffer(fp8_token_layout, 1, kNumMaxPoolTokens, input_topk_weights_buffer.get_end_ptr());
-    const auto l1_sf_buffer           = layout::Buffer(fp8_sf_layout, 1, kNumPaddedSFPoolTokens, l1_token_buffer.get_end_ptr());
-    const auto l1_topk_weights_buffer = layout::Buffer(l1_topk_weights_layout, 1, kNumMaxPoolTokens, l1_sf_buffer.get_end_ptr());
-
-    // L2 input area
-    const auto l2_token_buffer = layout::Buffer(fp8_intermediate_token_layout, 1, kNumMaxPoolTokens, l1_topk_weights_buffer.get_end_ptr());
-    const auto l2_sf_buffer    = layout::Buffer(fp8_intermediate_sf_layout, 1, kNumPaddedSFPoolTokens, l2_token_buffer.get_end_ptr());
-    DG_STATIC_ASSERT(kSFPoolStrideTokens <= kNumPaddedSFPoolTokens,
-                     "Logical SF pool stride must fit in the allocated SF pool capacity");
-
-    // Combine input area stores BF16 L2 contributions for the final reduction.
     constexpr uint32_t kCombineElementBytes = sizeof(nv_bfloat16);
     constexpr auto combine_token_layout = layout::Data(kHidden * kCombineElementBytes);
-    const auto combine_token_buffer = layout::Buffer(
-        combine_token_layout, kNumTopk, kNumMaxTokensPerRank, l2_sf_buffer.get_end_ptr());
-
-    // GEMM data types and shape constants
     using a_dtype_t = cutlass::float_e4m3_t;
     using b_dtype_t = cutlass::float_e4m3_t;
     constexpr auto kWarpgroupLayout = layout::get_sm90_moe_warpgroup_layout(
@@ -182,9 +83,6 @@ struct SM90MegaMoECoreRunner {
         kFP8SwapAB and kSplitNWarpgroups and (BLOCK_M == 64 or BLOCK_M == 32 or BLOCK_M == 16) and
         WG_BLOCK_N == 64 and
         (kNumEpilogueWarpgroups == 2 or kNumEpilogueWarpgroups == 4);
-    constexpr uint32_t kSwapABTokenChunks = BLOCK_M / 8;
-    DG_STATIC_ASSERT(not kSwapABActive or (BLOCK_M % 8 == 0),
-                     "swapAB epilogue token chunks assume BLOCK_M is a multiple of 8");
 #if defined(SM90_MOE_INTERLEAVE_L1_L2) && (SM90_MOE_INTERLEAVE_L1_L2 > 0)
     constexpr int kWeaveSm90InterleaveMode = SM90_MOE_INTERLEAVE_L1_L2;
 #elif WEAVE_L2_KBLOCK_DEP
@@ -194,13 +92,8 @@ struct SM90MegaMoECoreRunner {
 #else
     constexpr int kWeaveSm90InterleaveMode = 0;
 #endif
-    DG_STATIC_ASSERT(kWeaveSm90InterleaveMode >= 0 and kWeaveSm90InterleaveMode <= 7,
-                     "SM90_MOE_INTERLEAVE_L1_L2 must be 0..7 (4 = epw L1/L2, 5 = B300 epw + L2KBlockDependency, 6 = wave-lagged epw, 7 = lag-W expert task queue)");
-    // Modes 5/6/7 share the per-(pool block) K-block readiness bitmap between the
-    // L1 epilogue (red.release.gpu.or) and the L2 TMA-A producer (l2_ready_cache).
     constexpr bool kWeaveSm90KbDepInterleave =
         (kWeaveSm90InterleaveMode == 5 or kWeaveSm90InterleaveMode == 6 or kWeaveSm90InterleaveMode == 7);
-    constexpr bool kInterleaveReq = (kWeaveSm90InterleaveMode > 0) and MegaMoEPhase::is_fused;
 #if defined(SM90_MOE_SCATTER_ROLE_DISP) && SM90_MOE_SCATTER_ROLE_DISP
     constexpr bool kWeaveSm90ScatterRoleDispReq = true;
 #else
@@ -217,8 +110,6 @@ struct SM90MegaMoECoreRunner {
         MegaMoEPhase::is_fused>;
     using DispatchSmPol = Sm90PartialSmPolicy<
         static_cast<uint32_t>(WEAVE_DISPATCH_ACTIVE_SMS), kNumSMs>;
-    using ScatterSmPol = Sm90PartialSmPolicy<
-        static_cast<uint32_t>(WEAVE_SCATTER_ACTIVE_SMS), kNumSMs>;
     using CombineSyncPol = Sm90CombineSyncPolicy<
         static_cast<uint32_t>(WEAVE_COMBINE_SYNC_CHUNK),
         ScatterPol::kHbmQueueActive,
@@ -229,127 +120,49 @@ struct SM90MegaMoECoreRunner {
     constexpr bool kScatDispActive = ScatterPol::kScatDispActive;
     constexpr bool kHbmScatQueueActive = ScatterPol::kHbmQueueActive;
     constexpr bool kCombineSyncChunkActive = CombineSyncPol::kActive;
-    // WEAVE_REDUCE_WARPS on the fastest comm_only + SMEM-handoff engine.  The
-    // scatter warps publish a per-token NVLink arrival count the moment every
-    // hidden-column block of a (dst_rank, token) row has landed on the peer, so
-    // the Reduce warps can claim ready tokens in the middle of the kernel
-    // instead of idling until the whole-grid before-combine barrier.  The warp
-    // count alone selects this path: no extra knob, and the hbm_dedup chunked
-    // protocol above is left untouched.
-    // Zero-grid_sync form: the per-(token, item) arrival counters are ALWAYS
-    // published on the fused comm_owned SMEM engine, also with
-    // WEAVE_REDUCE_WARPS == 0, because the tail Combine no longer sits behind a
-    // before-combine grid/NVLink barrier: every tail warp waits on the arrival
-    // counter of each item it owns (ready-gated tail, see run_stream_smem_tail_combine).
     constexpr bool kSmemStreamCombineActive =
         MegaMoEPhase::is_fused and kScatDispActive and (not kHbmScatQueueActive) and
         (not kCombineSyncChunkActive);
-    // Fused comm_owned SMEM handoff: the L2 scatter staging tile lives in the
-    // CTA-private dispatch scratch region smem_buffer[0, SMEM_DISPATCH_TOTAL_SIZE)
-    // (expert-count words + per-warp pull send buffers), which this CTA stops
-    // using once ALL of its own dispatch warps have finished Notify + Pull (a
-    // dispatch-wide bar.sync before the first scat_free_bar arrive, see the
-    // fused dispatch tail).  Other SMs' pulls never touch this CTA's SMEM.  The
-    // region is padded to the full L2 staging tile, so the comm-side Scatter
-    // (smem_buffer) and the Math WG L1/L2 epilogues (smem_cd_base) are disjoint:
-    // the next L1 epilogue never waits for the previous L2 tile's scatter.
     constexpr bool kScatStagingInDispatch =
         MegaMoEPhase::is_fused and kScatDispActive and (not kHbmScatQueueActive);
-    // WEAVE_REDUCE_WARPS: dedicated streaming Reduce warps (the last R dispatch
-    // warps).  They need per-token readiness counters, which exist either in the
-    // fused kernel with the HBM scatter queue (chunked) or on the comm-owned SMEM
-    // handoff (per-token arrival counts published by the scatter warps).
     constexpr uint32_t kNumReduceWarps =
         (MegaMoEPhase::is_fused and
          ((kCombineSyncChunkActive and kHbmScatQueueActive) or kSmemStreamCombineActive))
             ? static_cast<uint32_t>(WEAVE_REDUCE_WARPS) : 0u;
-    DG_STATIC_ASSERT(kNumReduceWarps <= kNumDispatchWarps,
-                     "WEAVE_REDUCE_WARPS exceeds the CTA dispatch warp count");
-    // WEAVE_SCATTER_WARPS: dispatch warps [0, kNumScatWarps) own the comm-side
-    // scatter (SMEM handoff loop / HBM queue drain); reduce warps are excluded
-    // (they drain the HBM queue cooperatively while reducing).
     constexpr uint32_t kReqScatWarps =
         (WEAVE_SCATTER_WARPS == 0u or WEAVE_SCATTER_WARPS > kNumDispatchWarps)
             ? kNumDispatchWarps : static_cast<uint32_t>(WEAVE_SCATTER_WARPS);
-    // SMEM streaming engine (7.2a): the Reduce warps are a subset of the scatter
-    // warps.  Every dispatch warp keeps its share of the L2 NVLink scatter, and
-    // the last kNumReduceWarps of them additionally reduce ready items in the
-    // tile gaps (non-blocking mbarrier.try_wait poll on scat_ready_bar) and in
-    // the post-terminate rank-skew window.  Losing a scatter warp to a dedicated
-    // Reduce role halved the R=1 scatter bandwidth.  An explicit
-    // WEAVE_SCATTER_WARPS < dispatch warps keeps the dedicated-Reduce-warp form.
     constexpr bool kStreamGapReduce =
         kSmemStreamCombineActive and (kReqScatWarps == kNumDispatchWarps) and (kNumReduceWarps > 0u);
     constexpr uint32_t kNumScatWarps = kStreamGapReduce ? kReqScatWarps :
         ((kReqScatWarps + kNumReduceWarps > kNumDispatchWarps) ? (kNumDispatchWarps - kNumReduceWarps) : kReqScatWarps);
-    DG_STATIC_ASSERT((not kStreamGapReduce) or kNumScatWarps >= kNumReduceWarps,
-                     "Gap-Reduce warps must be scatter warps");
-    DG_STATIC_ASSERT(kNumScatWarps >= 1u or kNumReduceWarps > 0u,
-                     "Comm-side scatter needs at least one scatter warp");
-    DG_STATIC_ASSERT(kHbmScatQueueActive or kNumScatWarps >= 1u,
-                     "SMEM scatter handoff needs at least one scatter warp");
-    // Post-terminate Dispatch<->Epilogue rendezvous (kDispatchWithEpilogueBarrierIdx)
-    // orders the comm warps' last NVLink scatter stores before the epilogue hands
-    // the CTA to the tail (on the SMEM streaming engine: scat_meta.w = 2, then the
-    // CTA-local all-warp barrier; no cross-rank barrier).  The Reduce warps issue
-    // no scatter stores, so they are NOT part of it: they keep streaming until
-    // scat_meta.w == 2 and join the CTA at the tail rendezvous instead.  Every other path keeps the
-    // full Dispatch + Epilogue width.
     constexpr uint32_t kScatHandoffSyncThreads = (kSmemStreamCombineActive and not kStreamGapReduce)
         ? (kNumDispatchWarps - kNumReduceWarps) * 32u + kNumEpilogueThreads
         : kNumDispatchThreads + kNumEpilogueThreads;
-    // Streaming Reduce participants: every epilogue warp of every SM, followed by
-    // the dedicated WEAVE_REDUCE_WARPS warps (they own the ids after them).
-    constexpr uint32_t kTotalStreamWarps = kNumSMs * (kNumEpilogueWarps + kNumReduceWarps);
-    constexpr uint32_t kCombineSyncChunk = CombineSyncPol::kChunkTokens > 0u ? CombineSyncPol::kChunkTokens : 32u;
-    constexpr uint32_t kScatterActiveSms = ScatterSmPol::kActiveSms;
     constexpr uint32_t kDispatchActiveSms = DispatchSmPol::kActiveSms;
     constexpr bool kDirectL2Scatter =
         (!kSwapABActive) && (!kScatterOwnerComm) && MegaMoEPhase::direct_l2_scatter && WG_BLOCK_N == 128;
-    constexpr bool kBF16ScaledAccum = kBF16ScaledAccumRequested;
     using L1WGMMA = typename mma::sm90::FP8MMASelector<WG_BLOCK_N>::type;
-    static_assert(L1WGMMA::M == 64 and L1WGMMA::N == WG_BLOCK_N and L1WGMMA::K == 32,
-                  "Unexpected WGMMA shape");
-    DG_STATIC_ASSERT((!kSplitNWarpgroups) or
-                     ((BLOCK_M == 64 or (kSwapABActive and (BLOCK_M == 32 or BLOCK_M == 16))) and
-                      (WG_BLOCK_N == 64 or WG_BLOCK_N == 128)),
-                     "Split-N path expects M64N64/M64N128 or swapAB M16/M32N64 consumers");
-
-    // SM90 MegaMoE uses one CTA per work item; A and B are CTA-local.
     constexpr uint32_t LOAD_BLOCK_M    = BLOCK_M;
     constexpr uint32_t LOAD_BLOCK_N    = BLOCK_N;
-    constexpr uint32_t kSwizzleAMode   = 128;
     constexpr uint32_t kSwizzleBMode   = 128;
-    constexpr uint32_t kGranK          = 128;          // L1 acts SF, weights SF
     constexpr uint32_t kL2ActsSFGranK  = 64;           // L2 acts SF (per-64 K, SM90 only)
     constexpr uint32_t kTMATileK       = 128;
     constexpr uint32_t kNumTMATilesPerStage = BLOCK_K / kTMATileK;
     constexpr uint32_t kTMATileN = BLOCK_N > 256 ? 256 : BLOCK_N;
     constexpr uint32_t kNumTMANTilesPerStage = BLOCK_N / kTMATileN;
-    DG_STATIC_ASSERT(BLOCK_N % kTMATileN == 0,
-                     "BLOCK_N must comprise whole TMA N boxes");
-
-    // Shared memory layout
     constexpr uint32_t kSharedMemoryAlignment = 1024;
-    extern __shared__ __align__(kSharedMemoryAlignment) uint8_t smem_buffer[];
-
-    // Combine reuses the pre-barrier SMEM region, so split L2 keeps this
-    // dispatch scratch capacity even though it does not run dispatch pull.
     constexpr uint32_t SMEM_EXPERT_COUNT_SIZE =
         math::constexpr_align<uint32_t>(kNumExperts * sizeof(uint32_t), kSharedMemoryAlignment);
     constexpr uint32_t SMEM_SEND_BUFFER_SIZE =
         math::constexpr_align(fp8_token_layout.get_num_bytes() * kNumDispatchWarps, kSharedMemoryAlignment);
     constexpr uint32_t SMEM_A_SIZE_PER_STAGE = LOAD_BLOCK_M * BLOCK_K * sizeof(a_dtype_t);
     constexpr uint32_t SMEM_B_SIZE_PER_STAGE = LOAD_BLOCK_N * BLOCK_K * sizeof(b_dtype_t);
-    // SFA holds one aligned BLOCK_M-float vector per 64 channels. L1 uses every
-    // other vector (per-128); L2 uses all of them (per-64).
     constexpr uint32_t kL2SFAHalfStride =
         math::constexpr_align<uint32_t>(BLOCK_M * sizeof(float), 128u) / sizeof(float);
     constexpr uint32_t kNumL2SFAKGroups = BLOCK_K / kL2ActsSFGranK;
     constexpr uint32_t SMEM_SFA_SIZE_PER_STAGE =
         kNumL2SFAKGroups * kL2SFAHalfStride * sizeof(float);
-    // CD output: max of L1 FP8 (BLOCK_M * (BLOCK_N/2) * 1 byte * num_wg) and
-    // L2 BF16 contribution.
 #if defined(SM90_MOE_FAST_SWAP_L2) && SM90_MOE_FAST_SWAP_L2
     constexpr bool kWeaveSm90FastSwapL2 = true;
 #else
@@ -373,24 +186,16 @@ struct SM90MegaMoECoreRunner {
         kNumEpilogueWarpgroups * WG_BLOCK_M * WG_L1_OUT_BLOCK_N * sizeof(cutlass::float_e4m3_t) : 0u;
     constexpr uint32_t kScatL2RawBytes =
         kNumEpilogueWarpgroups * WG_BLOCK_M * kL2SmemStrideN * kCombineElementBytes;
-    // Fused comm_owned SMEM handoff: dispatch scratch padded to the whole L2
-    // staging tile (the tile is NOT in the CD region; see kScatStagingInDispatch).
     constexpr uint32_t SMEM_DISPATCH_TOTAL_SIZE = kScatStagingInDispatch
         ? cute::max(SMEM_DISPATCH_BASE_SIZE,
                     math::constexpr_align<uint32_t>(kScatL2RawBytes, kSharedMemoryAlignment))
         : SMEM_DISPATCH_BASE_SIZE;
-    // The HBM queue path reuses the ordinary inline L2 SMEM staging tile before
-    // publishing it to local HBM, so it needs the full tile allocation even when
-    // scat_disp would otherwise alias it with the dispatch scratch region.
     constexpr bool kFullL2SmemStaging =
         (not kWeaveSm90ScatterRoleDisp) or (kHbmScatQueueReq and MegaMoEPhase::is_fused);
     constexpr uint32_t SMEM_CD_L2_SIZE = (!MegaMoEPhase::runs_linear2 || kDirectL2Scatter) ? 0u :
         (kFullL2SmemStaging
             ? kScatL2RawBytes
             : (kScatL2RawBytes > SMEM_DISPATCH_TOTAL_SIZE ? (kScatL2RawBytes - SMEM_DISPATCH_TOTAL_SIZE) : 0u));
-    DG_STATIC_ASSERT(not kScatStagingInDispatch or
-                     (SMEM_CD_L2_SIZE == 0u and SMEM_DISPATCH_TOTAL_SIZE >= kScatL2RawBytes),
-                     "Fused comm-owned L2 staging must sit entirely in the dispatch scratch region");
     constexpr uint32_t SMEM_CD_SWAP_L1_FP32_SIZE =
         kSwapABActive ? BLOCK_M * L1_OUT_BLOCK_N * sizeof(float) : 0u;
     constexpr uint32_t SMEM_CD_SWAP_L1_FP8_SIZE =
@@ -405,30 +210,11 @@ struct SM90MegaMoECoreRunner {
     constexpr uint32_t SMEM_CD_OUTPUT_SIZE = math::constexpr_align(
         SMEM_CD_OUTPUT_WITH_SWAP_SIZE, kSharedMemoryAlignment);
     constexpr uint32_t SMEM_CD_SIZE = SMEM_CD_OUTPUT_SIZE;
-    DG_STATIC_ASSERT(not (kWeaveSm90FastSwapL2 and kSwapABActive) or
-                     SMEM_CD_L2_SIZE <= SMEM_CD_SWAP_L1_SIZE,
-                     "Padded SwapAB L2 SMEM slice must fit inside SwapAB L1 staging region");
-
 #if defined(SM90_MOE_COMPACT_NOTIFY) && SM90_MOE_COMPACT_NOTIFY
     constexpr bool kWeaveSm90CompactNotify = true;
 #else
     constexpr bool kWeaveSm90CompactNotify = false;
 #endif
-#if defined(SM90_MOE_HOT_COLD_L1) && (SM90_MOE_HOT_COLD_L1 > 0)
-    constexpr int kWeaveSm90HotColdMode = SM90_MOE_HOT_COLD_L1;
-#else
-    constexpr int kWeaveSm90HotColdMode = 0;
-#endif
-    // Warp-local bitonic permutation: one warp holds kNumExpertsPerRank keys in
-    // registers, kWeaveSm90HotColdKeys of them per lane, laid out contiguously per lane
-    // so a compare distance below kWeaveSm90HotColdKeys stays inside the lane.
-    constexpr uint32_t kWeaveSm90HotColdKeys =
-        kNumExpertsPerRank >= 32u ? (kNumExpertsPerRank / 32u) : 1u;
-    constexpr bool kWeaveSm90HotColdSortable =
-        (kNumExpertsPerRank == 32u * kWeaveSm90HotColdKeys) and
-        (kWeaveSm90HotColdKeys == 1u or kWeaveSm90HotColdKeys == 2u or kWeaveSm90HotColdKeys == 4u) and
-        ((kNumExpertsPerRank & (kNumExpertsPerRank - 1u)) == 0u);
-    constexpr bool kWeaveSm90HotColdActive = (kWeaveSm90HotColdMode > 0) and kWeaveSm90HotColdSortable;
 #if defined(SM90_MOE_ALL_IDLE_COMB) && SM90_MOE_ALL_IDLE_COMB
     constexpr bool kWeaveSm90AllIdleCombReq = true;
 #else
@@ -439,15 +225,6 @@ struct SM90MegaMoECoreRunner {
 #else
     constexpr bool kWeaveSm90DynSched = false;
 #endif
-    constexpr bool kWeaveSm90InterleaveActive =
-        (kWeaveSm90InterleaveMode > 0) and MegaMoEPhase::is_fused and kWeaveSm90DynSched;
-    // The fused kernel has exactly ONE L1/L2 execution path: the barrier-free
-    // K-block-bitmap interleave (modes 5/6/7).  There is no "all L1 ->
-    // all-SM grid barrier -> all L2" fallback; the host always emits
-    // WEAVE_INTERLEAVE_L1_L2 for a fused launch.
-    DG_STATIC_ASSERT(not MegaMoEPhase::is_fused or (kWeaveSm90InterleaveActive and kWeaveSm90KbDepInterleave),
-                     "Fused SM90 MegaMoE requires the barrier-free L1<->L2 interleave "
-                     "(WEAVE_INTERLEAVE_L1_L2 = 5/6/7 + WEAVE_DYN_SCHED)");
 #if defined(SM90_MOE_CACHE_RANK_COUNTS) && SM90_MOE_CACHE_RANK_COUNTS
     constexpr bool kWeaveSm90CacheRankCountsReq = true;
 #else
@@ -459,28 +236,10 @@ struct SM90MegaMoECoreRunner {
         kWeaveSm90CacheRankCountsSmem and (kNumMaxTokensPerRank <= 65535u);
     constexpr bool kWeaveSm90UseExpertCache =
         kWeaveSm90CompactNotify or kWeaveSm90DynSched or kWeaveSm90CacheRankCountsSmem;
-#if defined(SM90_MOE_ADAPT_BM) && SM90_MOE_ADAPT_BM
-    constexpr bool kWeaveSm90AdaptBmReq = true;
-#else
-    constexpr bool kWeaveSm90AdaptBmReq = false;
-#endif
-    constexpr bool kWeaveSm90AdaptBm =
-        kWeaveSm90AdaptBmReq and kSwapABActive and (BLOCK_M == 64u) and kSplitNWarpgroups and kWeaveSm90UseExpertCache;
-    // v10: under hot/cold the GEMM consumes experts in exec_expert[] order, so the
-    // Dispatch pull (and the all-warp head) must walk the SAME order, otherwise the
-    // first (hottest) GEMM tiles wait for tokens that are pulled last (measured
-    // +300 us at S=1024 with the raw-order pull).  Pool slots are per expert
-    // (pool_block_offset[e], adaptive BM), so only the visit order changes.
-    constexpr bool kPullExecOrder = kWeaveSm90HotColdActive and kWeaveSm90AdaptBm;
 #if defined(SM90_MOE_FAST_CLEAN) && SM90_MOE_FAST_CLEAN
     constexpr bool kWeaveSm90FastClean = true;
 #else
     constexpr bool kWeaveSm90FastClean = false;
-#endif
-#if defined(SM90_MOE_STATIC_STRIDE) && SM90_MOE_STATIC_STRIDE
-    constexpr bool kWeaveSm90StaticStride = true;
-#else
-    constexpr bool kWeaveSm90StaticStride = false;
 #endif
 #if defined(SM90_MOE_MCAST) && (SM90_MOE_MCAST == 2)
     constexpr uint32_t kWeaveSm90Mcast =
@@ -489,33 +248,15 @@ struct SM90MegaMoECoreRunner {
 #else
     constexpr uint32_t kWeaveSm90Mcast = 1u;
 #endif
-
-#if defined(SM90_MOE_PIPE_WGMMA) && SM90_MOE_PIPE_WGMMA
-    constexpr bool kWeaveSm90PipeWgmma = true;
-#else
-    constexpr bool kWeaveSm90PipeWgmma = false;
-#endif
     constexpr bool kHybridTailEligible =
         (not kSwapABActive) and (BLOCK_M == 64u) and (BLOCK_K == 128u) and
         (WG_BLOCK_M == 64u) and (WG_BLOCK_N == 128u) and kSplitNWarpgroups;
-#if defined(SM90_MOE_HYBRID_TAIL) && (SM90_MOE_HYBRID_TAIL > 0)
-    constexpr uint32_t kHybridTailMax =
-        kHybridTailEligible ? static_cast<uint32_t>(SM90_MOE_HYBRID_TAIL) : 0u;
-#else
-    constexpr uint32_t kHybridTailMax = 0u;
-#endif
 #if defined(SM90_MOE_TAIL_FUSE_MAX) && (SM90_MOE_TAIL_FUSE_MAX > 0)
     constexpr uint32_t kTailFuseMax =
         (kHybridTailEligible and kWeaveSm90UseExpertCache and (kWeaveSm90Mcast == 1u))
             ? static_cast<uint32_t>(SM90_MOE_TAIL_FUSE_MAX) : 0u;
 #else
     constexpr uint32_t kTailFuseMax = 0u;
-#endif
-#if defined(SM90_MOE_FP32_PIPE) && (SM90_MOE_FP32_PIPE > 0)
-    constexpr int kWeaveSm90Fp32Pipe =
-        (kHybridTailEligible and not kBF16ScaledAccum) ? SM90_MOE_FP32_PIPE : 0;
-#else
-    constexpr int kWeaveSm90Fp32Pipe = 0;
 #endif
 #if defined(SM90_MOE_DEFER_L1_TMA) && SM90_MOE_DEFER_L1_TMA
     constexpr bool kWeaveSm90DeferL1Tma =
@@ -528,11 +269,6 @@ struct SM90MegaMoECoreRunner {
     constexpr uint32_t kTailSFAHalfStride = kL2SFAHalfStride;
     constexpr uint32_t SMEM_TAIL_SFA_SIZE =
         (kTailFuseMax > 0u) ? (2u * SMEM_SFA_SIZE_PER_STAGE) : 0u;
-#if defined(SM90_MOE_SWAP_PIPE) && SM90_MOE_SWAP_PIPE
-    constexpr bool kWeaveSm90SwapPipe = true;
-#else
-    constexpr bool kWeaveSm90SwapPipe = false;
-#endif
 #if defined(SM90_MOE_DEDUP_DISP) && SM90_MOE_DEDUP_DISP
     constexpr bool kWeaveSm90DedupDispReq = true;
 #else
@@ -540,53 +276,24 @@ struct SM90MegaMoECoreRunner {
 #endif
     constexpr bool kWeaveSm90DedupDisp =
         kWeaveSm90DedupDispReq and ((3u * (kNumMaxPoolTokens / 8u)) >= kNumRanks * kNumMaxTokensPerRank);
-    constexpr uint32_t kRegPullBytes = static_cast<uint32_t>(WEAVE_REG_PULL_BYTES);
-    DG_STATIC_ASSERT(kRegPullBytes == 0u or kRegPullBytes == 1024u or kRegPullBytes == 2048u or kRegPullBytes == 4096u,
-                     "WEAVE_REG_PULL_BYTES must be 0, 1024, 2048 or 4096");
-    constexpr uint32_t kRegPullVecsPerLane = kRegPullBytes == 0u ? 1u : kRegPullBytes / (32u * 16u);
-    constexpr uint32_t kRegPullChunkVecs = 32u * kRegPullVecsPerLane;
-    constexpr uint32_t kRegPullTokenVecs = kHidden / 16u;
-    DG_STATIC_ASSERT(kHidden % 16u == 0u, "Register-direct pull moves whole uint4 vectors");
 #if (defined(SM90_MOE_FAST_PULL) && SM90_MOE_FAST_PULL) || (defined(SM90_MOE_DEDUP_DISP) && SM90_MOE_DEDUP_DISP)
     constexpr bool kWeaveSm90FastPull = (kNumRanks >= 2u);
 #else
     constexpr bool kWeaveSm90FastPull = false;
 #endif
-#if defined(SM90_MOE_DEDUP_SCAT) && SM90_MOE_DEDUP_SCAT
-    constexpr bool kWeaveSm90DedupScatReq = true;
-#else
-    constexpr bool kWeaveSm90DedupScatReq = kHbmScatQueueReq;
-#endif
-    constexpr bool kDedupScatActive =
-        kHbmScatQueueActive or
-        ((not kWeaveSm90InterleaveActive) and (not kWeaveSm90ScatterRoleDisp) and
-         kWeaveSm90DedupScatReq and (not kDirectL2Scatter) and
-         (kNumMaxPoolTokens >= 2u * kNumRanks * kNumMaxTokensPerRank) and
-         ((L2_SHAPE_N / WG_BLOCK_N) <= kNumExpertsPerRank * 6u));
 #if defined(SM90_MOE_D_MASK_MODE) && SM90_MOE_D_MASK_MODE
     constexpr int kWeaveSm90DMaskMode = SM90_MOE_D_MASK_MODE;
 #else
     constexpr int kWeaveSm90DMaskMode = 0;
 #endif
-    DG_STATIC_ASSERT(kWeaveSm90DMaskMode >= 0 and kWeaveSm90DMaskMode <= 5,
-                     "Invalid SM90_MOE_D_MASK_MODE (expected 0..5)");
     constexpr bool kWeaveSm90HeteroD8D4 =
         (kWeaveSm90DMaskMode > 0) and
         (kNumDispatchWarps == 2u or kNumDispatchWarps == 6u or kNumDispatchWarps == 8u) and
         MegaMoEPhase::runs_linear1;
-    // Zero-grid_sync Notify -> Pull handoff on the fused compact-notify engine:
-    // per-expert local SM completion counters + per-expert cross-rank readiness
-    // (high 32 bits of expert_recv_count_sum == kNumRanks) replace the Notify
-    // grid_sync and the before-dispatch-pull NVLink barrier.
     constexpr bool kGridFreeNotify =
         MegaMoEPhase::is_fused and kWeaveSm90CompactNotify and kWeaveSm90UseExpertCache and
         (not kWeaveSm90HeteroD8D4) and (not kCombineSyncChunkActive);
-    constexpr uint32_t kNumCTAWarpsHead =
-        (kNumDispatchThreads + kNumNonEpilogueThreads + kNumEpilogueThreads) / 32u;
-    constexpr uint32_t kHeadSlots = kDispatchActiveSms * kNumCTAWarpsHead - 1u;
     constexpr uint32_t kHeadEPL = (kNumExpertsPerRank + 31u) / 32u;
-    constexpr uint32_t kVHeadKnob =
-        (static_cast<uint32_t>(WEAVE_V_HEAD) == 0xffffffffu) ? 0u : static_cast<uint32_t>(WEAVE_V_HEAD);
     constexpr bool kAllWarpHead =
         MegaMoEPhase::is_fused and MegaMoEPhase::runs_linear1 and kWeaveSm90UseExpertCache and
         (kNumNonEpilogueThreads == 64u) and (kNumEpilogueThreads % 128u == 0u) and kWeaveSm90FastPull and kWeaveSm90CacheRankCounts and
@@ -594,14 +301,8 @@ struct SM90MegaMoECoreRunner {
         (kDispatchActiveSms > 0u and kDispatchActiveSms <= kNumSMs) and
         (WEAVE_HEAD_PULL_CHUNK == 0) and (kHeadEPL <= 8u) and (kNumRanks <= 32u) and
         (kHidden % (32u * 16u) == 0u) and (kHidden / 128u) % 4u == 0u and (kHidden / 128u) / 4u <= 32u;
-    constexpr uint32_t kHeadQuota = kVHeadKnob > 0u ? kVHeadKnob : (kHeadSlots + 1u) / 2u;
     constexpr bool kNeedCta0Policy =
         (not kAllWarpHead) or (kNumReduceWarps > 0u and not kSmemStreamCombineActive) or kCombineSyncChunkActive;
-    const uint32_t weave_epoch_base = kNeedCta0Policy
-        ? *reinterpret_cast<volatile uint32_t*>(&weave_control->published_epoch) : 0u;
-    const auto await_policy_epoch = [&]() -> bool {
-        return weave_sm90_await_policy_epoch<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(lane_idx), decltype(weave_control), decltype(weave_epoch_base)>(lane_idx, weave_control, weave_epoch_base);
-    };
 #if defined(SM90_MOE_REG_COMB) && SM90_MOE_REG_COMB
     constexpr int kWeaveSm90RegCombMode = SM90_MOE_REG_COMB;
 #else
@@ -618,27 +319,6 @@ struct SM90MegaMoECoreRunner {
 #else
     constexpr bool kWeaveSm90FastSwapEpi = false;
 #endif
-#if defined(SM90_MOE_SWIZZLE_TILES) && SM90_MOE_SWIZZLE_TILES
-    constexpr bool kWeaveSm90SwizzleTiles = true;
-#else
-    constexpr bool kWeaveSm90SwizzleTiles = false;
-#endif
-#if defined(SM90_MOE_GROUP_M)
-    constexpr uint32_t kWeaveSm90GroupMDefault = static_cast<uint32_t>(SM90_MOE_GROUP_M);
-#else
-    constexpr uint32_t kWeaveSm90GroupMDefault = 4u;
-#endif
-#if defined(SM90_MOE_L1_GROUP_M)
-    constexpr uint32_t kWeaveSm90L1GroupM = static_cast<uint32_t>(SM90_MOE_L1_GROUP_M);
-#else
-    constexpr uint32_t kWeaveSm90L1GroupM = kWeaveSm90SwizzleTiles ? kWeaveSm90GroupMDefault : 0u;
-#endif
-#if defined(SM90_MOE_L2_GROUP_M)
-    constexpr uint32_t kWeaveSm90L2GroupM = static_cast<uint32_t>(SM90_MOE_L2_GROUP_M);
-#else
-    constexpr uint32_t kWeaveSm90L2GroupM = kWeaveSm90SwizzleTiles ? kWeaveSm90GroupMDefault : 0u;
-#endif
-
     constexpr bool kWeaveSm90AllIdleCombActive =
         kWeaveSm90AllIdleCombReq and MegaMoEPhase::is_fused and kWeaveSm90FastComb and kWeaveSm90RegComb and
         (not kCombineSyncChunkActive) and (not kSmemStreamCombineActive) and
@@ -647,21 +327,10 @@ struct SM90MegaMoECoreRunner {
         (7u * kNumExpertsPerRank + 19u) * static_cast<uint32_t>(sizeof(uint32_t));
     constexpr uint32_t kNumExpertWaves =
         math::constexpr_ceil_div(kNumExpertsPerRank, kNumExpertsPerWave);
-    // Verified ring-reuse knob: 0 keeps the pool-derived ring, N must match it.
-    constexpr uint32_t kNumRingBlocks = kNumMaxPoolTokens / BLOCK_M;
-    DG_STATIC_ASSERT(WEAVE_RING_BLOCKS == 0 or WEAVE_RING_BLOCKS == kNumRingBlocks,
-                     "WEAVE_RING_BLOCKS must match the allocated pool ring");
-    constexpr bool kEarlyStreamReduceActive = WEAVE_EARLY_STREAM_REDUCE != 0;
-
     constexpr uint32_t kInterleaveDoneCapWords =
         (kWeaveSm90InterleaveMode == 3 or (kWeaveSm90KbDepInterleave and (2u * L1_OUT_BLOCK_N == BLOCK_K)))
             ? (kNumMaxPoolTokens / BLOCK_M)
             : (kWeaveSm90KbDepInterleave ? 0u : (kNumExpertsPerRank + kNumExpertWaves));
-    DG_STATIC_ASSERT((not kWeaveSm90InterleaveActive) or
-                     ((kWeaveSm90DedupDisp ? (kNumRanks * kNumMaxTokensPerRank) : 0u) +
-                      kInterleaveDoneCapWords + (kNumMaxPoolTokens / BLOCK_M) <=
-                      3u * (kNumMaxPoolTokens / 8u)),
-                     "Interleave L1/L2 counters + ready queue must fit inside Workspace ring count buffers");
     constexpr uint32_t kExpertCacheRankBytes = kWeaveSm90CacheRankCountsSmem
         ? (kNumExpertsPerRank * kNumRanks * static_cast<uint32_t>(sizeof(uint16_t)))
         : 0u;
@@ -672,35 +341,52 @@ struct SM90MegaMoECoreRunner {
     constexpr uint32_t SMEM_DEDUP_FIFO_SIZE = (kWeaveSm90DedupDispReq and MegaMoEPhase::runs_linear1)
         ? kNumDispatchWarps * kDedupFifoCap * static_cast<uint32_t>(sizeof(WeaveSm90DedupDeferredEntry))
         : 0u;
-
-    DG_STATIC_ASSERT(!kScatDispActive or (SMEM_DISPATCH_TOTAL_SIZE + SMEM_CD_SIZE >= kScatL2RawBytes),
-                     "Dispatch scatter staging region must fit within pre-A shared memory");
-    constexpr uint32_t SMEM_BEFORE_BARRIER_SIZE =
-        SMEM_DISPATCH_TOTAL_SIZE + SMEM_CD_SIZE +
-        kNumStages * (SMEM_A_SIZE_PER_STAGE + SMEM_B_SIZE_PER_STAGE);
-
-    constexpr uint32_t kCombineInputHiddenBytes = kHidden * kCombineElementBytes;
-    constexpr uint32_t kCombineOutputHiddenBytes = kHidden * sizeof(nv_bfloat16);
-    constexpr uint32_t kCombineNumChunks = layout::get_sm90_moe_combine_num_chunks(
-        kHidden, kNumEpilogueWarps, SMEM_BEFORE_BARRIER_SIZE,
-        kCombineElementBytes, sizeof(nv_bfloat16));
-    constexpr uint32_t kCombineChunkElems = kHidden / kCombineNumChunks;
-    constexpr uint32_t kCombineInputChunkBytes =
-        kCombineInputHiddenBytes / kCombineNumChunks;
-    constexpr uint32_t kCombineOutputChunkBytes =
-        kCombineOutputHiddenBytes / kCombineNumChunks;
-    constexpr uint32_t SMEM_COMBINE_ALIAS_SIZE = MegaMoEPhase::runs_linear2
-        ? kNumEpilogueWarps *
-            (2 * kCombineInputChunkBytes + kCombineOutputChunkBytes) : 0u;
-    DG_STATIC_ASSERT(kHidden % kCombineNumChunks == 0, "Hidden must be divisible by number of combine chunks");
-    DG_STATIC_ASSERT(layout::is_sm90_moe_combine_vectorization_legal(
-                         kHidden, kNumEpilogueWarps, SMEM_BEFORE_BARRIER_SIZE,
-                         kCombineElementBytes, sizeof(nv_bfloat16)),
-                     "Hidden is incompatible with the combine vectorization");
-    DG_STATIC_ASSERT(SMEM_COMBINE_ALIAS_SIZE <= SMEM_BEFORE_BARRIER_SIZE,
-                     "Combine SMEM alias exceeds the pre-barrier scratch region");
-
-    // SMEM pointers
+    using ExpertCacheT = WeaveSm90ExpertCache<kNumExpertsPerRank, kNumRanks, kWeaveSm90CacheRankCountsSmem>;
+    constexpr uint32_t kDynBarrierOffset = kNumDispatchWarps + kNumStages * 2 + kNumEpilogueWarps * 2;
+    constexpr uint32_t kTailBarrierOffset = kDynBarrierOffset + (kWeaveSm90DynSched ? 16u : 0u);
+    constexpr uint32_t kScatBarrierOffset = kTailBarrierOffset + (kTailFuseMax > 0u ? 2u : 0u);
+    const uint32_t sm_idx     = blockIdx.x;
+    const uint32_t thread_idx = threadIdx.x;
+    const uint32_t warp_idx   = cutlass::canonical_warp_idx_sync();
+    const uint32_t lane_idx   = ptx::get_lane_idx();
+    if constexpr (kRoleMode <= 1) {
+        SM90_MOE_PROF_CTA_ENTRY(MegaMoEPhase, sm_idx, thread_idx, num_tokens);
+        // Prefetch the TMA descriptors used by this split phase.
+        if (warp_idx == 0 and cute::elect_one_sync()) {
+            if constexpr (MegaMoEPhase::runs_linear1) {
+                cute::prefetch_tma_descriptor(&tensor_map_l1_acts);
+                cute::prefetch_tma_descriptor(&tensor_map_l1_acts_sf);
+                cute::prefetch_tma_descriptor(&tensor_map_l1_weights);
+                cute::prefetch_tma_descriptor(&tensor_map_l1_output);
+            }
+            if constexpr (MegaMoEPhase::runs_linear2) {
+                cute::prefetch_tma_descriptor(&tensor_map_l2_acts);
+                cute::prefetch_tma_descriptor(&tensor_map_l2_acts_sf);
+                cute::prefetch_tma_descriptor(&tensor_map_l2_weights);
+            }
+        }
+    }
+    const auto workspace = layout::nv_moe::Workspace(
+        sym_buffer.get_base_ptr(), kNumRanks, kNumExperts, kNumMaxTokensPerRank,
+        kNumTopk, kNumMaxPoolTokens, kHidden);
+    auto* const weave_control = workspace.get_weave_policy_control_ptr();
+    const auto input_token_buffer        = layout::Buffer(fp8_token_layout, 1, kNumMaxTokensPerRank, workspace.get_end_ptr());
+    const auto input_sf_buffer           = layout::Buffer(fp8_sf_layout, 1, kNumMaxTokensPerRank, input_token_buffer.get_end_ptr());
+    const auto input_topk_idx_buffer     = layout::Buffer(input_topk_idx_layout, 1, kNumMaxTokensPerRank, input_sf_buffer.get_end_ptr());
+    const auto input_topk_weights_buffer = layout::Buffer(input_topk_weights_layout, 1, kNumMaxTokensPerRank, input_topk_idx_buffer.get_end_ptr());
+    const auto l1_token_buffer        = layout::Buffer(fp8_token_layout, 1, kNumMaxPoolTokens, input_topk_weights_buffer.get_end_ptr());
+    const auto l1_sf_buffer           = layout::Buffer(fp8_sf_layout, 1, kNumPaddedSFPoolTokens, l1_token_buffer.get_end_ptr());
+    const auto l1_topk_weights_buffer = layout::Buffer(l1_topk_weights_layout, 1, kNumMaxPoolTokens, l1_sf_buffer.get_end_ptr());
+    const auto l2_token_buffer = layout::Buffer(fp8_intermediate_token_layout, 1, kNumMaxPoolTokens, l1_topk_weights_buffer.get_end_ptr());
+    const auto l2_sf_buffer    = layout::Buffer(fp8_intermediate_sf_layout, 1, kNumPaddedSFPoolTokens, l2_token_buffer.get_end_ptr());
+    const auto combine_token_buffer = layout::Buffer(
+        combine_token_layout, kNumTopk, kNumMaxTokensPerRank, l2_sf_buffer.get_end_ptr());
+    extern __shared__ __align__(kSharedMemoryAlignment) uint8_t smem_buffer[];
+    const uint32_t weave_epoch_base = kNeedCta0Policy
+        ? *reinterpret_cast<volatile uint32_t*>(&weave_control->published_epoch) : 0u;
+    const auto await_policy_epoch = [&]() -> bool {
+        return weave_sm90_await_policy_epoch<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(lane_idx), decltype(weave_control), decltype(weave_epoch_base)>(lane_idx, weave_control, weave_epoch_base);
+    };
     auto smem_expert_count = reinterpret_cast<uint32_t*>(smem_buffer);
 #if (defined(SM90_MOE_ALIAS_DISPATCH_SMEM) && SM90_MOE_ALIAS_DISPATCH_SMEM) || (defined(SM90_MOE_L2_OMIT_DISPATCH_SMEM) && SM90_MOE_L2_OMIT_DISPATCH_SMEM)
     const auto smem_send_buffers = layout::Buffer(
@@ -710,12 +396,9 @@ struct SM90MegaMoECoreRunner {
         fp8_token_layout, kNumDispatchWarps, 1,
         math::advance_ptr(smem_buffer, SMEM_EXPERT_COUNT_SIZE));
 #endif
-
     auto smem_gemm_base = math::advance_ptr(
         smem_buffer, SMEM_DISPATCH_TOTAL_SIZE);
-
     auto smem_cd_base = smem_gemm_base;
-    // CD output is shared by L1 and L2; reinterpret-cast as needed.
     auto smem_cd_l1 = reinterpret_cast<cutlass::float_e4m3_t*>(smem_cd_base);
     auto smem_cd_l2 = reinterpret_cast<nv_bfloat16*>(smem_cd_base);
     auto smem_cd_swap_l1_fp32 = reinterpret_cast<float*>(smem_cd_base);
@@ -742,14 +425,10 @@ struct SM90MegaMoECoreRunner {
         return reinterpret_cast<float*>(sf_start_ptr + kNumStages * SMEM_SFA_SIZE_PER_STAGE +
             i * kNumL2SFAKGroups * kTailSFAHalfStride * sizeof(float));
     });
-    using ExpertCacheT = WeaveSm90ExpertCache<kNumExpertsPerRank, kNumRanks, kWeaveSm90CacheRankCountsSmem>;
-    DG_STATIC_ASSERT((not kWeaveSm90UseExpertCache) or (sizeof(ExpertCacheT) <= SMEM_EXPERT_CACHE_SIZE),
-                     "SMEM_EXPERT_CACHE_SIZE must cover WeaveSm90ExpertCache");
     auto smem_expert_cache = reinterpret_cast<ExpertCacheT*>(
         sf_start_ptr + kNumStages * SMEM_SFA_SIZE_PER_STAGE + SMEM_TAIL_SFA_SIZE);
     auto smem_dedup_fifo_base = reinterpret_cast<WeaveSm90DedupDeferredEntry*>(
         sf_start_ptr + kNumStages * SMEM_SFA_SIZE_PER_STAGE + SMEM_TAIL_SFA_SIZE + SMEM_EXPERT_CACHE_SIZE);
-    // Barriers live after the activation-SF stages (+ optional expert cache & dedup FIFO).
     auto barrier_start_ptr = reinterpret_cast<Barrier*>(
         sf_start_ptr + kNumStages * SMEM_SFA_SIZE_PER_STAGE + SMEM_TAIL_SFA_SIZE +
         SMEM_EXPERT_CACHE_SIZE + SMEM_DEDUP_FIFO_SIZE);
@@ -757,36 +436,13 @@ struct SM90MegaMoECoreRunner {
     auto full_barriers     = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + kNumDispatchWarps + i; });
     auto empty_barriers    = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + kNumDispatchWarps + kNumStages + i; });
     auto combine_barriers  = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + kNumDispatchWarps + kNumStages * 2 + i; });
-    constexpr uint32_t kDynBarrierOffset = kNumDispatchWarps + kNumStages * 2 + kNumEpilogueWarps * 2;
     auto dyn_ready_barriers = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + kDynBarrierOffset + i; });
     auto dyn_free_barriers  = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + kDynBarrierOffset + 8 + i; });
-    constexpr uint32_t kTailBarrierOffset = kDynBarrierOffset + (kWeaveSm90DynSched ? 16u : 0u);
     auto tail_empty_barriers = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + kTailBarrierOffset + i; });
-    constexpr uint32_t kScatBarrierOffset = kTailBarrierOffset + (kTailFuseMax > 0u ? 2u : 0u);
-    DG_STATIC_ASSERT(!kScatDispActive or ((kScatBarrierOffset + 2u) % 2u == 0u),
-                     "scat_meta_ptr must be 16-byte aligned");
     Barrier* scat_ready_bar = barrier_start_ptr + kScatBarrierOffset;
     Barrier* scat_free_bar  = barrier_start_ptr + kScatBarrierOffset + 1;
     auto* scat_meta_ptr     = reinterpret_cast<uint4*>(barrier_start_ptr + kScatBarrierOffset + 2);
-    // Launchability ceiling: the host picks num_stages against the same budget,
-    // but the dispatch scratch grows with the dispatch warp count (the streaming
-    // Reduce warps are carved out of it), so pin the total here as well.
-    constexpr uint32_t kNumSmemBarriers =
-        kScatBarrierOffset + (kScatDispActive ? 2u : 0u);
-    constexpr uint32_t SMEM_TOTAL_SIZE =
-        SMEM_DISPATCH_TOTAL_SIZE + SMEM_CD_SIZE +
-        kNumStages * (SMEM_A_SIZE_PER_STAGE + SMEM_B_SIZE_PER_STAGE + SMEM_SFA_SIZE_PER_STAGE) +
-        SMEM_TAIL_A_SIZE + SMEM_TAIL_SFA_SIZE +
-        SMEM_EXPERT_CACHE_SIZE + SMEM_DEDUP_FIFO_SIZE +
-        kNumSmemBarriers * static_cast<uint32_t>(sizeof(Barrier)) +
-        (kScatDispActive ? static_cast<uint32_t>(sizeof(uint4)) : 0u);
-    DG_STATIC_ASSERT(SMEM_TOTAL_SIZE <= 232448u,
-                     "SM90 fused MegaMoE shared memory exceeds the 227 KB per-CTA launch cap");
-    // Comm-owned L2 scatter staging: always the CTA-private dispatch scratch at
-    // smem_buffer[0] (disjoint from smem_cd_base on the fused engine).
     auto* smem_scat_l2      = reinterpret_cast<nv_bfloat16*>(smem_buffer);
-
-    // Initialization
     if constexpr (kRoleMode <= 1) {
     if (warp_idx == 0) {
         if constexpr (MegaMoEPhase::runs_linear1) {
@@ -857,8 +513,6 @@ struct SM90MegaMoECoreRunner {
                          :: "l"(workspace.get_weave_entry_count_ptr()) : "memory");
     }
     }
-
-    // Scheduler (cluster=1)
     auto scheduler = sched::SM90MegaMoESchedulerAdapter<
         BLOCK_M, BLOCK_N, BLOCK_K,
         L1_SHAPE_N, L1_SHAPE_K,
@@ -866,8 +520,6 @@ struct SM90MegaMoECoreRunner {
         kNumExpertsPerRank, kNumExpertsPerWave, kNumSMs, kNumRanks,
         MegaMoEPhase::l2_nmajor_schedule,
         MegaMoEPhase::l1_nmajor_schedule>(workspace);
-
-    // Pipeline state shared by TMA loaders and math warpgroups
     uint32_t stage_idx = 0, phase = 0;
     auto advance_pipeline = [&](uint32_t& k_block_idx) {
         ++ k_block_idx;
