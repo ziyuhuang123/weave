@@ -3,5 +3,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .weave_cache/
+*.egg-info/
+build/
+dist/
 *.cubin
 *.so

@@ -1,11 +1,36 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "weave-v1"
+name = "weave-moe"
 version = "1.0.0"
+description = "Four-directory MoE kernels and offline two-stage physical planning"
+readme = "README.md"
 requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+weave-info = "runtime.cli:cmd_info"
+weave-plan = "runtime.cli:cmd_plan"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["probe*", "planner*", "kernels*", "runtime*"]
+namespaces = true
+
+[tool.setuptools.package-data]
+probe = ["profiles/*.json"]
+planner = ["csrc/*.hpp", "csrc/*.cpp"]
+kernels = [
+    "*/include/**/*.cuh",
+    "*/include/**/*.hpp",
+    "*/include/**/*.h",
+    "*/include/**/*.hip",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
