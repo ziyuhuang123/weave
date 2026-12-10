@@ -40,6 +40,137 @@
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 struct SM90MegaMoECoreRunner
     : WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS> {
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::L1_SHAPE_N;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::L1_SHAPE_K;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::L2_SHAPE_N;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::L2_SHAPE_K;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumMMANonEpilogueWarps;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumEpilogueWarps;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumEpilogueWarpgroups;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumExpertsPerRank;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kCombineElementBytes;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kSplitNWarpgroups;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWarpgroupSplitM;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWarpgroupSplitN;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::WG_BLOCK_M;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::WG_BLOCK_N;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::L1_OUT_BLOCK_N;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::WG_L1_OUT_BLOCK_N;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kSwapABActive;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90InterleaveMode;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90KbDepInterleave;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90ScatterRoleDispReq;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kHbmScatQueueReq;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kScatterOwnerComm;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90ScatterRoleDisp;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kScatDispActive;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kHbmScatQueueActive;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kCombineSyncChunkActive;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kSmemStreamCombineActive;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kScatStagingInDispatch;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumReduceWarps;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kReqScatWarps;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kStreamGapReduce;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumScatWarps;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kScatHandoffSyncThreads;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kDispatchActiveSms;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kDirectL2Scatter;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::LOAD_BLOCK_M;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::LOAD_BLOCK_N;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kSwizzleBMode;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kL2ActsSFGranK;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kTMATileK;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumTMATilesPerStage;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kTMATileN;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumTMANTilesPerStage;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kSharedMemoryAlignment;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_EXPERT_COUNT_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_SEND_BUFFER_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_A_SIZE_PER_STAGE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_B_SIZE_PER_STAGE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kL2SFAHalfStride;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumL2SFAKGroups;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_SFA_SIZE_PER_STAGE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90FastSwapL2;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_DISPATCH_BASE_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kL2SmemStrideN;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_CD_L1_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kScatL2RawBytes;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_DISPATCH_TOTAL_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kFullL2SmemStaging;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_CD_L2_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_CD_SWAP_L1_FP32_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_CD_SWAP_L1_FP8_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_CD_SWAP_L1_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_CD_OUTPUT_BASE_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_CD_OUTPUT_WITH_SWAP_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_CD_OUTPUT_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_CD_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90CompactNotify;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90AllIdleCombReq;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90DynSched;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90CacheRankCountsReq;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90CacheRankCountsSmem;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90CacheRankCounts;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90UseExpertCache;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90FastClean;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90Mcast;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kHybridTailEligible;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kTailFuseMax;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90DeferL1Tma;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_TAIL_A_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kTailSFAHalfStride;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_TAIL_SFA_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90DedupDispReq;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90DedupDisp;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90FastPull;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90DMaskMode;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90HeteroD8D4;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kGridFreeNotify;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kHeadEPL;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kAllWarpHead;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNeedCta0Policy;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90RegCombMode;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90RegComb;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90FastComb;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90FastSwapEpi;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90AllIdleCombActive;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kExpertCacheBaseBytes;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumExpertWaves;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kInterleaveDoneCapWords;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kExpertCacheRankBytes;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_EXPERT_CACHE_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kDedupFifoCap;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::SMEM_DEDUP_FIFO_SIZE;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kDynBarrierOffset;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kTailBarrierOffset;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kScatBarrierOffset;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kEpilogueFullBarrierIdx;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kAllWarpCombineBarrierIdx;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumCTAThreads;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kAllCombWarpsPerSM;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kLaunchRegisterGrantUpperBound;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kCompactFrontendWarpgroup;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kSingleFrontendWarpgroup;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90BoostFrontendRegs;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90Boost2Wg4W;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90TailFuse24Regs;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kWeaveSm90TailFuse32Regs;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kDefaultDispatchRegisters;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumDispatchRegisters;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kDefaultNonEpilogueRegisters;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumNonEpilogueRegisters;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kMath112Overflows;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kDefaultEpilogueRegisters;
+    using WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::kNumEpilogueRegisters;
+    using typename WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::Barrier;
+    using typename WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::a_dtype_t;
+    using typename WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::b_dtype_t;
+    using typename WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::ScatterPol;
+    using typename WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::DispatchSmPol;
+    using typename WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::CombineSyncPol;
+    using typename WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::L1WGMMA;
+    using typename WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>::ExpertCacheT;
     template <int kRoleMode>
     __device__ __noinline__ static void
     role3_noinline(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
@@ -50,16 +181,7 @@ struct SM90MegaMoECoreRunner
     run(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900) and (__CUDA_ARCH__ < 1000)) or defined(__CLION_IDE__)
     // Compile-time prologue constants (see stages/core_traits*.cuh).
-    using Barrier = cutlass::arch::ClusterTransactionBarrier;
-    constexpr uint32_t L1_SHAPE_N = kIntermediateHidden * 2;
-    constexpr uint32_t L1_SHAPE_K = kHidden;
-    constexpr uint32_t L2_SHAPE_N = kHidden;
-    constexpr uint32_t L2_SHAPE_K = kIntermediateHidden;
     constexpr uint32_t kNumDispatchWarps = kNumDispatchThreads / 32;
-    constexpr uint32_t kNumMMANonEpilogueWarps = kNumNonEpilogueThreads / 32;
-    constexpr uint32_t kNumEpilogueWarps = kNumEpilogueThreads / 32;
-    constexpr uint32_t kNumEpilogueWarpgroups = kNumEpilogueWarps / 4;
-    constexpr uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks;
     constexpr auto fp8_token_layout              = layout::Data(kHidden);
     constexpr auto fp8_intermediate_token_layout = layout::Data(kIntermediateHidden);
     constexpr auto fp8_sf_layout = layout::Data(kHidden / 32, false);
@@ -67,348 +189,10 @@ struct SM90MegaMoECoreRunner
     constexpr auto input_topk_idx_layout         = layout::Data(kNumTopk * sizeof(int64_t), false);
     constexpr auto input_topk_weights_layout     = layout::Data(kNumTopk * sizeof(float), false);
     constexpr auto l1_topk_weights_layout        = layout::Data(sizeof(float), false);
-    constexpr uint32_t kCombineElementBytes = sizeof(nv_bfloat16);
     constexpr auto combine_token_layout = layout::Data(kHidden * kCombineElementBytes);
-    using a_dtype_t = cutlass::float_e4m3_t;
-    using b_dtype_t = cutlass::float_e4m3_t;
     constexpr auto kWarpgroupLayout = layout::get_sm90_moe_warpgroup_layout(
         BLOCK_M, BLOCK_N, kNumEpilogueWarpgroups);
-    constexpr bool kSplitNWarpgroups = kWarpgroupLayout.split_n;
-    constexpr uint32_t kWarpgroupSplitM = kWarpgroupLayout.split_m;
-    constexpr uint32_t kWarpgroupSplitN = kWarpgroupLayout.split_n_count;
-    constexpr uint32_t WG_BLOCK_M = kWarpgroupLayout.block_m;
-    constexpr uint32_t WG_BLOCK_N = kWarpgroupLayout.block_n;
-    constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;       // post-SwiGLU tile N
-    constexpr uint32_t WG_L1_OUT_BLOCK_N = WG_BLOCK_N / 2; // post-SwiGLU per-WG N
-    constexpr bool kSwapABActive =
-        kFP8SwapAB and kSplitNWarpgroups and (BLOCK_M == 64 or BLOCK_M == 32 or BLOCK_M == 16) and
-        WG_BLOCK_N == 64 and
-        (kNumEpilogueWarpgroups == 2 or kNumEpilogueWarpgroups == 4);
-#if defined(SM90_MOE_INTERLEAVE_L1_L2) && (SM90_MOE_INTERLEAVE_L1_L2 > 0)
-    constexpr int kWeaveSm90InterleaveMode = SM90_MOE_INTERLEAVE_L1_L2;
-#elif WEAVE_L2_KBLOCK_DEP
-    // Mode 5 is the 64-bit XOR L2KBlockDependency schedule with a tight
-    // 1 L2 <-> 1 L1 alternating wave order.
-    constexpr int kWeaveSm90InterleaveMode = 5;
-#else
-    constexpr int kWeaveSm90InterleaveMode = 0;
-#endif
-    constexpr bool kWeaveSm90KbDepInterleave =
-        (kWeaveSm90InterleaveMode == 5 or kWeaveSm90InterleaveMode == 6 or kWeaveSm90InterleaveMode == 7);
-#if defined(SM90_MOE_SCATTER_ROLE_DISP) && SM90_MOE_SCATTER_ROLE_DISP
-    constexpr bool kWeaveSm90ScatterRoleDispReq = true;
-#else
-    constexpr bool kWeaveSm90ScatterRoleDispReq = false;
-#endif
-    using ScatterPol = Sm90ScatterPolicy<
-        static_cast<uint32_t>(WEAVE_SCATTER_OWNER),
-        static_cast<uint32_t>(WEAVE_SCATTER_STAGING),
-        kWeaveSm90ScatterRoleDispReq,
-        (WEAVE_HBM_SCATTER_QUEUE != 0),
-        (WEAVE_LOCAL_SCATTER_DEDUP != 0),
-        static_cast<uint32_t>(WEAVE_SCATTER_ACTIVE_SMS),
-        MegaMoEPhase::runs_linear2,
-        MegaMoEPhase::is_fused>;
-    using DispatchSmPol = Sm90PartialSmPolicy<
-        static_cast<uint32_t>(WEAVE_DISPATCH_ACTIVE_SMS), kNumSMs>;
-    using CombineSyncPol = Sm90CombineSyncPolicy<
-        static_cast<uint32_t>(WEAVE_COMBINE_SYNC_CHUNK),
-        ScatterPol::kHbmQueueActive,
-        MegaMoEPhase::is_fused>;
-    constexpr bool kHbmScatQueueReq = ScatterPol::kHbmRequested;
-    constexpr bool kScatterOwnerComm = ScatterPol::kCommOwned;
-    constexpr bool kWeaveSm90ScatterRoleDisp = ScatterPol::kCommOwned;
-    constexpr bool kScatDispActive = ScatterPol::kScatDispActive;
-    constexpr bool kHbmScatQueueActive = ScatterPol::kHbmQueueActive;
-    constexpr bool kCombineSyncChunkActive = CombineSyncPol::kActive;
-    constexpr bool kSmemStreamCombineActive =
-        MegaMoEPhase::is_fused and kScatDispActive and (not kHbmScatQueueActive) and
-        (not kCombineSyncChunkActive);
-    constexpr bool kScatStagingInDispatch =
-        MegaMoEPhase::is_fused and kScatDispActive and (not kHbmScatQueueActive);
-    constexpr uint32_t kNumReduceWarps =
-        (MegaMoEPhase::is_fused and
-         ((kCombineSyncChunkActive and kHbmScatQueueActive) or kSmemStreamCombineActive))
-            ? static_cast<uint32_t>(WEAVE_REDUCE_WARPS) : 0u;
-    constexpr uint32_t kReqScatWarps =
-        (WEAVE_SCATTER_WARPS == 0u or WEAVE_SCATTER_WARPS > kNumDispatchWarps)
-            ? kNumDispatchWarps : static_cast<uint32_t>(WEAVE_SCATTER_WARPS);
-    constexpr bool kStreamGapReduce =
-        kSmemStreamCombineActive and (kReqScatWarps == kNumDispatchWarps) and (kNumReduceWarps > 0u);
-    constexpr uint32_t kNumScatWarps = kStreamGapReduce ? kReqScatWarps :
-        ((kReqScatWarps + kNumReduceWarps > kNumDispatchWarps) ? (kNumDispatchWarps - kNumReduceWarps) : kReqScatWarps);
-    constexpr uint32_t kScatHandoffSyncThreads = (kSmemStreamCombineActive and not kStreamGapReduce)
-        ? (kNumDispatchWarps - kNumReduceWarps) * 32u + kNumEpilogueThreads
-        : kNumDispatchThreads + kNumEpilogueThreads;
-    constexpr uint32_t kDispatchActiveSms = DispatchSmPol::kActiveSms;
-    constexpr bool kDirectL2Scatter =
-        (!kSwapABActive) && (!kScatterOwnerComm) && MegaMoEPhase::direct_l2_scatter && WG_BLOCK_N == 128;
-    using L1WGMMA = typename mma::sm90::FP8MMASelector<WG_BLOCK_N>::type;
-    constexpr uint32_t LOAD_BLOCK_M    = BLOCK_M;
-    constexpr uint32_t LOAD_BLOCK_N    = BLOCK_N;
-    constexpr uint32_t kSwizzleBMode   = 128;
-    constexpr uint32_t kL2ActsSFGranK  = 64;           // L2 acts SF (per-64 K, SM90 only)
-    constexpr uint32_t kTMATileK       = 128;
-    constexpr uint32_t kNumTMATilesPerStage = BLOCK_K / kTMATileK;
-    constexpr uint32_t kTMATileN = BLOCK_N > 256 ? 256 : BLOCK_N;
-    constexpr uint32_t kNumTMANTilesPerStage = BLOCK_N / kTMATileN;
-    constexpr uint32_t kSharedMemoryAlignment = 1024;
-    constexpr uint32_t SMEM_EXPERT_COUNT_SIZE =
-        math::constexpr_align<uint32_t>(kNumExperts * sizeof(uint32_t), kSharedMemoryAlignment);
-    constexpr uint32_t SMEM_SEND_BUFFER_SIZE =
-        math::constexpr_align(fp8_token_layout.get_num_bytes() * kNumDispatchWarps, kSharedMemoryAlignment);
-    constexpr uint32_t SMEM_A_SIZE_PER_STAGE = LOAD_BLOCK_M * BLOCK_K * sizeof(a_dtype_t);
-    constexpr uint32_t SMEM_B_SIZE_PER_STAGE = LOAD_BLOCK_N * BLOCK_K * sizeof(b_dtype_t);
-    constexpr uint32_t kL2SFAHalfStride =
-        math::constexpr_align<uint32_t>(BLOCK_M * sizeof(float), 128u) / sizeof(float);
-    constexpr uint32_t kNumL2SFAKGroups = BLOCK_K / kL2ActsSFGranK;
-    constexpr uint32_t SMEM_SFA_SIZE_PER_STAGE =
-        kNumL2SFAKGroups * kL2SFAHalfStride * sizeof(float);
-#if defined(SM90_MOE_FAST_SWAP_L2) && SM90_MOE_FAST_SWAP_L2
-    constexpr bool kWeaveSm90FastSwapL2 = true;
-#else
-    constexpr bool kWeaveSm90FastSwapL2 = false;
-#endif
-#if defined(SM90_MOE_L2_OMIT_DISPATCH_SMEM) && SM90_MOE_L2_OMIT_DISPATCH_SMEM
-    constexpr uint32_t SMEM_DISPATCH_BASE_SIZE =
-        MegaMoEPhase::runs_linear1
-            ? (SMEM_EXPERT_COUNT_SIZE > SMEM_SEND_BUFFER_SIZE ? SMEM_EXPERT_COUNT_SIZE : SMEM_SEND_BUFFER_SIZE)
-            : 0u;
-#elif defined(SM90_MOE_ALIAS_DISPATCH_SMEM) && SM90_MOE_ALIAS_DISPATCH_SMEM
-    constexpr uint32_t SMEM_DISPATCH_BASE_SIZE =
-        SMEM_EXPERT_COUNT_SIZE > SMEM_SEND_BUFFER_SIZE ? SMEM_EXPERT_COUNT_SIZE : SMEM_SEND_BUFFER_SIZE;
-#else
-    constexpr uint32_t SMEM_DISPATCH_BASE_SIZE =
-        SMEM_EXPERT_COUNT_SIZE + SMEM_SEND_BUFFER_SIZE;
-#endif
-    constexpr uint32_t kL2SmemStrideN =
-        (kWeaveSm90FastSwapL2 and kSwapABActive and not kWeaveSm90ScatterRoleDisp) ? (WG_BLOCK_N + 8u) : WG_BLOCK_N;
-    constexpr uint32_t SMEM_CD_L1_SIZE = MegaMoEPhase::runs_linear1 ?
-        kNumEpilogueWarpgroups * WG_BLOCK_M * WG_L1_OUT_BLOCK_N * sizeof(cutlass::float_e4m3_t) : 0u;
-    constexpr uint32_t kScatL2RawBytes =
-        kNumEpilogueWarpgroups * WG_BLOCK_M * kL2SmemStrideN * kCombineElementBytes;
-    constexpr uint32_t SMEM_DISPATCH_TOTAL_SIZE = kScatStagingInDispatch
-        ? cute::max(SMEM_DISPATCH_BASE_SIZE,
-                    math::constexpr_align<uint32_t>(kScatL2RawBytes, kSharedMemoryAlignment))
-        : SMEM_DISPATCH_BASE_SIZE;
-    constexpr bool kFullL2SmemStaging =
-        (not kWeaveSm90ScatterRoleDisp) or (kHbmScatQueueReq and MegaMoEPhase::is_fused);
-    constexpr uint32_t SMEM_CD_L2_SIZE = (!MegaMoEPhase::runs_linear2 || kDirectL2Scatter) ? 0u :
-        (kFullL2SmemStaging
-            ? kScatL2RawBytes
-            : (kScatL2RawBytes > SMEM_DISPATCH_TOTAL_SIZE ? (kScatL2RawBytes - SMEM_DISPATCH_TOTAL_SIZE) : 0u));
-    constexpr uint32_t SMEM_CD_SWAP_L1_FP32_SIZE =
-        kSwapABActive ? BLOCK_M * L1_OUT_BLOCK_N * sizeof(float) : 0u;
-    constexpr uint32_t SMEM_CD_SWAP_L1_FP8_SIZE =
-        kSwapABActive ? BLOCK_M * L1_OUT_BLOCK_N * sizeof(cutlass::float_e4m3_t) : 0u;
-    constexpr uint32_t SMEM_CD_SWAP_L1_SIZE =
-        kSwapABActive ? (SMEM_CD_SWAP_L1_FP32_SIZE + SMEM_CD_SWAP_L1_FP8_SIZE) : 0u;
-    constexpr uint32_t SMEM_CD_OUTPUT_BASE_SIZE =
-        SMEM_CD_L1_SIZE > SMEM_CD_L2_SIZE ? SMEM_CD_L1_SIZE : SMEM_CD_L2_SIZE;
-    constexpr uint32_t SMEM_CD_OUTPUT_WITH_SWAP_SIZE =
-        SMEM_CD_OUTPUT_BASE_SIZE > SMEM_CD_SWAP_L1_SIZE ?
-            SMEM_CD_OUTPUT_BASE_SIZE : SMEM_CD_SWAP_L1_SIZE;
-    constexpr uint32_t SMEM_CD_OUTPUT_SIZE = math::constexpr_align(
-        SMEM_CD_OUTPUT_WITH_SWAP_SIZE, kSharedMemoryAlignment);
-    constexpr uint32_t SMEM_CD_SIZE = SMEM_CD_OUTPUT_SIZE;
-#if defined(SM90_MOE_COMPACT_NOTIFY) && SM90_MOE_COMPACT_NOTIFY
-    constexpr bool kWeaveSm90CompactNotify = true;
-#else
-    constexpr bool kWeaveSm90CompactNotify = false;
-#endif
-#if defined(SM90_MOE_ALL_IDLE_COMB) && SM90_MOE_ALL_IDLE_COMB
-    constexpr bool kWeaveSm90AllIdleCombReq = true;
-#else
-    constexpr bool kWeaveSm90AllIdleCombReq = false;
-#endif
-#if (defined(SM90_MOE_DYN_SCHED) && SM90_MOE_DYN_SCHED) || (defined(SM90_MOE_INTERLEAVE_L1_L2) && (SM90_MOE_INTERLEAVE_L1_L2 > 0)) || (defined(SM90_MOE_HOT_COLD_L1) && (SM90_MOE_HOT_COLD_L1 > 0))
-    constexpr bool kWeaveSm90DynSched = true;
-#else
-    constexpr bool kWeaveSm90DynSched = false;
-#endif
-#if defined(SM90_MOE_CACHE_RANK_COUNTS) && SM90_MOE_CACHE_RANK_COUNTS
-    constexpr bool kWeaveSm90CacheRankCountsReq = true;
-#else
-    constexpr bool kWeaveSm90CacheRankCountsReq = false;
-#endif
-    constexpr bool kWeaveSm90CacheRankCountsSmem =
-        kWeaveSm90CacheRankCountsReq and MegaMoEPhase::runs_linear1;
-    constexpr bool kWeaveSm90CacheRankCounts =
-        kWeaveSm90CacheRankCountsSmem and (kNumMaxTokensPerRank <= 65535u);
-    constexpr bool kWeaveSm90UseExpertCache =
-        kWeaveSm90CompactNotify or kWeaveSm90DynSched or kWeaveSm90CacheRankCountsSmem;
-#if defined(SM90_MOE_FAST_CLEAN) && SM90_MOE_FAST_CLEAN
-    constexpr bool kWeaveSm90FastClean = true;
-#else
-    constexpr bool kWeaveSm90FastClean = false;
-#endif
-#if defined(SM90_MOE_MCAST) && (SM90_MOE_MCAST == 2)
-    constexpr uint32_t kWeaveSm90Mcast =
-        (MegaMoEPhase::is_fused and kWeaveSm90DynSched and (kNumSMs % 2u == 0u) and
-         ((L1_SHAPE_N / BLOCK_N) % 2u == 0u) and ((L2_SHAPE_N / BLOCK_N) % 2u == 0u)) ? 2u : 1u;
-#else
-    constexpr uint32_t kWeaveSm90Mcast = 1u;
-#endif
-    constexpr bool kHybridTailEligible =
-        (not kSwapABActive) and (BLOCK_M == 64u) and (BLOCK_K == 128u) and
-        (WG_BLOCK_M == 64u) and (WG_BLOCK_N == 128u) and kSplitNWarpgroups;
-#if defined(SM90_MOE_TAIL_FUSE_MAX) && (SM90_MOE_TAIL_FUSE_MAX > 0)
-    constexpr uint32_t kTailFuseMax =
-        (kHybridTailEligible and kWeaveSm90UseExpertCache and (kWeaveSm90Mcast == 1u))
-            ? static_cast<uint32_t>(SM90_MOE_TAIL_FUSE_MAX) : 0u;
-#else
-    constexpr uint32_t kTailFuseMax = 0u;
-#endif
-#if defined(SM90_MOE_DEFER_L1_TMA) && SM90_MOE_DEFER_L1_TMA
-    constexpr bool kWeaveSm90DeferL1Tma =
-        (not MegaMoEPhase::is_fused) and MegaMoEPhase::runs_linear1 and kSplitNWarpgroups and not kSwapABActive;
-#else
-    constexpr bool kWeaveSm90DeferL1Tma = false;
-#endif
-    constexpr uint32_t SMEM_TAIL_A_SIZE =
-        (kTailFuseMax > 0u) ? (2u * SMEM_A_SIZE_PER_STAGE) : 0u;
-    constexpr uint32_t kTailSFAHalfStride = kL2SFAHalfStride;
-    constexpr uint32_t SMEM_TAIL_SFA_SIZE =
-        (kTailFuseMax > 0u) ? (2u * SMEM_SFA_SIZE_PER_STAGE) : 0u;
-#if defined(SM90_MOE_DEDUP_DISP) && SM90_MOE_DEDUP_DISP
-    constexpr bool kWeaveSm90DedupDispReq = true;
-#else
-    constexpr bool kWeaveSm90DedupDispReq = false;
-#endif
-    constexpr bool kWeaveSm90DedupDisp =
-        kWeaveSm90DedupDispReq and ((3u * (kNumMaxPoolTokens / 8u)) >= kNumRanks * kNumMaxTokensPerRank);
-#if (defined(SM90_MOE_FAST_PULL) && SM90_MOE_FAST_PULL) || (defined(SM90_MOE_DEDUP_DISP) && SM90_MOE_DEDUP_DISP)
-    constexpr bool kWeaveSm90FastPull = (kNumRanks >= 2u);
-#else
-    constexpr bool kWeaveSm90FastPull = false;
-#endif
-#if defined(SM90_MOE_D_MASK_MODE) && SM90_MOE_D_MASK_MODE
-    constexpr int kWeaveSm90DMaskMode = SM90_MOE_D_MASK_MODE;
-#else
-    constexpr int kWeaveSm90DMaskMode = 0;
-#endif
-    constexpr bool kWeaveSm90HeteroD8D4 =
-        (kWeaveSm90DMaskMode > 0) and
-        (kNumDispatchWarps == 2u or kNumDispatchWarps == 6u or kNumDispatchWarps == 8u) and
-        MegaMoEPhase::runs_linear1;
-    constexpr bool kGridFreeNotify =
-        MegaMoEPhase::is_fused and kWeaveSm90CompactNotify and kWeaveSm90UseExpertCache and
-        (not kWeaveSm90HeteroD8D4) and (not kCombineSyncChunkActive);
-    constexpr uint32_t kHeadEPL = (kNumExpertsPerRank + 31u) / 32u;
-    constexpr bool kAllWarpHead =
-        MegaMoEPhase::is_fused and MegaMoEPhase::runs_linear1 and kWeaveSm90UseExpertCache and
-        (kNumNonEpilogueThreads == 64u) and (kNumEpilogueThreads % 128u == 0u) and kWeaveSm90FastPull and kWeaveSm90CacheRankCounts and
-        (not kWeaveSm90HeteroD8D4) and (WEAVE_SM0_STREAM_SCHED == 0) and
-        (kDispatchActiveSms > 0u and kDispatchActiveSms <= kNumSMs) and
-        (WEAVE_HEAD_PULL_CHUNK == 0) and (kHeadEPL <= 8u) and (kNumRanks <= 32u) and
-        (kHidden % (32u * 16u) == 0u) and (kHidden / 128u) % 4u == 0u and (kHidden / 128u) / 4u <= 32u;
-    constexpr bool kNeedCta0Policy =
-        (not kAllWarpHead) or (kNumReduceWarps > 0u and not kSmemStreamCombineActive) or kCombineSyncChunkActive;
-#if defined(SM90_MOE_REG_COMB) && SM90_MOE_REG_COMB
-    constexpr int kWeaveSm90RegCombMode = SM90_MOE_REG_COMB;
-#else
-    constexpr int kWeaveSm90RegCombMode = 0;
-#endif
-    constexpr bool kWeaveSm90RegComb = kWeaveSm90RegCombMode > 0;
-#if (defined(SM90_MOE_FAST_COMB) && SM90_MOE_FAST_COMB) || (defined(SM90_MOE_REG_COMB) && SM90_MOE_REG_COMB)
-    constexpr bool kWeaveSm90FastComb = true;
-#else
-    constexpr bool kWeaveSm90FastComb = false;
-#endif
-#if defined(SM90_MOE_FAST_SWAP_EPI) && SM90_MOE_FAST_SWAP_EPI
-    constexpr bool kWeaveSm90FastSwapEpi = true;
-#else
-    constexpr bool kWeaveSm90FastSwapEpi = false;
-#endif
-    constexpr bool kWeaveSm90AllIdleCombActive =
-        kWeaveSm90AllIdleCombReq and MegaMoEPhase::is_fused and kWeaveSm90FastComb and kWeaveSm90RegComb and
-        (not kCombineSyncChunkActive) and (not kSmemStreamCombineActive) and
-        (not kHbmScatQueueActive) and ((kHidden % 512u) == 0u);
-    constexpr uint32_t kExpertCacheBaseBytes =
-        (7u * kNumExpertsPerRank + 19u) * static_cast<uint32_t>(sizeof(uint32_t));
-    constexpr uint32_t kNumExpertWaves =
-        math::constexpr_ceil_div(kNumExpertsPerRank, kNumExpertsPerWave);
-    constexpr uint32_t kInterleaveDoneCapWords =
-        (kWeaveSm90InterleaveMode == 3 or (kWeaveSm90KbDepInterleave and (2u * L1_OUT_BLOCK_N == BLOCK_K)))
-            ? (kNumMaxPoolTokens / BLOCK_M)
-            : (kWeaveSm90KbDepInterleave ? 0u : (kNumExpertsPerRank + kNumExpertWaves));
-    constexpr uint32_t kExpertCacheRankBytes = kWeaveSm90CacheRankCountsSmem
-        ? (kNumExpertsPerRank * kNumRanks * static_cast<uint32_t>(sizeof(uint16_t)))
-        : 0u;
-    constexpr uint32_t SMEM_EXPERT_CACHE_SIZE = kWeaveSm90UseExpertCache
-        ? math::constexpr_align<uint32_t>(kExpertCacheBaseBytes + kExpertCacheRankBytes, 128u)
-        : 0u;
-    constexpr uint32_t kDedupFifoCap = 16u;
-    constexpr uint32_t SMEM_DEDUP_FIFO_SIZE = (kWeaveSm90DedupDispReq and MegaMoEPhase::runs_linear1)
-        ? kNumDispatchWarps * kDedupFifoCap * static_cast<uint32_t>(sizeof(WeaveSm90DedupDeferredEntry))
-        : 0u;
-    using ExpertCacheT = WeaveSm90ExpertCache<kNumExpertsPerRank, kNumRanks, kWeaveSm90CacheRankCountsSmem>;
-    constexpr uint32_t kDynBarrierOffset = kNumDispatchWarps + kNumStages * 2 + kNumEpilogueWarps * 2;
-    constexpr uint32_t kTailBarrierOffset = kDynBarrierOffset + (kWeaveSm90DynSched ? 16u : 0u);
-    constexpr uint32_t kScatBarrierOffset = kTailBarrierOffset + (kTailFuseMax > 0u ? 2u : 0u);
     constexpr uint32_t kDispatchWithEpilogueBarrierIdx  = 1;
-    constexpr uint32_t kEpilogueFullBarrierIdx          = 2;
-    constexpr uint32_t kAllWarpCombineBarrierIdx        = 8;
-    constexpr uint32_t kNumCTAThreads =
-        kNumDispatchThreads + kNumNonEpilogueThreads + kNumEpilogueThreads;
-    constexpr uint32_t kAllCombWarpsPerSM = kNumCTAThreads / 32u;
-    constexpr uint32_t kLaunchRegisterGrantUpperBound =
-        (65536u / kNumCTAThreads / 8u) * 8u * kNumCTAThreads;
-    constexpr bool kCompactFrontendWarpgroup = (kNumMMANonEpilogueWarps == 2);
-    constexpr bool kSingleFrontendWarpgroup =
-        (kNumDispatchThreads == 64 and kNumNonEpilogueThreads == 64);
-    constexpr bool kWeaveSm90BoostFrontendRegs =
-        kWeaveSm90UseExpertCache or kWeaveSm90FastPull or kWeaveSm90DedupDisp or
-        kWeaveSm90FastSwapEpi or kWeaveSm90FastSwapL2 or kWeaveSm90FastClean or kWeaveSm90RegComb;
-    constexpr bool kWeaveSm90Boost2Wg4W =
-        (kNumEpilogueThreads == 256u) and (kNumDispatchWarps == 4u) and
-        (kNumNonEpilogueThreads == 128u) and kWeaveSm90BoostFrontendRegs;
-    constexpr bool kWeaveSm90TailFuse24Regs = kWeaveSm90Boost2Wg4W and (kTailFuseMax > 0u) and (kTailFuseMax <= 24u);
-    constexpr bool kWeaveSm90TailFuse32Regs = kWeaveSm90Boost2Wg4W and (kTailFuseMax > 24u);
-    constexpr uint32_t kDefaultDispatchRegisters =
-        kNumEpilogueThreads == 512
-            ? (kNumCTAThreads > 640u ? 24u : 32u)
-            : ((kNumDispatchThreads == 192)
-                   ? 56u
-                   : ((kNumDispatchWarps >= 8u)
-                          ? (kWeaveSm90DedupDispReq ? 56u : 48u)
-                          : ((kWeaveSm90BoostFrontendRegs and kSingleFrontendWarpgroup) ? 72u :
-                             (kWeaveSm90TailFuse32Regs ? 40u :
-                              (kWeaveSm90TailFuse24Regs ? 56u :
-                               (kWeaveSm90Boost2Wg4W ? 64u :
-                                (kWeaveSm90BoostFrontendRegs ? 56u : 48u)))))));
-#if defined(SM90_MOE_FRONT_REGS) && (SM90_MOE_FRONT_REGS > 0)
-    constexpr uint32_t kNumDispatchRegisters = static_cast<uint32_t>(SM90_MOE_FRONT_REGS);
-#else
-    constexpr uint32_t kNumDispatchRegisters = kDefaultDispatchRegisters;
-#endif
-    constexpr uint32_t kDefaultNonEpilogueRegisters = kCompactFrontendWarpgroup
-        ? kNumDispatchRegisters
-        : (kNumEpilogueThreads == 512 ? 24u :
-           ((kNumDispatchWarps >= 8u) ? 32u :
-            ((kWeaveSm90TailFuse24Regs or kWeaveSm90TailFuse32Regs) ? 40u :
-             (kWeaveSm90BoostFrontendRegs ? 32u : 40u))));
-#if defined(SM90_MOE_NON_EPI_REGS) && (SM90_MOE_NON_EPI_REGS > 0)
-    constexpr uint32_t kNumNonEpilogueRegisters = kCompactFrontendWarpgroup
-        ? kNumDispatchRegisters
-        : static_cast<uint32_t>(SM90_MOE_NON_EPI_REGS);
-#else
-    constexpr uint32_t kNumNonEpilogueRegisters = kDefaultNonEpilogueRegisters;
-#endif
-    constexpr bool kMath112Overflows =
-        kNumDispatchRegisters * kNumDispatchThreads + kNumNonEpilogueRegisters * kNumNonEpilogueThreads +
-        112u * kNumEpilogueThreads > kLaunchRegisterGrantUpperBound;
-    constexpr uint32_t kDefaultEpilogueRegisters =
-        kNumEpilogueThreads == 512
-            ? ((kNumCTAThreads > 640u or kMath112Overflows) ? 104u : 112u)
-            : ((kNumDispatchThreads == 192) ? 192u :
-               ((kNumDispatchWarps >= 8u) ? (kWeaveSm90DedupDispReq ? 168u : 176u) :
-                (kWeaveSm90TailFuse32Regs ? 216u : 208u)));
-#if defined(SM90_MOE_MATH_REGS) && (SM90_MOE_MATH_REGS > 0)
-    constexpr uint32_t kNumEpilogueRegisters = static_cast<uint32_t>(SM90_MOE_MATH_REGS);
-#else
-    constexpr uint32_t kNumEpilogueRegisters = kDefaultEpilogueRegisters;
-#endif
     constexpr uint32_t kPreGemmSyncThreads    = kWeaveSm90UseExpertCache
         ? (kNumDispatchThreads + 64u + kNumEpilogueThreads)
         : (kNumDispatchThreads + kNumEpilogueThreads);
