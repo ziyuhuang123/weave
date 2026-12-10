@@ -37,6 +37,7 @@
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/core_traits_base.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/core_traits.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/core_traits_ext.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/smem_barrier_init.cuh>
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 struct SM90MegaMoECoreRunner
     : WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS> {
@@ -295,74 +296,7 @@ struct SM90MegaMoECoreRunner
     auto* scat_meta_ptr     = reinterpret_cast<uint4*>(barrier_start_ptr + kScatBarrierOffset + 2);
     auto* smem_scat_l2      = reinterpret_cast<nv_bfloat16*>(smem_buffer);
     if constexpr (kRoleMode <= 1) {
-    if (warp_idx == 0) {
-        if constexpr (MegaMoEPhase::runs_linear1) {
-            // Clean expert-count shared memory
-            #pragma unroll
-            for (uint32_t i = lane_idx; i < kNumExperts; i += 32)
-                ptx::st_shared(smem_expert_count + i, 0u);
-        }
-    } else if (warp_idx == 1) {
-        // Init dispatch m-barriers
-        #pragma unroll
-        for (uint32_t i = lane_idx; i < kNumDispatchWarps; i += 32)
-            dispatch_barriers[i]->init(1);
-        cutlass::arch::fence_barrier_init();
-    } else if (warp_idx == 2) {
-        // Init GEMM full/empty barriers and combine barriers
-        if (cute::elect_one_sync()) {
-            #pragma unroll
-            for (uint32_t i = 0; i < kNumStages; ++ i) {
-                // Producer arrivals: A(+SFA) + B.
-                full_barriers[i]->init(2);
-                empty_barriers[i]->init(kWeaveSm90Mcast * kNumEpilogueWarps);
-            }
-            if constexpr (MegaMoEPhase::runs_linear2) {
-                #pragma unroll
-                for (uint32_t i = 0; i < kNumEpilogueWarps * 2; ++ i)
-                    combine_barriers[i]->init(1);
-            }
-            if constexpr (kWeaveSm90DynSched) {
-                #pragma unroll
-                for (uint32_t i = 0; i < 8; ++ i) {
-                    dyn_ready_barriers[i]->init(1);
-                    dyn_free_barriers[i]->init(
-                        kWeaveSm90Mcast == 2u ? (3u + 2u * kNumEpilogueWarps) : (1u + kNumEpilogueWarps));
-                }
-            }
-            if constexpr (kTailFuseMax > 0u) {
-                tail_empty_barriers[0]->init(kNumEpilogueWarps);
-                tail_empty_barriers[1]->init(kNumEpilogueWarps);
-            }
-            if constexpr (kScatDispActive) {
-                scat_ready_bar->init(kNumEpilogueWarps);
-                scat_free_bar->init(kNumScatWarps);
-                // The streaming Reduce warps read the terminate flag without
-                // joining the scatter barrier, so it must start defined.
-                if constexpr (kSmemStreamCombineActive) {
-                    ptx::st_shared(scat_meta_ptr, 0u, 0u, 0u, 0u);
-                }
-            }
-        }
-        cutlass::arch::fence_barrier_init();
-    }
-    if constexpr (kWeaveSm90Mcast == 2u) {
-        comm::cluster_sync_with_relaxed_arrive();
-    } else {
-        __syncthreads();
-    }
-    SM90_MOE_PROF_AFTER_CTA_INIT(MegaMoEPhase, sm_idx, thread_idx);
-    if constexpr (kNeedCta0Policy and kGridFreeNotify) {
-        // Policy-epoch entry handshake (replaces the ordering the removed Notify
-        // grid_sync used to give): every thread of this CTA has read
-        // weave_epoch_base before the CTA barrier above, so one release
-        // increment per CTA tells CTA 0 that this SM can no longer observe this
-        // launch's publish as its base.  CTA 0 waits for kNumSMs increments
-        // before publishing (sole consumer, single counter, no grid barrier).
-        if (threadIdx.x == 0u)
-            asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                         :: "l"(workspace.get_weave_entry_count_ptr()) : "memory");
-    }
+    weave_sm90_smem_barrier_init<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kRoleMode, decltype(combine_barriers), decltype(dispatch_barriers), decltype(dyn_free_barriers), decltype(dyn_ready_barriers), decltype(empty_barriers), decltype(full_barriers), decltype(lane_idx), decltype(scat_free_bar), decltype(scat_meta_ptr), decltype(scat_ready_bar), decltype(sm_idx), decltype(smem_expert_count), decltype(tail_empty_barriers), decltype(thread_idx), decltype(warp_idx), decltype(workspace)>(combine_barriers, dispatch_barriers, dyn_free_barriers, dyn_ready_barriers, empty_barriers, full_barriers, lane_idx, scat_free_bar, scat_meta_ptr, scat_ready_bar, sm_idx, smem_expert_count, tail_empty_barriers, thread_idx, warp_idx, workspace);
     }
     auto scheduler = sched::SM90MegaMoESchedulerAdapter<
         BLOCK_M, BLOCK_N, BLOCK_K,
