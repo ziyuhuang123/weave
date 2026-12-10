@@ -30,7 +30,7 @@ ci-gpu-results (orphan branch): results/<sha>/<layer>-sm103.json + README.md
 | --- | --- | --- | --- |
 | `l2 sm103` | 1 | `pytest -m gpu1 tests/gpu`, then `tests/gpu/run_l2_sm103_onecard.py` if present | `no_real_test` |
 | `l3 sm103` | 2 | two-rank NCCL all-reduce smoke, `-m gpu1` smoke, then `tests/gpu/run_l3_sm103_ep2_abba.py` if present | `no_real_test` |
-| `l2 sm90`, `l2 gfx942` | 0 | compile-only (`backends/<platform>/launcher.py`) | `compile_only` |
+| `l2 sm90`, `l2 gfx942` | 0 | compile-only (`runtime/sm90.py`, `runtime/gfx942.py`) | `compile_only` |
 
 A V0 comparison runner is a script that accepts `--out <path>` and writes
 `cos`, `max_abs_err`, `v1_us`, `v0_us`, `ratio` (and optionally `gpu_ids`).
@@ -84,8 +84,8 @@ variable is unset, commit statuses are skipped.
 
 ## Tests
 
-`python3 -m pytest tests/test_gpu_bridge.py -q` drives the bridge against a fake
-mailbox CLI and a local bare origin. It covers new-sha detection, dedupe, result
-parsing, red-line card policy, the 30 KB command budget, retry, push, and the rule
-that `no_real_test` / `no_gpu_available` can never be published as a pass. The
-tests use no GPU and no network.
+`python3 -m pytest tests/test_gpu_bridge.py -q` exercises the bridge's pure helpers
+(packing, result parsing, fail-closed normalisation, script red line, state) and the
+gate's refusal paths. It covers the allow-listed cards, the 30 KB command budget, and
+the rule that `no_real_test` / `no_gpu_available` can never be published as a pass.
+The tests use no GPU, no network and no sleeps.

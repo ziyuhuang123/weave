@@ -148,7 +148,10 @@ run_smoke() {  # gpu1 tests on the leased cards
   parse_junit_counts "$TMP/smoke.xml"
   R_SMOKE_TESTS=$PASSED R_SMOKE_FAILED=$FAILED R_SMOKE_SKIPPED=$SKIPPED
   log "smoke rc=$rc tests=$PASSED failed=$FAILED skipped=$SKIPPED"
-  if [ "$rc" -ne 0 ] || [ "$FAILED" -ne 0 ] || [ "$PASSED" -eq 0 ]; then
+  if [ "$rc" -eq 5 ] || { [ "$PASSED" -eq 0 ] && [ "$FAILED" -eq 0 ]; }; then
+    # An empty gpu1 selection is not a failure: the real runner below is the gate.
+    R_SMOKE_STATUS=skipped
+  elif [ "$rc" -ne 0 ] || [ "$FAILED" -ne 0 ]; then
     R_SMOKE_STATUS=fail
   elif [ $((PASSED - SKIPPED)) -gt 0 ]; then
     R_SMOKE_STATUS=pass
@@ -239,16 +242,19 @@ PY
 
 compile_only() {  # reserved platforms: build only, never launch
   case "$PLATFORM" in
-    sm90) R_COMPILE_ENTRY=backends.sm90.launcher:Sm90Launcher ;;
-    gfx942) R_COMPILE_ENTRY=backends.gfx942.launcher:Gfx942Launcher ;;
+    sm90) R_COMPILE_ENTRY=runtime.sm90:Sm90Launcher ;;
+    gfx942) R_COMPILE_ENTRY=runtime.gfx942:Gfx942Launcher ;;
     *) R_COMPILE_STATUS=unavailable; R_COMPILE_REASON="no compile path for $PLATFORM"; return ;;
   esac
   local module=${R_COMPILE_ENTRY%%:*} class=${R_COMPILE_ENTRY##*:}
-  timeout 600 python3 - "$module" "$class" >"$TMP/compile.log" 2>&1 <<'PY'
+  timeout 600 python3 - "$module" "$class" "$PLATFORM" >"$TMP/compile.log" 2>&1 <<'PY'
 import importlib, pathlib, sys, tempfile
-module, klass = importlib.import_module(sys.argv[1]), sys.argv[2]
-launcher = getattr(module, klass)(cache_dir=pathlib.Path(tempfile.mkdtemp()))
-print(launcher.compile())
+from planner.plan import WeavePlan
+module, klass, platform = sys.argv[1], sys.argv[2], sys.argv[3]
+launcher = getattr(importlib.import_module(module), klass)(cache_dir=pathlib.Path(tempfile.mkdtemp()))
+result = launcher.compile(WeavePlan(platform=platform, bm=64))
+print(result)
+raise SystemExit(0 if result.get("status") == "pass" else 1)
 PY
   local rc=$?
   if [ "$rc" -eq 0 ]; then

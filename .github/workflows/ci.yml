@@ -1,7 +1,8 @@
-name: L0-L1
+name: V1-CPU
 on: [push, pull_request]
+
 jobs:
-  l0-mechanical:
+  guard:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -9,31 +10,41 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install pytest
-      - name: guard + negative control
+      - name: mechanical guard (layout, 5 knobs, lines, fragments, sealed tests)
         run: |
-          if git rev-parse -q --verify HEAD~1 >/dev/null; then
-            python3 tools/ci/guard.py --mode ci-ratchet --base HEAD~1 --head HEAD
-            python3 tools/ci/ncmg.py --base HEAD~1 --head HEAD \
-              --test-cmd "python3 -m pytest -q tests/"
-          else
-            python3 tools/ci/guard.py --mode ci-ratchet \
-              --base 4b825dc642cb6eb9a060e54bf8d69288fbee4904 --head HEAD
-            python3 tools/ci/ncmg.py --base EMPTY --head HEAD \
-              --test-cmd "python3 -m pytest -q tests/"
-          fi
-  l1-cpu:
+          BASE=$(git rev-parse HEAD~1 2>/dev/null || echo 4b825dc642cb6eb9a060e54bf8d69288fbee4904)
+          python3 tools/ci/guard.py --mode ci-ratchet --base "$BASE" --head HEAD
+      - name: negative control (touched tests fail on base, pass on head)
+        run: |
+          BASE=$(git rev-parse HEAD~1 2>/dev/null || echo 4b825dc642cb6eb9a060e54bf8d69288fbee4904)
+          python3 tools/ci/ncmg.py --base "$BASE" --head HEAD \
+            --test-cmd "python3 -m pytest -q"
+
+  cpu-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: {fetch-depth: 0}
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install pytest numpy pyyaml
-      - run: python3 -m pytest -q
-      - name: offline ptxas self-test
+      - run: pip install pytest numpy
+      - run: g++ --version
+      - name: pure CPU + C++ parity suite (no nvcc, no hipcc, no skips)
         run: |
-          if command -v nvcc >/dev/null; then
-            python3 tools/ci/check_ptxas.py --self-test
-          else
-            echo "nvcc unavailable on this runner; offline gate is host-local"
-          fi
+          python3 -m pytest -q tests/ --ignore=tests/gpu \
+            --junitxml=/tmp/weave_cpu.xml -p no:cacheprovider
+      - name: assert zero skipped tests
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("/tmp/weave_cpu.xml").getroot()
+          suites = [root] if root.tag == "testsuite" else root.iter("testsuite")
+          tests = failures = skipped = 0
+          for suite in suites:
+              tests += int(suite.get("tests", 0))
+              failures += int(suite.get("failures", 0)) + int(suite.get("errors", 0))
+              skipped += int(suite.get("skipped", 0))
+          assert tests > 0, "no tests ran"
+          assert failures == 0, f"{failures} failing tests"
+          assert skipped == 0, f"{skipped} skipped tests"
+          print(f"cpu suite: {tests} passed, 0 skipped")
+          PY
