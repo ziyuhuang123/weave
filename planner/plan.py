@@ -215,7 +215,8 @@ def default_comm_ratio(platform: str) -> str:
 
 
 def default_scatter_owner(platform: str) -> str:
-    return "epilogue_only" if platform in ("sm103", "sm90") else "comm_only"
+    """V0 provenance: Blackwell's epilogue owns the NVLink stores; Hopper/CDNA3 use comm."""
+    return "epilogue_only" if platform == "sm103" else "comm_only"
 
 
 def _parse_int(name: str, raw: str, lo: int, hi: int,

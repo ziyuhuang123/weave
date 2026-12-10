@@ -134,6 +134,7 @@ def test_active_sm_resolution_is_physical():
 
 def test_scatter_defaults_follow_the_architecture():
     assert default_scatter_owner("sm103") == "epilogue_only"
+    assert default_scatter_owner("sm90") == "comm_only"
     assert default_scatter_owner("gfx942") == "comm_only"
     assert set(SCATTER_OWNERS) == {"epilogue_only", "comm_only"}
     assert default_comm_ratio("sm90") == "4"

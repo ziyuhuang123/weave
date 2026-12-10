@@ -87,6 +87,7 @@ result = {
     "layer": env.get("R_LAYER", ""),
     "platform": env.get("R_PLATFORM", ""),
     "sha": sha,
+    "gpu_id": gpu_ids[0] if gpu_ids else None,
     "gpu_ids": gpu_ids,
     "gpu_names": names,
     "cards": len(gpu_ids),
