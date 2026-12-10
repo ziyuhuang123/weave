@@ -29,6 +29,7 @@ R_REAL_REASON=""
 R_REAL_RUNNER=""
 R_COS="" R_ABS="" R_V1="" R_V0="" R_RATIO=""
 R_SMOKE_STATUS=not_run
+R_SMOKE_TESTS=0 R_SMOKE_FAILED=0 R_SMOKE_SKIPPED=0
 R_EP2_STATUS=not_run
 R_COMPILE_STATUS=not_run
 R_COMPILE_REASON=""
@@ -44,6 +45,8 @@ write_result() {
   R_REAL_RUNNER="$R_REAL_RUNNER" R_COS="$R_COS" R_ABS="$R_ABS" R_V1="$R_V1" \
   R_V0="$R_V0" R_RATIO="$R_RATIO" R_SMOKE_STATUS="$R_SMOKE_STATUS" \
   R_EP2_STATUS="$R_EP2_STATUS" R_COMPILE_STATUS="$R_COMPILE_STATUS" \
+  R_SMOKE_TESTS="$R_SMOKE_TESTS" R_SMOKE_FAILED="$R_SMOKE_FAILED" \
+  R_SMOKE_SKIPPED="$R_SMOKE_SKIPPED" \
   R_COMPILE_REASON="$R_COMPILE_REASON" \
   python3 - "$OUT" "$ROOT" <<'PY'
 import json, os, subprocess, sys
@@ -94,7 +97,11 @@ result = {
     "ratio": number("R_RATIO"),
     "thresholds": {"min_cos": number("R_MIN_COS"), "max_abs_err": number("R_MAX_ABS"),
                    "max_ratio": number("R_MAX_RATIO")},
-    "smoke": {"status": env.get("R_SMOKE_STATUS", "not_run"), "log_tail": tail("R_SMOKE_LOG_FILE")},
+    "smoke": {"status": env.get("R_SMOKE_STATUS", "not_run"),
+              "tests": int(env.get("R_SMOKE_TESTS", "0") or 0),
+              "failed": int(env.get("R_SMOKE_FAILED", "0") or 0),
+              "skipped": int(env.get("R_SMOKE_SKIPPED", "0") or 0),
+              "log_tail": tail("R_SMOKE_LOG_FILE")},
     "ep2": {"status": env.get("R_EP2_STATUS", "not_run"), "log_tail": tail("R_EP2_LOG_FILE")},
     "real_test": {"status": env.get("R_REAL_STATUS", "no_real_test"),
                   "runner": env.get("R_REAL_RUNNER", ""),
@@ -112,31 +119,38 @@ PY
 }
 
 # --- helpers ---------------------------------------------------------------
-parse_pytest_counts() {  # $1=log -> PASSED FAILED SKIPPED env
-  local line
-  PASSED=0 FAILED=0 SKIPPED=0
-  line=$(grep -Eo '[0-9]+ (passed|failed|skipped|error)' "$1" 2>/dev/null | tr '\n' ' ')
-  set -- $line
-  while [ $# -ge 2 ]; do
-    case $2 in
-      passed) PASSED=$1 ;;
-      failed|error) FAILED=$((FAILED + $1)) ;;
-      skipped) SKIPPED=$1 ;;
-    esac
-    shift 2
-  done
+parse_junit_counts() {  # $1=junit xml -> PASSED FAILED SKIPPED
+  read -r PASSED FAILED SKIPPED < <(python3 - "$1" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+tests = failures = skipped = 0
+try:
+    root = ET.parse(sys.argv[1]).getroot()
+except Exception:
+    root = None
+if root is not None:
+    suites = [root] if root.tag == "testsuite" else root.iter("testsuite")
+    for suite in suites:
+        tests += int(suite.get("tests", 0))
+        failures += int(suite.get("failures", 0)) + int(suite.get("errors", 0))
+        skipped += int(suite.get("skipped", 0))
+print(tests, failures, skipped)
+PY
+)
 }
 
 run_smoke() {  # gpu1 tests on the leased cards
   log "smoke: pytest -m gpu1 tests/gpu"
   timeout 900 python3 -m pytest -m gpu1 tests/gpu -q -p no:cacheprovider \
-    --no-header -rs >"$TMP/smoke.log" 2>&1
+    --no-header -rs --junitxml="$TMP/smoke.xml" >"$TMP/smoke.log" 2>&1
   local rc=$?
-  parse_pytest_counts "$TMP/smoke.log"
-  log "smoke rc=$rc passed=$PASSED failed=$FAILED skipped=$SKIPPED"
-  if [ "$rc" -ne 0 ] || [ "$FAILED" -ne 0 ]; then
+  parse_junit_counts "$TMP/smoke.xml"
+  R_SMOKE_TESTS=$PASSED R_SMOKE_FAILED=$FAILED R_SMOKE_SKIPPED=$SKIPPED
+  log "smoke rc=$rc tests=$PASSED failed=$FAILED skipped=$SKIPPED"
+  if [ "$rc" -ne 0 ] || [ "$FAILED" -ne 0 ] || [ "$PASSED" -eq 0 ]; then
     R_SMOKE_STATUS=fail
-  elif [ "$PASSED" -gt 0 ]; then
+  elif [ $((PASSED - SKIPPED)) -gt 0 ]; then
     R_SMOKE_STATUS=pass
   else
     R_SMOKE_STATUS=skipped
@@ -305,7 +319,7 @@ esac
 
 if [ -z "${REAL_OK:-}" ]; then
   R_REAL_STATUS=no_real_test
-  R_REAL_REASON="no V0 comparison runner found (tests/gpu/run_l*s*_*.py)"
+  R_REAL_REASON="no V0 comparison runner found (tests/gpu/run_l2_sm103_*.py or run_l3_sm103_*.py)"
 fi
 log "real_test=$R_REAL_STATUS smoke=$R_SMOKE_STATUS ep2=$R_EP2_STATUS"
 
