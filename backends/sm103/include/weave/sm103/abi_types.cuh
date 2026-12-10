@@ -41,7 +41,7 @@ SM103_HD void sm103_spin_hint() {
 }
 
 struct TensorView {
-    const float* data;
+    float* data;
     unsigned long long rows;
     unsigned long long stride;  // floats per row
 };
