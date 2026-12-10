@@ -23,6 +23,11 @@
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/dispatch_fast_pull.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/dispatch_scat_tail.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/dispatch_tma_a.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/gemm_barriers.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/gemm_wgmma_promote.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/gemm_bk256_swap.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/gemm_hybrid_tail_steps.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/gemm_hybrid_tail_epilogue.cuh>
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 struct SM90MegaMoECoreRunner {
     template <int kRoleMode>
@@ -1769,13 +1774,7 @@ struct SM90MegaMoECoreRunner {
         const uint32_t warp_idx_in_wg     = epilogue_warp_idx % 4;
 
         const auto arrive_empty_barrier = [&](const uint32_t& s) {
-            if constexpr (kWeaveSm90Mcast == 2u) {
-                if (lane_idx < 2u)
-                    empty_barriers[s]->arrive(lane_idx);
-            } else {
-                if (lane_idx == 0)
-                    empty_barriers[s]->arrive();
-            }
+            weave_sm90_arrive_empty_barrier<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(empty_barriers), decltype(lane_idx)>(s, empty_barriers, lane_idx);
         };
 
         // WGMMA-output register layout helpers
@@ -1807,8 +1806,7 @@ struct SM90MegaMoECoreRunner {
         uint32_t math_tail_pipe_idx = 0u;
         bool l1_tma_pending = false;
         const auto arrive_tail_empty_barrier = [&](const uint32_t& ts) {
-            if (lane_idx == 0u)
-                tail_empty_barriers[ts]->arrive();
+            weave_sm90_arrive_tail_empty_barrier<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(lane_idx), decltype(tail_empty_barriers)>(ts, lane_idx, tail_empty_barriers);
         };
 
         for_each_selected_block_role(
@@ -1864,197 +1862,7 @@ struct SM90MegaMoECoreRunner {
                     if constexpr (kWeaveSm90SwapPipe and kNumStages >= 2 and
                                   (kBF16ScaledAccum or kNumEpilogueRegisters >= 208 or BLOCK_M <= 32)) {
                         auto run_swap_bk256_piped = [&]<uint32_t N_SWAP>() {
-                            using SwapWGMMA = typename mma::sm90::FP8MMASelector<N_SWAP>::type;
-                            constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
-                            float swap_acc_0[kSwapAccum];
-                            float swap_acc_1[kSwapAccum];
-
-                            auto issue_swap_bk256 = [&]<uint32_t kPlane, uint32_t kOff, uint32_t kCnt>(
-                                                        const uint32_t& s_idx, float* acc) {
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                    ptx::warpgroup_fence_operand(acc[i]);
-                                ptx::warpgroup_arrive();
-                                #pragma unroll
-                                for (uint32_t k = 0; k < kCnt; ++ k) {
-                                    auto desc_a = mma::sm90::make_smem_desc(
-                                        smem_b[s_idx] + kPlane * LOAD_BLOCK_N * kTMATileK +
-                                        wg_n_idx * kTMATileK + kOff + k * SwapWGMMA::K, 1);
-                                    auto desc_b = mma::sm90::make_smem_desc(
-                                        smem_a[s_idx] + kPlane * LOAD_BLOCK_M * kTMATileK +
-                                        kOff + k * SwapWGMMA::K, 1);
-                                    SwapWGMMA::wgmma(desc_a, desc_b, acc, k);
-                                }
-                                ptx::warpgroup_commit_batch();
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                    ptx::warpgroup_fence_operand(acc[i]);
-                            };
-
-                            if (is_linear1_phase) {
-                                auto promote_swap_l1 = [&](const uint32_t& s_idx, const uint32_t& k_plane,
-                                                           const float& g_sf, const float& u_sf,
-                                                           float* acc) {
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                        ptx::warpgroup_fence_operand(acc[i]);
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
-                                        const uint32_t token_0 = i * 8 + col_idx * 2;
-                                        const uint32_t token_1 = token_0 + 1;
-                                        const float scale_0 = token_0 < valid_m ?
-                                            ptx::ld_shared(smem_sfa[s_idx] + k_plane * kL2SFAHalfStride + token_0) : 0.0f;
-                                        const float scale_1 = token_1 < valid_m ?
-                                            ptx::ld_shared(smem_sfa[s_idx] + k_plane * kL2SFAHalfStride + token_1) : 0.0f;
-                                        if constexpr (kBF16ScaledAccum) {
-                                            swap_final_bf16[2 * i] = __hfma2(
-                                                __floats2bfloat162_rn(acc[4 * i], acc[4 * i + 1]),
-                                                __floats2bfloat162_rn(scale_0 * g_sf, scale_1 * g_sf),
-                                                swap_final_bf16[2 * i]);
-                                            swap_final_bf16[2 * i + 1] = __hfma2(
-                                                __floats2bfloat162_rn(acc[4 * i + 2], acc[4 * i + 3]),
-                                                __floats2bfloat162_rn(scale_0 * u_sf, scale_1 * u_sf),
-                                                swap_final_bf16[2 * i + 1]);
-                                        } else {
-                                            final_accum[i * 4 + 0] += scale_0 * g_sf * acc[i * 4 + 0];
-                                            final_accum[i * 4 + 2] += scale_0 * u_sf * acc[i * 4 + 2];
-                                            final_accum[i * 4 + 1] += scale_1 * g_sf * acc[i * 4 + 1];
-                                            final_accum[i * 4 + 3] += scale_1 * u_sf * acc[i * 4 + 3];
-                                        }
-                                    }
-                                };
-
-                                const uint32_t gate_n = (n_block_idx * BLOCK_N + wg_n_idx) / 256u;
-                                const uint32_t up_n   = kL1SFGateBlks + gate_n;
-                                const float* wsf_base = l1_weights_sf + local_expert_idx * kL1SFPerExpert;
-                                const float* wsf_gate = wsf_base + gate_n * kL1SFKBlocks;
-                                const float* wsf_up   = wsf_base + up_n * kL1SFKBlocks;
-
-                                uint32_t k_block_idx = 0;
-                                full_barriers[stage_idx]->wait(phase);
-                                uint32_t prev_s = stage_idx;
-                                const float g_p0 = __ldg(wsf_gate + 0u);
-                                const float u_p0 = __ldg(wsf_up + 0u);
-                                float prev_g_p1 = __ldg(wsf_gate + 1u);
-                                float prev_u_p1 = __ldg(wsf_up + 1u);
-
-                                issue_swap_bk256.template operator()<0u, 0u, kTMATileK / SwapWGMMA::K>(prev_s, swap_acc_0);
-                                issue_swap_bk256.template operator()<1u, 0u, kTMATileK / SwapWGMMA::K>(prev_s, swap_acc_1);
-                                ptx::warpgroup_wait<1>();
-                                promote_swap_l1(prev_s, 0u, g_p0, u_p0, swap_acc_0);
-                                advance_pipeline(k_block_idx);
-
-                                for (; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-                                    full_barriers[stage_idx]->wait(phase);
-                                    const uint32_t curr_s = stage_idx;
-                                    const uint32_t sf_k = k_block_idx * kNumTMATilesPerStage;
-                                    const float curr_g_p0 = __ldg(wsf_gate + sf_k + 0u);
-                                    const float curr_u_p0 = __ldg(wsf_up + sf_k + 0u);
-                                    const float curr_g_p1 = __ldg(wsf_gate + sf_k + 1u);
-                                    const float curr_u_p1 = __ldg(wsf_up + sf_k + 1u);
-
-                                    issue_swap_bk256.template operator()<0u, 0u, kTMATileK / SwapWGMMA::K>(curr_s, swap_acc_0);
-                                    ptx::warpgroup_wait<1>();
-                                    promote_swap_l1(prev_s, 1u, prev_g_p1, prev_u_p1, swap_acc_1);
-                                    arrive_empty_barrier(prev_s);
-
-                                    issue_swap_bk256.template operator()<1u, 0u, kTMATileK / SwapWGMMA::K>(curr_s, swap_acc_1);
-                                    ptx::warpgroup_wait<1>();
-                                    promote_swap_l1(curr_s, 0u, curr_g_p0, curr_u_p0, swap_acc_0);
-
-                                    prev_s = curr_s;
-                                    prev_g_p1 = curr_g_p1;
-                                    prev_u_p1 = curr_u_p1;
-                                }
-                                ptx::warpgroup_wait<0>();
-                                promote_swap_l1(prev_s, 1u, prev_g_p1, prev_u_p1, swap_acc_1);
-                                arrive_empty_barrier(prev_s);
-                            } else {
-                                auto promote_swap_l2 = [&](const uint32_t& s_idx, const uint32_t& sf_grp,
-                                                           const float& w_sf, float* acc) {
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                        ptx::warpgroup_fence_operand(acc[i]);
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
-                                        const uint32_t token_0 = i * 8 + col_idx * 2;
-                                        const uint32_t token_1 = token_0 + 1;
-                                        const float scale_0 = token_0 < valid_m ?
-                                            ptx::ld_shared(smem_sfa[s_idx] + sf_grp * kL2SFAHalfStride + token_0) : 0.0f;
-                                        const float scale_1 = token_1 < valid_m ?
-                                            ptx::ld_shared(smem_sfa[s_idx] + sf_grp * kL2SFAHalfStride + token_1) : 0.0f;
-                                        if constexpr (kBF16ScaledAccum) {
-                                            swap_final_bf16[2 * i] = __hfma2(
-                                                __floats2bfloat162_rn(acc[4 * i], acc[4 * i + 1]),
-                                                __floats2bfloat162_rn(scale_0 * w_sf, scale_1 * w_sf),
-                                                swap_final_bf16[2 * i]);
-                                            swap_final_bf16[2 * i + 1] = __hfma2(
-                                                __floats2bfloat162_rn(acc[4 * i + 2], acc[4 * i + 3]),
-                                                __floats2bfloat162_rn(scale_0 * w_sf, scale_1 * w_sf),
-                                                swap_final_bf16[2 * i + 1]);
-                                        } else {
-                                            final_accum[i * 4 + 0] += scale_0 * w_sf * acc[i * 4 + 0];
-                                            final_accum[i * 4 + 2] += scale_0 * w_sf * acc[i * 4 + 2];
-                                            final_accum[i * 4 + 1] += scale_1 * w_sf * acc[i * 4 + 1];
-                                            final_accum[i * 4 + 3] += scale_1 * w_sf * acc[i * 4 + 3];
-                                        }
-                                    }
-                                };
-
-                                const uint32_t sf_n = (n_block_idx * BLOCK_N + wg_n_idx) / 128u;
-                                const float* wsf_base = l2_weights_sf + local_expert_idx * kL2SFPerExpert + sf_n * kL2SFKBlocks;
-
-                                uint32_t k_block_idx = 0;
-                                full_barriers[stage_idx]->wait(phase);
-                                uint32_t prev_s = stage_idx;
-                                const float wsf_p0 = __ldg(wsf_base + 0u);
-                                float prev_wsf_p1 = __ldg(wsf_base + 1u);
-
-                                issue_swap_bk256.template operator()<0u, 0u, kL2ActsSFGranK / SwapWGMMA::K>(prev_s, swap_acc_0);
-                                issue_swap_bk256.template operator()<0u, kL2ActsSFGranK, kL2ActsSFGranK / SwapWGMMA::K>(prev_s, swap_acc_1);
-                                ptx::warpgroup_wait<1>();
-                                promote_swap_l2(prev_s, 0u, wsf_p0, swap_acc_0);
-
-                                issue_swap_bk256.template operator()<1u, 0u, kL2ActsSFGranK / SwapWGMMA::K>(prev_s, swap_acc_0);
-                                ptx::warpgroup_wait<1>();
-                                promote_swap_l2(prev_s, 1u, wsf_p0, swap_acc_1);
-
-                                issue_swap_bk256.template operator()<1u, kL2ActsSFGranK, kL2ActsSFGranK / SwapWGMMA::K>(prev_s, swap_acc_1);
-                                ptx::warpgroup_wait<1>();
-                                promote_swap_l2(prev_s, 2u, prev_wsf_p1, swap_acc_0);
-                                advance_pipeline(k_block_idx);
-
-                                for (; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-                                    full_barriers[stage_idx]->wait(phase);
-                                    const uint32_t curr_s = stage_idx;
-                                    const uint32_t sf_k = k_block_idx * kNumTMATilesPerStage;
-                                    const float curr_wsf_p0 = __ldg(wsf_base + sf_k + 0u);
-                                    const float curr_wsf_p1 = __ldg(wsf_base + sf_k + 1u);
-
-                                    issue_swap_bk256.template operator()<0u, 0u, kL2ActsSFGranK / SwapWGMMA::K>(curr_s, swap_acc_0);
-                                    ptx::warpgroup_wait<1>();
-                                    promote_swap_l2(prev_s, 3u, prev_wsf_p1, swap_acc_1);
-                                    arrive_empty_barrier(prev_s);
-
-                                    issue_swap_bk256.template operator()<0u, kL2ActsSFGranK, kL2ActsSFGranK / SwapWGMMA::K>(curr_s, swap_acc_1);
-                                    ptx::warpgroup_wait<1>();
-                                    promote_swap_l2(curr_s, 0u, curr_wsf_p0, swap_acc_0);
-
-                                    issue_swap_bk256.template operator()<1u, 0u, kL2ActsSFGranK / SwapWGMMA::K>(curr_s, swap_acc_0);
-                                    ptx::warpgroup_wait<1>();
-                                    promote_swap_l2(curr_s, 1u, curr_wsf_p0, swap_acc_1);
-
-                                    issue_swap_bk256.template operator()<1u, kL2ActsSFGranK, kL2ActsSFGranK / SwapWGMMA::K>(curr_s, swap_acc_1);
-                                    ptx::warpgroup_wait<1>();
-                                    promote_swap_l2(curr_s, 2u, curr_wsf_p1, swap_acc_0);
-
-                                    prev_s = curr_s;
-                                    prev_wsf_p1 = curr_wsf_p1;
-                                }
-                                ptx::warpgroup_wait<0>();
-                                promote_swap_l2(prev_s, 3u, prev_wsf_p1, swap_acc_1);
-                                arrive_empty_barrier(prev_s);
-                            }
+                            weave_sm90_run_swap_bk256_piped<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kL1SFGateBlks, kL1SFKBlocks, kL1SFPerExpert, kL2SFKBlocks, kL2SFPerExpert, N_SWAP, decltype(advance_pipeline), decltype(arrive_empty_barrier), decltype(col_idx), decltype(final_accum), decltype(full_barriers), decltype(is_linear1_phase), decltype(l1_weights_sf), decltype(l2_weights_sf), decltype(local_expert_idx), decltype(n_block_idx), decltype(num_k_blocks), decltype(phase), decltype(smem_a), decltype(smem_b), decltype(smem_sfa), decltype(stage_idx), decltype(swap_final_bf16), decltype(valid_m), decltype(wg_n_idx)>(advance_pipeline, arrive_empty_barrier, col_idx, final_accum, full_barriers, is_linear1_phase, l1_weights_sf, l2_weights_sf, local_expert_idx, n_block_idx, num_k_blocks, phase, smem_a, smem_b, smem_sfa, stage_idx, swap_final_bf16, valid_m, wg_n_idx);
                         };
 
                         const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
@@ -2088,125 +1896,7 @@ struct SM90MegaMoECoreRunner {
                         }
                     } else {
                     auto run_swap_ab_bk256_step = [&]<uint32_t N_SWAP>(const uint32_t& k_block_idx) {
-                        using SwapWGMMA = typename mma::sm90::FP8MMASelector<N_SWAP>::type;
-                        constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
-                        float swap_accum[kSwapAccum];
-
-                        if (is_linear1_phase) {
-                            const uint32_t gate_n = (n_block_idx * BLOCK_N + wg_n_idx) / 256u;
-                            const uint32_t up_n   = kL1SFGateBlks + gate_n;
-                            const float* base = l1_weights_sf + local_expert_idx * kL1SFPerExpert;
-
-                            #pragma unroll
-                            for (uint32_t k_plane = 0; k_plane < kNumTMATilesPerStage; ++ k_plane) {
-                                const uint32_t sf_k = k_block_idx * kNumTMATilesPerStage + k_plane;
-                                const float gate_sf = __ldg(base + gate_n * kL1SFKBlocks + sf_k);
-                                const float up_sf   = __ldg(base + up_n * kL1SFKBlocks + sf_k);
-
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                    ptx::warpgroup_fence_operand(swap_accum[i]);
-                                ptx::warpgroup_arrive();
-                                #pragma unroll
-                                for (uint32_t k = 0; k < kTMATileK / SwapWGMMA::K; ++ k) {
-                                    auto desc_a = mma::sm90::make_smem_desc(
-                                        smem_b[stage_idx] + k_plane * LOAD_BLOCK_N * kTMATileK +
-                                        wg_n_idx * kTMATileK + k * SwapWGMMA::K, 1);
-                                    auto desc_b = mma::sm90::make_smem_desc(
-                                        smem_a[stage_idx] + k_plane * LOAD_BLOCK_M * kTMATileK +
-                                        k * SwapWGMMA::K, 1);
-                                    SwapWGMMA::wgmma(desc_a, desc_b, swap_accum, k);
-                                }
-                                ptx::warpgroup_commit_batch();
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                    ptx::warpgroup_fence_operand(swap_accum[i]);
-                                ptx::warpgroup_wait<0>();
-
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
-                                    const uint32_t token_0 = i * 8 + col_idx * 2;
-                                    const uint32_t token_1 = token_0 + 1;
-                                    const float scale_0 = token_0 < valid_m ?
-                                        ptx::ld_shared(smem_sfa[stage_idx] + k_plane * kL2SFAHalfStride + token_0) : 0.0f;
-                                    const float scale_1 = token_1 < valid_m ?
-                                        ptx::ld_shared(smem_sfa[stage_idx] + k_plane * kL2SFAHalfStride + token_1) : 0.0f;
-                                    if constexpr (kBF16ScaledAccum) {
-                                        swap_final_bf16[2 * i] = __hfma2(
-                                            __floats2bfloat162_rn(swap_accum[4 * i], swap_accum[4 * i + 1]),
-                                            __floats2bfloat162_rn(scale_0 * gate_sf, scale_1 * gate_sf),
-                                            swap_final_bf16[2 * i]);
-                                        swap_final_bf16[2 * i + 1] = __hfma2(
-                                            __floats2bfloat162_rn(swap_accum[4 * i + 2], swap_accum[4 * i + 3]),
-                                            __floats2bfloat162_rn(scale_0 * up_sf, scale_1 * up_sf),
-                                            swap_final_bf16[2 * i + 1]);
-                                    } else {
-                                        final_accum[i * 4 + 0] += scale_0 * gate_sf * swap_accum[i * 4 + 0];
-                                        final_accum[i * 4 + 2] += scale_0 * up_sf * swap_accum[i * 4 + 2];
-                                        final_accum[i * 4 + 1] += scale_1 * gate_sf * swap_accum[i * 4 + 1];
-                                        final_accum[i * 4 + 3] += scale_1 * up_sf * swap_accum[i * 4 + 3];
-                                    }
-                                }
-                            }
-                            arrive_empty_barrier(stage_idx);
-                        } else {
-                            const uint32_t sf_n = (n_block_idx * BLOCK_N + wg_n_idx) / 128u;
-                            const float* base = l2_weights_sf + local_expert_idx * kL2SFPerExpert;
-
-                            #pragma unroll
-                            for (uint32_t sf_group = 0; sf_group < kNumL2SFAKGroups; ++ sf_group) {
-                                const uint32_t k_plane = sf_group / 2u;
-                                const uint32_t k_offset = (sf_group & 1u) * kL2ActsSFGranK;
-                                const uint32_t sf_k = k_block_idx * kNumTMATilesPerStage + k_plane;
-                                const float l2_sf = __ldg(base + sf_n * kL2SFKBlocks + sf_k);
-
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                    ptx::warpgroup_fence_operand(swap_accum[i]);
-                                ptx::warpgroup_arrive();
-                                #pragma unroll
-                                for (uint32_t k = 0; k < kL2ActsSFGranK / SwapWGMMA::K; ++ k) {
-                                    auto desc_a = mma::sm90::make_smem_desc(
-                                        smem_b[stage_idx] + k_plane * LOAD_BLOCK_N * kTMATileK +
-                                        wg_n_idx * kTMATileK + k_offset + k * SwapWGMMA::K, 1);
-                                    auto desc_b = mma::sm90::make_smem_desc(
-                                        smem_a[stage_idx] + k_plane * LOAD_BLOCK_M * kTMATileK +
-                                        k_offset + k * SwapWGMMA::K, 1);
-                                    SwapWGMMA::wgmma(desc_a, desc_b, swap_accum, k);
-                                }
-                                ptx::warpgroup_commit_batch();
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                    ptx::warpgroup_fence_operand(swap_accum[i]);
-                                ptx::warpgroup_wait<0>();
-
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
-                                    const uint32_t token_0 = i * 8 + col_idx * 2;
-                                    const uint32_t token_1 = token_0 + 1;
-                                    const float scale_0 = token_0 < valid_m ?
-                                        ptx::ld_shared(smem_sfa[stage_idx] + sf_group * kL2SFAHalfStride + token_0) : 0.0f;
-                                    const float scale_1 = token_1 < valid_m ?
-                                        ptx::ld_shared(smem_sfa[stage_idx] + sf_group * kL2SFAHalfStride + token_1) : 0.0f;
-                                    if constexpr (kBF16ScaledAccum) {
-                                        swap_final_bf16[2 * i] = __hfma2(
-                                            __floats2bfloat162_rn(swap_accum[4 * i], swap_accum[4 * i + 1]),
-                                            __floats2bfloat162_rn(scale_0 * l2_sf, scale_1 * l2_sf),
-                                            swap_final_bf16[2 * i]);
-                                        swap_final_bf16[2 * i + 1] = __hfma2(
-                                            __floats2bfloat162_rn(swap_accum[4 * i + 2], swap_accum[4 * i + 3]),
-                                            __floats2bfloat162_rn(scale_0 * l2_sf, scale_1 * l2_sf),
-                                            swap_final_bf16[2 * i + 1]);
-                                    } else {
-                                        final_accum[i * 4 + 0] += scale_0 * l2_sf * swap_accum[i * 4 + 0];
-                                        final_accum[i * 4 + 2] += scale_0 * l2_sf * swap_accum[i * 4 + 2];
-                                        final_accum[i * 4 + 1] += scale_1 * l2_sf * swap_accum[i * 4 + 1];
-                                        final_accum[i * 4 + 3] += scale_1 * l2_sf * swap_accum[i * 4 + 3];
-                                    }
-                                }
-                            }
-                            arrive_empty_barrier(stage_idx);
-                        }
+                        weave_sm90_run_swap_ab_bk256_step<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kL1SFGateBlks, kL1SFKBlocks, kL1SFPerExpert, kL2SFKBlocks, kL2SFPerExpert, N_SWAP, decltype(arrive_empty_barrier), decltype(col_idx), decltype(final_accum), decltype(is_linear1_phase), decltype(l1_weights_sf), decltype(l2_weights_sf), decltype(local_expert_idx), decltype(n_block_idx), decltype(smem_a), decltype(smem_b), decltype(smem_sfa), decltype(stage_idx), decltype(swap_final_bf16), decltype(valid_m), decltype(wg_n_idx)>(k_block_idx, arrive_empty_barrier, col_idx, final_accum, is_linear1_phase, l1_weights_sf, l2_weights_sf, local_expert_idx, n_block_idx, smem_a, smem_b, smem_sfa, stage_idx, swap_final_bf16, valid_m, wg_n_idx);
                     };
 
                     const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
@@ -2264,98 +1954,20 @@ struct SM90MegaMoECoreRunner {
                     const auto issue_wgmma = [&]<uint32_t kNumWGMMAs>(
                                                      const uint32_t& k_plane,
                                                      const uint32_t& k_offset) {
-                        #pragma unroll
-                        for (uint32_t i = 0; i < kAccumPerThread; ++ i)
-                            ptx::warpgroup_fence_operand(accum[i]);
-                        ptx::warpgroup_arrive();
-                        #pragma unroll
-                        for (uint32_t k = 0; k < kNumWGMMAs; ++ k) {
-                            auto desc_a = mma::sm90::make_smem_desc(
-                                smem_a[stage_idx] +
-                                    k_plane * LOAD_BLOCK_M * kTMATileK +
-                                    row_block_offset * kTMATileK + k_offset +
-                                    k * WGMMA::K,
-                                1);
-                            auto desc_b = mma::sm90::make_smem_desc(
-                                smem_b[stage_idx] +
-                                    k_plane * LOAD_BLOCK_N * kTMATileK +
-                                    wg_n_idx * kTMATileK + k_offset +
-                                    k * WGMMA::K,
-                                1);
-                            WGMMA::wgmma(desc_a, desc_b, accum, k != 0);
-                        }
-                        ptx::warpgroup_commit_batch();
-                        #pragma unroll
-                        for (uint32_t i = 0; i < kAccumPerThread; ++ i)
-                            ptx::warpgroup_fence_operand(accum[i]);
-                        ptx::warpgroup_wait<0>();
+                        weave_sm90_issue_wgmma<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kAccumPerThread, kNumWGMMAs, decltype(accum), decltype(row_block_offset), decltype(smem_a), decltype(smem_b), decltype(stage_idx), decltype(wg_n_idx)>(k_plane, k_offset, accum, row_block_offset, smem_a, smem_b, stage_idx, wg_n_idx);
                     };
 
                     const auto promote_l1 = [&](const float& scale_a_0,
                                                  const float& scale_a_1,
                                                  const float& gate_sf,
                                                  const float& up_sf) {
-                        #pragma unroll
-                        for (uint32_t i = 0; i < kAccumPerThread / 4; ++ i) {
-                            const float weight_sf = (i & 1u) ? up_sf : gate_sf;
-                            if constexpr (kBF16ScaledAccum) {
-                                const nv_bfloat162 scale0 =
-                                    __float2bfloat162_rn(scale_a_0 * weight_sf);
-                                const nv_bfloat162 scale1 =
-                                    __float2bfloat162_rn(scale_a_1 * weight_sf);
-                                final_bf16[2 * i] = __hfma2(
-                                    __floats2bfloat162_rn(
-                                        accum[4 * i], accum[4 * i + 1]),
-                                    scale0, final_bf16[2 * i]);
-                                final_bf16[2 * i + 1] = __hfma2(
-                                    __floats2bfloat162_rn(
-                                        accum[4 * i + 2], accum[4 * i + 3]),
-                                    scale1, final_bf16[2 * i + 1]);
-                            } else {
-                                final_accum[i*4+0] +=
-                                    scale_a_0 * weight_sf * accum[i*4+0];
-                                final_accum[i*4+1] +=
-                                    scale_a_0 * weight_sf * accum[i*4+1];
-                                final_accum[i*4+2] +=
-                                    scale_a_1 * weight_sf * accum[i*4+2];
-                                final_accum[i*4+3] +=
-                                    scale_a_1 * weight_sf * accum[i*4+3];
-                            }
-                        }
+                        weave_sm90_promote_l1<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kAccumPerThread, decltype(accum), decltype(final_accum), decltype(final_bf16)>(scale_a_0, scale_a_1, gate_sf, up_sf, accum, final_accum, final_bf16);
                     };
                     const auto promote_l2 = [&](const float& scale_a_0,
                                                  const float& scale_a_1,
                                                  const float& l2_sf_lo,
                                                  const float& l2_sf_hi) {
-                        #pragma unroll
-                        for (uint32_t i = 0; i < kAccumPerThread / 4; ++ i) {
-                            const float weight_sf =
-                                (WG_BLOCK_N > 128 and i >= 16u) ?
-                                    l2_sf_hi : l2_sf_lo;
-                            if constexpr (kBF16ScaledAccum) {
-                                const nv_bfloat162 scale0 =
-                                    __float2bfloat162_rn(scale_a_0 * weight_sf);
-                                const nv_bfloat162 scale1 =
-                                    __float2bfloat162_rn(scale_a_1 * weight_sf);
-                                final_bf16[2 * i] = __hfma2(
-                                    __floats2bfloat162_rn(
-                                        accum[4 * i], accum[4 * i + 1]),
-                                    scale0, final_bf16[2 * i]);
-                                final_bf16[2 * i + 1] = __hfma2(
-                                    __floats2bfloat162_rn(
-                                        accum[4 * i + 2], accum[4 * i + 3]),
-                                    scale1, final_bf16[2 * i + 1]);
-                            } else {
-                                final_accum[i*4+0] +=
-                                    scale_a_0 * weight_sf * accum[i*4+0];
-                                final_accum[i*4+1] +=
-                                    scale_a_0 * weight_sf * accum[i*4+1];
-                                final_accum[i*4+2] +=
-                                    scale_a_1 * weight_sf * accum[i*4+2];
-                                final_accum[i*4+3] +=
-                                    scale_a_1 * weight_sf * accum[i*4+3];
-                            }
-                        }
+                        weave_sm90_promote_l2<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kAccumPerThread, decltype(accum), decltype(final_accum), decltype(final_bf16)>(scale_a_0, scale_a_1, l2_sf_lo, l2_sf_hi, accum, final_accum, final_bf16);
                     };
 
                     if constexpr (kWeaveSm90PipeWgmma and not MegaMoEPhase::is_fused and
@@ -2394,36 +2006,13 @@ struct SM90MegaMoECoreRunner {
                         const auto promote_l1_buf = [&](float* acc,
                                                         const float& sa0, const float& sa1,
                                                         const float& g_sf, const float& u_sf) {
-                            #pragma unroll
-                            for (uint32_t i = 0; i < kAccumPerThread; ++ i)
-                                ptx::warpgroup_fence_operand(acc[i]);
-                            #pragma unroll
-                            for (uint32_t i = 0; i < kAccumPerThread / 4; ++ i) {
-                                const float w_sf = (i & 1u) ? u_sf : g_sf;
-                                const nv_bfloat162 s0 = __float2bfloat162_rn(sa0 * w_sf);
-                                const nv_bfloat162 s1 = __float2bfloat162_rn(sa1 * w_sf);
-                                final_bf16[2 * i] = __hfma2(
-                                    __floats2bfloat162_rn(acc[4 * i], acc[4 * i + 1]), s0, final_bf16[2 * i]);
-                                final_bf16[2 * i + 1] = __hfma2(
-                                    __floats2bfloat162_rn(acc[4 * i + 2], acc[4 * i + 3]), s1, final_bf16[2 * i + 1]);
-                            }
+                            weave_sm90_promote_l1_buf<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kAccumPerThread, decltype(final_bf16)>(acc, sa0, sa1, g_sf, u_sf, final_bf16);
                         };
 
                         const auto promote_l2_buf = [&](float* acc,
                                                         const float& sa0, const float& sa1,
                                                         const float& w_sf) {
-                            #pragma unroll
-                            for (uint32_t i = 0; i < kAccumPerThread; ++ i)
-                                ptx::warpgroup_fence_operand(acc[i]);
-                            const nv_bfloat162 s0 = __float2bfloat162_rn(sa0 * w_sf);
-                            const nv_bfloat162 s1 = __float2bfloat162_rn(sa1 * w_sf);
-                            #pragma unroll
-                            for (uint32_t i = 0; i < kAccumPerThread / 4; ++ i) {
-                                final_bf16[2 * i] = __hfma2(
-                                    __floats2bfloat162_rn(acc[4 * i], acc[4 * i + 1]), s0, final_bf16[2 * i]);
-                                final_bf16[2 * i + 1] = __hfma2(
-                                    __floats2bfloat162_rn(acc[4 * i + 2], acc[4 * i + 3]), s1, final_bf16[2 * i + 1]);
-                            }
+                            weave_sm90_promote_l2_buf<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kAccumPerThread, decltype(final_bf16)>(acc, sa0, sa1, w_sf, final_bf16);
                         };
 
                         if (is_linear1_phase) {
@@ -2651,230 +2240,13 @@ struct SM90MegaMoECoreRunner {
                                                          float (&buf)[kBufSize],
                                                          const uint32_t& out_m_idx, const uint32_t& eff_m,
                                                          const bool& allow_defer) {
-                if constexpr ((kHybridTailMax > 0u or kTailFuseMax > 0u) and MegaMoEPhase::runs_linear1) {
-                    if constexpr (kWeaveSm90DeferL1Tma) {
-                        if (l1_tma_pending) {
-                            if (epilogue_warp_idx == 0 and cute::elect_one_sync())
-                                ptx::tma_store_wait<0>();
-                            ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                            l1_tma_pending = false;
-                        }
-                    }
-                    auto silu = [](float x) -> float {
-                        const float e = kFastMath ? __expf(-x) : expf(-x);
-                        const float sig = kFastMath ? math::fast_rcp(1.0f + e) : 1.0f / (1.0f + e);
-                        return x * sig;
-                    };
-                    auto clamp_gate = [](float& x) {
-                        if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity())
-                            x = cute::min(x, kActivationClamp);
-                    };
-                    auto clamp_up = [](float& x) {
-                        if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity())
-                            x = cute::min(cute::max(x, -kActivationClamp), kActivationClamp);
-                    };
-
-                    const uint32_t num_chunks = (eff_m + 7u) / 8u;
-                    const uint32_t out_col_0 = warp_idx_in_wg * 8u + row_idx;
-                    const uint32_t out_col_1 = 32u + out_col_0;
-                    // Rows 48..63 of smem_cd_l1 = 2048 B >= 2 WGs x 4 warps x 48 tokens x 4 B (1536 B).
-                    float* const wg_amax_smem =
-                        reinterpret_cast<float*>(smem_cd_l1 + 48u * L1_OUT_BLOCK_N) +
-                        epilogue_wg_idx * 192u;
-
-                    #pragma unroll
-                    for (uint32_t i = 0u; i < kMaxChunks; ++ i) {
-                        if (i < num_chunks) {
-                            #pragma unroll
-                            for (uint32_t s = 0u; s < 2u; ++ s) {
-                                const uint32_t t = i * 8u + col_idx * 2u + s;
-                                float v0 = 0.0f, v1 = 0.0f;
-                                if (t < eff_m) {
-                                    float g0 = buf[i * 4u + s];
-                                    float u0 = buf[i * 4u + 2u + s];
-                                    float g1 = buf[kH1Off + i * 4u + s];
-                                    float u1 = buf[kH1Off + i * 4u + 2u + s];
-                                    clamp_gate(g0); clamp_up(u0);
-                                    clamp_gate(g1); clamp_up(u1);
-                                    const float tw = __ldg(l1_topk_weights_buffer
-                                        .get_data_buffer(out_m_idx + t)
-                                        .template get_base_ptr<float>());
-                                    v0 = silu(g0) * u0 * tw;
-                                    v1 = silu(g1) * u1 * tw;
-                                }
-                                buf[i * 4u + s] = v0;
-                                buf[kH1Off + i * 4u + s] = v1;
-                                float wa = cute::max(cute::abs(v0), cute::abs(v1));
-                                wa = cute::max(wa, __shfl_xor_sync(0xffffffffu, wa, 4));
-                                wa = cute::max(wa, __shfl_xor_sync(0xffffffffu, wa, 8));
-                                wa = cute::max(wa, __shfl_xor_sync(0xffffffffu, wa, 16));
-                                if (row_idx == 0u and t < eff_m) {
-                                    wg_amax_smem[t * 4u + warp_idx_in_wg] = wa;
-                                }
-                            }
-                        }
-                    }
-
-                    ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
-
-                    auto* const sf_base_ptr = l2_sf_buffer.get_base_ptr<float>();
-                    const uint32_t sf_group_idx = n_block_idx * 2u + epilogue_wg_idx;
-                    #pragma unroll
-                    for (uint32_t i = 0u; i < kMaxChunks; ++ i) {
-                        if (i < num_chunks) {
-                            #pragma unroll
-                            for (uint32_t s = 0u; s < 2u; ++ s) {
-                                const uint32_t t = i * 8u + col_idx * 2u + s;
-                                float amax = 0.0f;
-                                if (t < eff_m) {
-                                    const float a0 = wg_amax_smem[t * 4u + 0u];
-                                    const float a1 = wg_amax_smem[t * 4u + 1u];
-                                    const float a2 = wg_amax_smem[t * 4u + 2u];
-                                    const float a3 = wg_amax_smem[t * 4u + 3u];
-                                    amax = cute::max(cute::max(a0, a1), cute::max(a2, a3));
-                                }
-                                float2 ap = {amax, amax}, sfp, sfinvp;
-                                sm90_fp8_mega_moe_get_e4m3_sf_and_sf_inv(ap, sfp, sfinvp);
-                                if (t < eff_m and warp_idx_in_wg == 0u and row_idx == 0u) {
-                                    sf_base_ptr[sf_group_idx * kSFPoolStrideTokens + out_m_idx + t] = sfp.x;
-                                }
-                                const uint32_t q0 = (t < eff_m)
-                                    ? static_cast<uint32_t>(__nv_fp8_e4m3(buf[i * 4u + s] * sfinvp.x).__x) : 0u;
-                                const uint32_t q1 = (t < eff_m)
-                                    ? static_cast<uint32_t>(__nv_fp8_e4m3(buf[kH1Off + i * 4u + s] * sfinvp.x).__x) : 0u;
-                                const uint32_t q0_p = __shfl_xor_sync(0xffffffffu, q0, 4);
-                                const uint32_t q1_p = __shfl_xor_sync(0xffffffffu, q1, 4);
-                                if (t < eff_m and (row_idx & 1u) == 0u) {
-                                    const uint16_t p0 = static_cast<uint16_t>(q0 | (q0_p << 8));
-                                    const uint16_t p1 = static_cast<uint16_t>(q1 | (q1_p << 8));
-                                    *reinterpret_cast<uint16_t*>(
-                                        smem_cd_l1 + t * L1_OUT_BLOCK_N + wg_l1_out_n_idx + out_col_0) = p0;
-                                    *reinterpret_cast<uint16_t*>(
-                                        smem_cd_l1 + t * L1_OUT_BLOCK_N + wg_l1_out_n_idx + out_col_1) = p1;
-                                }
-                            }
-                        }
-                    }
-
-                    ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                    if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
-                        const uint32_t out_n_idx = n_block_idx * L1_OUT_BLOCK_N;
-                        cute::tma_store_fence();
-                        cute::SM90_TMA_STORE_2D::copy(
-                            &tensor_map_l1_output, smem_cd_l1, out_n_idx, out_m_idx);
-                        cute::tma_store_arrive();
-                    }
-                    __syncwarp();
-                    if constexpr (kWeaveSm90DeferL1Tma) {
-                        if (allow_defer) {
-                            l1_tma_pending = true;
-                        } else {
-                            ptx::tma_store_wait<0>();
-                        }
-                    } else {
-                        ptx::tma_store_wait<0>();
-                    }
-                }
+                weave_sm90_run_hybrid_tail_l1_epilogue<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kMaxChunks, kH1Off, kBufSize, decltype(col_idx), decltype(epilogue_warp_idx), decltype(epilogue_wg_idx), decltype(l1_tma_pending), decltype(l1_topk_weights_buffer), decltype(l2_sf_buffer), decltype(n_block_idx), decltype(row_idx), decltype(smem_cd_l1), decltype(tensor_map_l1_output), decltype(warp_idx_in_wg), decltype(wg_l1_out_n_idx)>(buf, out_m_idx, eff_m, allow_defer, col_idx, epilogue_warp_idx, epilogue_wg_idx, l1_tma_pending, l1_topk_weights_buffer, l2_sf_buffer, n_block_idx, row_idx, smem_cd_l1, tensor_map_l1_output, warp_idx_in_wg, wg_l1_out_n_idx);
             };
 
             const auto run_hybrid_tail_l2_epilogue = [&]<uint32_t kMaxChunks, uint32_t kH1Off, size_t kBufSize>(
                                                          const float (&buf)[kBufSize],
                                                          const uint32_t& out_m_idx, const uint32_t& eff_m) {
-                if constexpr ((kHybridTailMax > 0u or kTailFuseMax > 0u) and MegaMoEPhase::runs_linear2) {
-                    const uint32_t num_chunks = (eff_m + 7u) / 8u;
-                    auto f2bf16_u32 = [](float v) -> uint32_t {
-                        const nv_bfloat16 bf = __float2bfloat16_rn(v);
-                        return static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&bf));
-                    };
-
-                    if constexpr (kScatDispActive and not kHbmScatQueueActive) {
-                        if (not scat_slot_free) {
-                            sm90_fp8_mega_moe_scat_bar_wait(scat_free_bar, math_scat_phase);
-                            scat_slot_free = true;
-                        }
-                        if (epilogue_warp_idx == 0 and lane_idx == 0) {
-                            ptx::st_shared(scat_meta_ptr, out_m_idx, n_block_idx, eff_m, 0u);
-                        }
-                        #pragma unroll
-                        for (uint32_t i = 0u; i < kMaxChunks; ++ i) {
-                            if (i < num_chunks) {
-                                #pragma unroll
-                                for (uint32_t s = 0u; s < 2u; ++ s) {
-                                    const uint32_t t = i * 8u + col_idx * 2u + s;
-                                    const uint32_t b00 = f2bf16_u32(buf[i * 4u + s]);
-                                    const uint32_t b01 = f2bf16_u32(buf[i * 4u + 2u + s]);
-                                    const uint32_t b10 = f2bf16_u32(buf[kH1Off + i * 4u + s]);
-                                    const uint32_t b11 = f2bf16_u32(buf[kH1Off + i * 4u + 2u + s]);
-                                    const uint32_t p00 = b00 | (__shfl_xor_sync(0xffffffffu, b00, 4) << 16);
-                                    const uint32_t p01 = b01 | (__shfl_xor_sync(0xffffffffu, b01, 4) << 16);
-                                    const uint32_t p10 = b10 | (__shfl_xor_sync(0xffffffffu, b10, 4) << 16);
-                                    const uint32_t p11 = b11 | (__shfl_xor_sync(0xffffffffu, b11, 4) << 16);
-                                    if (t < eff_m and (row_idx & 1u) == 0u) {
-                                        ptx::st_shared(reinterpret_cast<const uint32_t*>(
-                                            smem_scat_l2 + get_scat_l2_elem_idx(epilogue_wg_idx, t, r_0)), p00);
-                                        ptx::st_shared(reinterpret_cast<const uint32_t*>(
-                                            smem_scat_l2 + get_scat_l2_elem_idx(epilogue_wg_idx, t, r_1)), p01);
-                                        ptx::st_shared(reinterpret_cast<const uint32_t*>(
-                                            smem_scat_l2 + get_scat_l2_elem_idx(epilogue_wg_idx, t, 64u + r_0)), p10);
-                                        ptx::st_shared(reinterpret_cast<const uint32_t*>(
-                                            smem_scat_l2 + get_scat_l2_elem_idx(epilogue_wg_idx, t, 64u + r_1)), p11);
-                                    }
-                                }
-                            }
-                        }
-                        __syncwarp();
-                        if (lane_idx == 0) {
-                            sm90_fp8_mega_moe_scat_bar_arrive(scat_ready_bar);
-                        }
-                        scat_ever_used = true;
-                        scat_slot_free = false;
-                    } else if constexpr (kDirectL2Scatter) {
-                        #pragma unroll
-                        for (uint32_t i = 0u; i < kMaxChunks; ++ i) {
-                            if (i < num_chunks) {
-                                #pragma unroll
-                                for (uint32_t s = 0u; s < 2u; ++ s) {
-                                    const uint32_t t = i * 8u + col_idx * 2u + s;
-                                    uint32_t dst_rank_idx = 0u, dst_token_idx = 0u, dst_topk_idx = 0u;
-                                    if (row_idx == 0u and t < eff_m) {
-                                        const auto src_metadata = *workspace.get_token_src_metadata_ptr(out_m_idx + t);
-                                        dst_rank_idx = src_metadata.rank_idx;
-                                        dst_token_idx = src_metadata.token_idx;
-                                        dst_topk_idx = kWeaveSm90DedupScatReq ? (src_metadata.topk_idx & 0xffu) : src_metadata.topk_idx;
-                                    }
-                                    dst_rank_idx  = __shfl_sync(0xffffffffu, dst_rank_idx,  static_cast<int>(col_idx));
-                                    dst_token_idx = __shfl_sync(0xffffffffu, dst_token_idx, static_cast<int>(col_idx));
-                                    dst_topk_idx  = __shfl_sync(0xffffffffu, dst_topk_idx,  static_cast<int>(col_idx));
-
-                                    const uint32_t b00 = f2bf16_u32(buf[i * 4u + s]);
-                                    const uint32_t b01 = f2bf16_u32(buf[i * 4u + 2u + s]);
-                                    const uint32_t b10 = f2bf16_u32(buf[kH1Off + i * 4u + s]);
-                                    const uint32_t b11 = f2bf16_u32(buf[kH1Off + i * 4u + 2u + s]);
-                                    const uint32_t p00 = b00 | (__shfl_xor_sync(0xffffffffu, b00, 4) << 16);
-                                    const uint32_t p01 = b01 | (__shfl_xor_sync(0xffffffffu, b01, 4) << 16);
-                                    const uint32_t p10 = b10 | (__shfl_xor_sync(0xffffffffu, b10, 4) << 16);
-                                    const uint32_t p11 = b11 | (__shfl_xor_sync(0xffffffffu, b11, 4) << 16);
-                                    const uint2 q00 = make_uint2(p00, __shfl_xor_sync(0xffffffffu, p00, 8));
-                                    const uint2 q01 = make_uint2(p01, __shfl_xor_sync(0xffffffffu, p01, 8));
-                                    const uint2 q10 = make_uint2(p10, __shfl_xor_sync(0xffffffffu, p10, 8));
-                                    const uint2 q11 = make_uint2(p11, __shfl_xor_sync(0xffffffffu, p11, 8));
-
-                                    if (t < eff_m and (row_idx & 3u) == 0u) {
-                                        const auto dst_token = combine_token_buffer.get_rank_buffer(dst_topk_idx)
-                                                               .get_data_buffer(dst_token_idx);
-                                        auto dst_base = math::advance_ptr<uint8_t>(
-                                            dst_token.get_base_ptr(), n_idx * kCombineElementBytes);
-                                        auto mapped_dst_base = sym_buffer.map(dst_base, dst_rank_idx);
-                                        *reinterpret_cast<uint2*>(mapped_dst_base + r_0 * sizeof(nv_bfloat16)) = q00;
-                                        *reinterpret_cast<uint2*>(mapped_dst_base + r_1 * sizeof(nv_bfloat16)) = q01;
-                                        *reinterpret_cast<uint2*>(mapped_dst_base + (64u + r_0) * sizeof(nv_bfloat16)) = q10;
-                                        *reinterpret_cast<uint2*>(mapped_dst_base + (64u + r_1) * sizeof(nv_bfloat16)) = q11;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                weave_sm90_run_hybrid_tail_l2_epilogue<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kMaxChunks, kH1Off, kBufSize, decltype(col_idx), decltype(combine_token_buffer), decltype(epilogue_warp_idx), decltype(epilogue_wg_idx), decltype(get_scat_l2_elem_idx), decltype(lane_idx), decltype(math_scat_phase), decltype(n_block_idx), decltype(n_idx), decltype(r_0), decltype(r_1), decltype(row_idx), decltype(scat_ever_used), decltype(scat_free_bar), decltype(scat_meta_ptr), decltype(scat_ready_bar), decltype(scat_slot_free), decltype(smem_scat_l2), decltype(sym_buffer), decltype(workspace)>(buf, out_m_idx, eff_m, col_idx, combine_token_buffer, epilogue_warp_idx, epilogue_wg_idx, get_scat_l2_elem_idx, lane_idx, math_scat_phase, n_block_idx, n_idx, r_0, r_1, row_idx, scat_ever_used, scat_free_bar, scat_meta_ptr, scat_ready_bar, scat_slot_free, smem_scat_l2, sym_buffer, workspace);
             };
 
             const bool use_hybrid_tail = (kHybridTailMax > 0u) and (valid_m > 0u) and (valid_m <= kHybridTailMax);
@@ -2912,67 +2284,7 @@ struct SM90MegaMoECoreRunner {
 
                                 auto step_ht_l1 = [&]<uint32_t N_SWAP>(const uint32_t& s_idx,
                                                                        const float& g_sf, const float& u_sf) {
-                                    using SwapWGMMA = typename mma::sm90::FP8MMASelector<N_SWAP>::type;
-                                    constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
-                                    const uint32_t b_base0 = b_desc_lo + s_idx * (SMEM_B_SIZE_PER_STAGE / 16u);
-                                    const uint32_t b_base1 = b_base0 + (64u * BLOCK_K) / 16u;
-                                    const uint32_t a_base  = a_desc_lo + s_idx * (SMEM_A_SIZE_PER_STAGE / 16u);
-
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[i]);
-                                    ptx::warpgroup_arrive();
-                                    #pragma unroll
-                                    for (uint32_t k = 0; k < BLOCK_K / SwapWGMMA::K; ++ k) {
-                                        b_desc.reg32_[0] = b_base0 + (k * SwapWGMMA::K) / 16u;
-                                        a_desc.reg32_[0] = a_base  + (k * SwapWGMMA::K) / 16u;
-                                        SwapWGMMA::wgmma(b_desc, a_desc, &accum[0], k);
-                                    }
-                                    ptx::warpgroup_commit_batch();
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[i]);
-
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[kH1Off + i]);
-                                    ptx::warpgroup_arrive();
-                                    #pragma unroll
-                                    for (uint32_t k = 0; k < BLOCK_K / SwapWGMMA::K; ++ k) {
-                                        b_desc.reg32_[0] = b_base1 + (k * SwapWGMMA::K) / 16u;
-                                        a_desc.reg32_[0] = a_base  + (k * SwapWGMMA::K) / 16u;
-                                        SwapWGMMA::wgmma(b_desc, a_desc, &accum[kH1Off], k);
-                                    }
-                                    ptx::warpgroup_commit_batch();
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[kH1Off + i]);
-
-                                    ptx::warpgroup_wait<1>();
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[i]);
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
-                                        const uint32_t t0 = i * 8u + col_idx * 2u;
-                                        const uint32_t t1 = t0 + 1u;
-                                        const float sc0 = t0 < valid_m ? ptx::ld_shared(smem_sfa[s_idx] + t0) : 0.0f;
-                                        const float sc1 = t1 < valid_m ? ptx::ld_shared(smem_sfa[s_idx] + t1) : 0.0f;
-                                        final_accum[i * 4 + 0] += (sc0 * g_sf) * accum[i * 4 + 0];
-                                        final_accum[i * 4 + 2] += (sc0 * u_sf) * accum[i * 4 + 2];
-                                        final_accum[i * 4 + 1] += (sc1 * g_sf) * accum[i * 4 + 1];
-                                        final_accum[i * 4 + 3] += (sc1 * u_sf) * accum[i * 4 + 3];
-                                    }
-                                    ptx::warpgroup_wait<0>();
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[kH1Off + i]);
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
-                                        const uint32_t t0 = i * 8u + col_idx * 2u;
-                                        const uint32_t t1 = t0 + 1u;
-                                        const float sc0 = t0 < valid_m ? ptx::ld_shared(smem_sfa[s_idx] + t0) : 0.0f;
-                                        const float sc1 = t1 < valid_m ? ptx::ld_shared(smem_sfa[s_idx] + t1) : 0.0f;
-                                        final_accum[kH1Off + i * 4 + 0] += (sc0 * g_sf) * accum[kH1Off + i * 4 + 0];
-                                        final_accum[kH1Off + i * 4 + 2] += (sc0 * u_sf) * accum[kH1Off + i * 4 + 2];
-                                        final_accum[kH1Off + i * 4 + 1] += (sc1 * g_sf) * accum[kH1Off + i * 4 + 1];
-                                        final_accum[kH1Off + i * 4 + 3] += (sc1 * u_sf) * accum[kH1Off + i * 4 + 3];
-                                    }
-                                    arrive_empty_barrier(s_idx);
+                                    weave_sm90_step_ht_l1<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kH1Off, N_SWAP, decltype(a_desc), decltype(a_desc_lo), decltype(accum), decltype(arrive_empty_barrier), decltype(b_desc), decltype(b_desc_lo), decltype(col_idx), decltype(final_accum), decltype(smem_sfa), decltype(valid_m)>(s_idx, g_sf, u_sf, a_desc, a_desc_lo, accum, arrive_empty_barrier, b_desc, b_desc_lo, col_idx, final_accum, smem_sfa, valid_m);
                                 };
 
                                 #pragma unroll 1
@@ -3009,67 +2321,7 @@ struct SM90MegaMoECoreRunner {
                                 const float* base = l2_weights_sf + local_expert_idx * kL2SFPerExpert + sf_n * kL2SFKBlocks;
 
                                 auto step_ht_l2 = [&]<uint32_t N_SWAP>(const uint32_t& s_idx, const float& w_sf) {
-                                    using SwapWGMMA = typename mma::sm90::FP8MMASelector<N_SWAP>::type;
-                                    constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
-                                    const uint32_t b_base0 = b_desc_lo + s_idx * (SMEM_B_SIZE_PER_STAGE / 16u);
-                                    const uint32_t b_base1 = b_base0 + (64u * BLOCK_K) / 16u;
-                                    const uint32_t a_base  = a_desc_lo + s_idx * (SMEM_A_SIZE_PER_STAGE / 16u);
-
-#define DG_HT_L2_ISSUE(K_OFF, B_BASE, ACC_OFF) \
-                                    do { \
-                                        _Pragma("unroll") \
-                                        for (uint32_t _i = 0; _i < kSwapAccum; ++ _i) \
-                                            ptx::warpgroup_fence_operand(accum[(ACC_OFF) + _i]); \
-                                        ptx::warpgroup_arrive(); \
-                                        _Pragma("unroll") \
-                                        for (uint32_t _k = 0; _k < (BLOCK_K / 2u) / SwapWGMMA::K; ++ _k) { \
-                                            b_desc.reg32_[0] = (B_BASE) + ((K_OFF) + _k * SwapWGMMA::K) / 16u; \
-                                            a_desc.reg32_[0] = a_base   + ((K_OFF) + _k * SwapWGMMA::K) / 16u; \
-                                            SwapWGMMA::wgmma(b_desc, a_desc, &accum[(ACC_OFF)], _k); \
-                                        } \
-                                        ptx::warpgroup_commit_batch(); \
-                                        _Pragma("unroll") \
-                                        for (uint32_t _i = 0; _i < kSwapAccum; ++ _i) \
-                                            ptx::warpgroup_fence_operand(accum[(ACC_OFF) + _i]); \
-                                    } while (0)
-
-#define DG_HT_L2_PROM(SF_GRP, ACC_OFF) \
-                                    do { \
-                                        _Pragma("unroll") \
-                                        for (uint32_t _i = 0; _i < kSwapAccum; ++ _i) \
-                                            ptx::warpgroup_fence_operand(accum[(ACC_OFF) + _i]); \
-                                        _Pragma("unroll") \
-                                        for (uint32_t _i = 0; _i < kSwapAccum / 4; ++ _i) { \
-                                            const uint32_t _t0 = _i * 8u + col_idx * 2u; \
-                                            const uint32_t _t1 = _t0 + 1u; \
-                                            const float _sc0 = (_t0 < valid_m ? ptx::ld_shared(smem_sfa[s_idx] + (SF_GRP) * kL2SFAHalfStride + _t0) : 0.0f) * w_sf; \
-                                            const float _sc1 = (_t1 < valid_m ? ptx::ld_shared(smem_sfa[s_idx] + (SF_GRP) * kL2SFAHalfStride + _t1) : 0.0f) * w_sf; \
-                                            final_accum[(ACC_OFF) + _i * 4 + 0] += _sc0 * accum[(ACC_OFF) + _i * 4 + 0]; \
-                                            final_accum[(ACC_OFF) + _i * 4 + 2] += _sc0 * accum[(ACC_OFF) + _i * 4 + 2]; \
-                                            final_accum[(ACC_OFF) + _i * 4 + 1] += _sc1 * accum[(ACC_OFF) + _i * 4 + 1]; \
-                                            final_accum[(ACC_OFF) + _i * 4 + 3] += _sc1 * accum[(ACC_OFF) + _i * 4 + 3]; \
-                                        } \
-                                    } while (0)
-
-                                    DG_HT_L2_ISSUE(0u, b_base0, 0u);
-                                    DG_HT_L2_ISSUE(0u, b_base1, kH1Off);
-                                    ptx::warpgroup_wait<1>();
-                                    DG_HT_L2_PROM(0u, 0u);
-
-                                    DG_HT_L2_ISSUE(BLOCK_K / 2u, b_base0, 0u);
-                                    ptx::warpgroup_wait<1>();
-                                    DG_HT_L2_PROM(0u, kH1Off);
-
-                                    DG_HT_L2_ISSUE(BLOCK_K / 2u, b_base1, kH1Off);
-                                    ptx::warpgroup_wait<1>();
-                                    DG_HT_L2_PROM(1u, 0u);
-
-                                    ptx::warpgroup_wait<0>();
-                                    DG_HT_L2_PROM(1u, kH1Off);
-                                    arrive_empty_barrier(s_idx);
-
-#undef DG_HT_L2_ISSUE
-#undef DG_HT_L2_PROM
+                                    weave_sm90_step_ht_l2<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kH1Off, N_SWAP, decltype(a_desc), decltype(a_desc_lo), decltype(accum), decltype(arrive_empty_barrier), decltype(b_desc), decltype(b_desc_lo), decltype(col_idx), decltype(final_accum), decltype(smem_sfa), decltype(valid_m)>(s_idx, w_sf, a_desc, a_desc_lo, accum, arrive_empty_barrier, b_desc, b_desc_lo, col_idx, final_accum, smem_sfa, valid_m);
                                 };
 
                                 #pragma unroll 1
@@ -3134,67 +2386,7 @@ struct SM90MegaMoECoreRunner {
 
                                 auto step_st_tail_l1 = [&]<uint32_t N_SWAP>(const uint32_t& s_idx, const uint32_t& ts,
                                                                             const float& g_sf, const float& u_sf) {
-                                    using SwapWGMMA = typename mma::sm90::FP8MMASelector<N_SWAP>::type;
-                                    constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
-                                    const uint32_t b_base0 = b_desc_lo + s_idx * (SMEM_B_SIZE_PER_STAGE / 16u);
-                                    const uint32_t b_base1 = b_base0 + (64u * BLOCK_K) / 16u;
-                                    const uint32_t at_base = at_desc_lo + ts * (SMEM_A_SIZE_PER_STAGE / 16u);
-
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[i]);
-                                    ptx::warpgroup_arrive();
-                                    #pragma unroll
-                                    for (uint32_t k = 0; k < BLOCK_K / SwapWGMMA::K; ++ k) {
-                                        b_desc.reg32_[0]  = b_base0 + (k * SwapWGMMA::K) / 16u;
-                                        at_desc.reg32_[0] = at_base + (k * SwapWGMMA::K) / 16u;
-                                        SwapWGMMA::wgmma(b_desc, at_desc, &accum[0], k);
-                                    }
-                                    ptx::warpgroup_commit_batch();
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[i]);
-
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[kTailH1Off + i]);
-                                    ptx::warpgroup_arrive();
-                                    #pragma unroll
-                                    for (uint32_t k = 0; k < BLOCK_K / SwapWGMMA::K; ++ k) {
-                                        b_desc.reg32_[0]  = b_base1 + (k * SwapWGMMA::K) / 16u;
-                                        at_desc.reg32_[0] = at_base + (k * SwapWGMMA::K) / 16u;
-                                        SwapWGMMA::wgmma(b_desc, at_desc, &accum[kTailH1Off], k);
-                                    }
-                                    ptx::warpgroup_commit_batch();
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[kTailH1Off + i]);
-
-                                    ptx::warpgroup_wait<1>();
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[i]);
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
-                                        const uint32_t t0 = i * 8u + col_idx * 2u;
-                                        const uint32_t t1 = t0 + 1u;
-                                        const float sc0 = t0 < tail_m ? ptx::ld_shared(smem_sfa_tail[ts] + t0) : 0.0f;
-                                        const float sc1 = t1 < tail_m ? ptx::ld_shared(smem_sfa_tail[ts] + t1) : 0.0f;
-                                        supertile_tail_final[i * 4 + 0] += (sc0 * g_sf) * accum[i * 4 + 0];
-                                        supertile_tail_final[i * 4 + 2] += (sc0 * u_sf) * accum[i * 4 + 2];
-                                        supertile_tail_final[i * 4 + 1] += (sc1 * g_sf) * accum[i * 4 + 1];
-                                        supertile_tail_final[i * 4 + 3] += (sc1 * u_sf) * accum[i * 4 + 3];
-                                    }
-                                    ptx::warpgroup_wait<0>();
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[kTailH1Off + i]);
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
-                                        const uint32_t t0 = i * 8u + col_idx * 2u;
-                                        const uint32_t t1 = t0 + 1u;
-                                        const float sc0 = t0 < tail_m ? ptx::ld_shared(smem_sfa_tail[ts] + t0) : 0.0f;
-                                        const float sc1 = t1 < tail_m ? ptx::ld_shared(smem_sfa_tail[ts] + t1) : 0.0f;
-                                        supertile_tail_final[kTailH1Off + i * 4 + 0] += (sc0 * g_sf) * accum[kTailH1Off + i * 4 + 0];
-                                        supertile_tail_final[kTailH1Off + i * 4 + 2] += (sc0 * u_sf) * accum[kTailH1Off + i * 4 + 2];
-                                        supertile_tail_final[kTailH1Off + i * 4 + 1] += (sc1 * g_sf) * accum[kTailH1Off + i * 4 + 1];
-                                        supertile_tail_final[kTailH1Off + i * 4 + 3] += (sc1 * u_sf) * accum[kTailH1Off + i * 4 + 3];
-                                    }
-                                    arrive_tail_empty_barrier(ts);
+                                    weave_sm90_step_st_tail_l1<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kTailH1Off, N_SWAP, decltype(accum), decltype(arrive_tail_empty_barrier), decltype(at_desc), decltype(at_desc_lo), decltype(b_desc), decltype(b_desc_lo), decltype(col_idx), decltype(smem_sfa_tail), decltype(supertile_tail_final), decltype(tail_m)>(s_idx, ts, g_sf, u_sf, accum, arrive_tail_empty_barrier, at_desc, at_desc_lo, b_desc, b_desc_lo, col_idx, smem_sfa_tail, supertile_tail_final, tail_m);
                                 };
 
                                 #pragma unroll 1
@@ -3259,66 +2451,7 @@ struct SM90MegaMoECoreRunner {
                                 auto step_st_tail_l2 = [&]<uint32_t N_SWAP>(const uint32_t& s_idx, const uint32_t& ts,
                                                                             const uint32_t& k_off, const uint32_t& sf_grp,
                                                                             const float& w_sf) {
-                                    using SwapWGMMA = typename mma::sm90::FP8MMASelector<N_SWAP>::type;
-                                    constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
-                                    const uint32_t b_base0 = b_desc_lo + s_idx * (SMEM_B_SIZE_PER_STAGE / 16u);
-                                    const uint32_t b_base1 = b_base0 + (64u * BLOCK_K) / 16u;
-                                    const uint32_t at_base = at_desc_lo + ts * (SMEM_A_SIZE_PER_STAGE / 16u);
-
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[i]);
-                                    ptx::warpgroup_arrive();
-                                    #pragma unroll
-                                    for (uint32_t k = 0; k < (BLOCK_K / 2u) / SwapWGMMA::K; ++ k) {
-                                        b_desc.reg32_[0]  = b_base0 + (k_off + k * SwapWGMMA::K) / 16u;
-                                        at_desc.reg32_[0] = at_base + (k_off + k * SwapWGMMA::K) / 16u;
-                                        SwapWGMMA::wgmma(b_desc, at_desc, &accum[0], k);
-                                    }
-                                    ptx::warpgroup_commit_batch();
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[i]);
-
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[kTailH1Off + i]);
-                                    ptx::warpgroup_arrive();
-                                    #pragma unroll
-                                    for (uint32_t k = 0; k < (BLOCK_K / 2u) / SwapWGMMA::K; ++ k) {
-                                        b_desc.reg32_[0]  = b_base1 + (k_off + k * SwapWGMMA::K) / 16u;
-                                        at_desc.reg32_[0] = at_base + (k_off + k * SwapWGMMA::K) / 16u;
-                                        SwapWGMMA::wgmma(b_desc, at_desc, &accum[kTailH1Off], k);
-                                    }
-                                    ptx::warpgroup_commit_batch();
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[kTailH1Off + i]);
-
-                                    ptx::warpgroup_wait<1>();
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[i]);
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
-                                        const uint32_t t0 = i * 8u + col_idx * 2u;
-                                        const uint32_t t1 = t0 + 1u;
-                                        const float sc0 = (t0 < tail_m ? ptx::ld_shared(smem_sfa_tail[ts] + sf_grp * kTailSFAHalfStride + t0) : 0.0f) * w_sf;
-                                        const float sc1 = (t1 < tail_m ? ptx::ld_shared(smem_sfa_tail[ts] + sf_grp * kTailSFAHalfStride + t1) : 0.0f) * w_sf;
-                                        supertile_tail_final[i * 4 + 0] += sc0 * accum[i * 4 + 0];
-                                        supertile_tail_final[i * 4 + 2] += sc0 * accum[i * 4 + 2];
-                                        supertile_tail_final[i * 4 + 1] += sc1 * accum[i * 4 + 1];
-                                        supertile_tail_final[i * 4 + 3] += sc1 * accum[i * 4 + 3];
-                                    }
-                                    ptx::warpgroup_wait<0>();
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum; ++ i) ptx::warpgroup_fence_operand(accum[kTailH1Off + i]);
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
-                                        const uint32_t t0 = i * 8u + col_idx * 2u;
-                                        const uint32_t t1 = t0 + 1u;
-                                        const float sc0 = (t0 < tail_m ? ptx::ld_shared(smem_sfa_tail[ts] + sf_grp * kTailSFAHalfStride + t0) : 0.0f) * w_sf;
-                                        const float sc1 = (t1 < tail_m ? ptx::ld_shared(smem_sfa_tail[ts] + sf_grp * kTailSFAHalfStride + t1) : 0.0f) * w_sf;
-                                        supertile_tail_final[kTailH1Off + i * 4 + 0] += sc0 * accum[kTailH1Off + i * 4 + 0];
-                                        supertile_tail_final[kTailH1Off + i * 4 + 2] += sc0 * accum[kTailH1Off + i * 4 + 2];
-                                        supertile_tail_final[kTailH1Off + i * 4 + 1] += sc1 * accum[kTailH1Off + i * 4 + 1];
-                                        supertile_tail_final[kTailH1Off + i * 4 + 3] += sc1 * accum[kTailH1Off + i * 4 + 3];
-                                    }
+                                    weave_sm90_step_st_tail_l2<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kTailH1Off, N_SWAP, decltype(accum), decltype(at_desc), decltype(at_desc_lo), decltype(b_desc), decltype(b_desc_lo), decltype(col_idx), decltype(smem_sfa_tail), decltype(supertile_tail_final), decltype(tail_m)>(s_idx, ts, k_off, sf_grp, w_sf, accum, at_desc, at_desc_lo, b_desc, b_desc_lo, col_idx, smem_sfa_tail, supertile_tail_final, tail_m);
                                 };
 
                                 #pragma unroll 1
@@ -3769,22 +2902,7 @@ struct SM90MegaMoECoreRunner {
         uint32_t load_stage_idx = 0;
 
         const auto compute_token_combine_mask = [&](const uint32_t& token_idx) -> uint32_t {
-            const int stored_topk_slot_idx = lane_idx < kNumTopk ?
-                static_cast<int>(__ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() + token_idx * kNumTopk + lane_idx)) : -1;
-            uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
-            if constexpr (kDedupScatActive) {
-                bool keep_slot = false;
-                if (stored_topk_slot_idx >= 0) {
-                    const uint32_t slot_dst_rank = static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank;
-                    const uint32_t peer_mask = __match_any_sync(total_mask, slot_dst_rank);
-                    const uint32_t leader_lane = static_cast<uint32_t>(__ffs(peer_mask) - 1);
-                    keep_slot = kHbmScatQueueActive
-                        ? (lane_idx == leader_lane)
-                        : ((slot_dst_rank == sym_buffer.rank_idx) or (lane_idx == leader_lane));
-                }
-                total_mask = __ballot_sync(0xffffffff, keep_slot);
-            }
-            return total_mask;
+            return weave_sm90_compute_token_combine_mask<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(input_topk_idx_buffer), decltype(lane_idx), decltype(sym_buffer)>(token_idx, input_topk_idx_buffer, lane_idx, sym_buffer);
         };
 
 
