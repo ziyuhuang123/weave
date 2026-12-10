@@ -8,6 +8,7 @@ from typing import Iterable, Sequence
 
 from ..plan import WeavePlan
 from ..profiles.schema import HardwareProfile
+from .cpp_bridge import python_reference
 
 CLUSTER_N = 256
 
@@ -111,24 +112,26 @@ class PhysicalCostModel:
                 block_m: int | None = None) -> CostBreakdown:
         profile = self.profile
         block_m = self._block_m_for(plan) if block_m is None else int(block_m)
-        gemm_raw, tiles = self.gemm_exact_us(workload, block_m)
+        _, tiles = self.gemm_exact_us(workload, block_m)
         n1, n2 = task_geometry(workload.hidden, workload.inter)
         shape_scale = (n1 + n2) / self.parallel_units
         wave = self.wave_factor(tiles)
         waves = _ceil_div(tiles, self.parallel_units) if tiles else 0
         comp_eff = amd_wave_efficiency(profile, waves)
-        gemm_us = gemm_raw * shape_scale * wave / comp_eff
         in_rows = workload.unique_rows if plan.dedup_mode == 1 else workload.rows_total
-        dispatch_bw = profile.b_combine_gbps if profile.ep > 1 else profile.b_mem_gbps
-        dispatch_us = in_rows * workload.hidden * workload.token_bytes_in / (dispatch_bw * 1e9) * 1e6
-        out_bytes = workload.rows_total * workload.hidden * workload.token_bytes_out
-        scatter_us = out_bytes / (profile.b_mem_gbps * 1e9) * 1e6
-        combine_us = out_bytes / (profile.b_combine_gbps * 1e9) * 1e6
-        total = profile.t0_us + dispatch_us + gemm_us + scatter_us + combine_us
-        return CostBreakdown(total_us=total, dispatch_us=dispatch_us, gemm_us=gemm_us,
-                             scatter_us=scatter_us, combine_us=combine_us,
-                             t0_us=profile.t0_us, comp_eff=comp_eff, wave_factor=wave,
-                             total_tiles=tiles)
+        values = python_reference(
+            hist=list(workload.rows_per_expert), block_m=block_m,
+            tau_lut=list(profile.tau_lut(block_m)), shape_scale=shape_scale,
+            alpha_wave=profile.alpha_wave, parallel_units=self.parallel_units,
+            b_mem_gbps=profile.b_mem_gbps, b_combine_gbps=profile.b_combine_gbps,
+            t0_us=profile.t0_us, dispatch_rows=in_rows, hidden=float(workload.hidden),
+            token_bytes_in=workload.token_bytes_in, token_bytes_out=workload.token_bytes_out,
+            comp_eff=comp_eff, ep=profile.ep, inter=float(workload.inter),
+            l2_bytes=float(profile.l2_bytes), rho0=profile.rho0, kappa_l2=profile.kappa_l2)
+        return CostBreakdown(total_us=values["total_us"], dispatch_us=values["dispatch_us"],
+                             gemm_us=values["gemm_us"], scatter_us=values["scatter_us"],
+                             combine_us=values["combine_us"], t0_us=profile.t0_us,
+                             comp_eff=comp_eff, wave_factor=wave, total_tiles=tiles)
 
     def _block_m_for(self, plan: WeavePlan) -> int:
         if plan.debug_override:

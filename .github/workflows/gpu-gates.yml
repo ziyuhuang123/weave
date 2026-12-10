@@ -11,6 +11,7 @@ jobs:
     runs-on: [self-hosted, gpu, single-card]
     steps:
       - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
       - name: build zero-heap cost library
         run: |
           g++ -O3 -std=c++17 -shared -fPIC -I csrc \
@@ -36,6 +37,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
       - name: verify card count and locked clocks
         run: |
           echo "platform=${{ matrix.platform }} expected_cards=${{ matrix.cards }}"

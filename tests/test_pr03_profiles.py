@@ -67,7 +67,7 @@ def test_nonphysical_scalars_are_rejected(field, bad):
 
 def test_negative_tau_curve_rejected():
     raw = raw_profile("h20_sm90.json")
-    raw["tau_lut_by_bm"]["16"]["base_us"] = -0.1
+    raw["tau_lut_by_bm"]["16"] = {"base_us": -0.1, "per_row_us": 0.01}
     with pytest.raises(ValueError, match="base_us"):
         HardwareProfile.from_dict(raw)
 

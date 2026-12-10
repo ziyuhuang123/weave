@@ -1,9 +1,12 @@
 """Strict, platform-neutral hardware profile schema for Weave V1."""
 from __future__ import annotations
 
+import bisect
 import math
 from dataclasses import dataclass, field
 from typing import Any, Mapping
+
+from ..costmodel.gemm_curve import pava
 
 ARCHES = {"sm103", "sm90", "gfx942"}
 M_CAP = 512
@@ -22,8 +25,33 @@ def _number(value: Any, name: str, lo: float, hi: float) -> float:
     return out
 
 
+def _expand_anchors(bm: int, anchors: Any) -> tuple[float, ...]:
+    if not isinstance(anchors, list) or len(anchors) < 2:
+        _fail(f"tau[{bm}].anchors need at least two [m, us] pairs")
+    if any(not isinstance(pair, (list, tuple)) or len(pair) != 2 for pair in anchors):
+        _fail(f"tau[{bm}].anchors must contain [m, us] pairs")
+    xs = [pair[0] for pair in anchors]
+    if any(not isinstance(pair[0], int) or isinstance(pair[0], bool) or pair[0] < 1
+           for pair in anchors) or any(b <= a for a, b in zip(xs, xs[1:])):
+        _fail(f"tau[{bm}].anchors m values must be strictly increasing positive integers")
+    ys = [_number(pair[1], f"tau[{bm}].anchors[{i}]", 0.0, 1e6)
+          for i, pair in enumerate(anchors)]
+    raw = []
+    for m in range(1, M_CAP + 1):
+        if m <= xs[0]: value = ys[0]
+        elif m >= xs[-1]: value = ys[-1]
+        else:
+            hi = bisect.bisect_left(xs, m); lo = hi - 1
+            value = ys[lo] + (m - xs[lo]) / (xs[hi] - xs[lo]) * (ys[hi] - ys[lo])
+        raw.append(value)
+    fitted = [round(v, 6) for v in pava(raw)]
+    return (fitted[0], *fitted)
+
+
 def _expand_curve(bm: int, spec: Any) -> tuple[float, ...]:
-    if isinstance(spec, Mapping):
+    if isinstance(spec, Mapping) and "anchors" in spec:
+        lut = _expand_anchors(bm, spec["anchors"])
+    elif isinstance(spec, Mapping):
         base = _number(spec.get("base_us"), f"tau[{bm}].base_us", 0.0, 1e6)
         per_row = _number(spec.get("per_row_us"), f"tau[{bm}].per_row_us", 0.0, 1e3)
         cap = int(spec.get("cap_m", bm))

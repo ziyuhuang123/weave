@@ -57,7 +57,7 @@ def parse_closure(source: str | Path, include_dirs: Sequence[str | Path]) -> Inc
             raise ValueError(f"include cycle: {chain}")
         if real in seen:
             return
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8", errors="replace")
         seen[real] = hashlib.sha256(text.encode("utf-8")).hexdigest()
         order.append(path)
         stack.append(real)

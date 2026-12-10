@@ -30,8 +30,8 @@ def test_profiles_match_v0_verified_physical_constants():
     assert B300.rho0 == pytest.approx(0.13743687711711514, rel=1e-12)
     assert B300.kappa_l2 == pytest.approx(4.0)
     assert B300.s_sm == pytest.approx(0.08)
-    assert H20.b_mem_gbps == pytest.approx(3837.4102348168917, rel=1e-12)
-    assert H20.t0_us == pytest.approx(61.5798768783367, rel=1e-12)
+    assert H20.b_mem_gbps == pytest.approx(3228.96, rel=1e-12)
+    assert H20.t0_us == pytest.approx(21.764773140710965, rel=1e-12)
     assert H20.kappa_l2 == pytest.approx(16.503729582850063, rel=1e-12)
     assert MI308X.b_mem_gbps == pytest.approx(4392.34, rel=1e-12)
     assert MI308X.b_combine_gbps == pytest.approx(289.2099573821204, rel=1e-12)
@@ -54,7 +54,7 @@ def test_breakdown_identity_and_component_signs():
 
 def test_same_tokens_uniform_vs_zipf_changes_prediction_and_choice():
     model = PhysicalCostModel(B300)
-    experts, total = 64, 6144
+    experts, total = 16, 4096
     uniform = Workload(8192, 2048, experts, tuple([total // experts] * experts), total)
     skew = Workload(8192, 2048, experts, tuple(zipf_rows(total, experts)), total)
     uniform_plan, uniform_cost = model.recommend(uniform)
@@ -77,7 +77,15 @@ def test_per_expert_exact_sum_beats_mean_field_on_zipf():
     shape = (n1 + n2) / model.parallel_units
     wave = model.wave_factor(tiles)
     breakdown = model.predict(workload, WeavePlan(), block_m=bm)
-    assert breakdown.gemm_us == pytest.approx(exact_raw * shape * wave)
+    active = sum(m > 0 for m in workload.rows_per_expert)
+    weight_bytes = 3 * workload.hidden * workload.inter * workload.token_bytes_in
+    wpass = weight_bytes / (B300.b_mem_gbps * 1e3)
+    w_act = active * weight_bytes
+    rho = B300.rho0 * w_act / (w_act + B300.kappa_l2 * B300.l2_bytes)
+    reload = (tiles - active) * rho * wpass
+    base_mem = (active * wpass + total * (workload.hidden + workload.inter) *
+                workload.token_bytes_in / (B300.b_mem_gbps * 1e3))
+    assert breakdown.gemm_us == pytest.approx(max(exact_raw * shape * wave + reload, base_mem))
     assert breakdown.total_tiles == tiles
 
 

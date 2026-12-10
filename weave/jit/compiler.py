@@ -14,7 +14,8 @@ from typing import Sequence
 
 from .include_parser import parse_closure
 
-SPILL = re.compile(r"(\d+) bytes spill stores")
+SPILL = re.compile(r"(\d+) bytes spill (?:stores|loads)")
+NVCC_13_2 = re.compile(r"release\s+13\.2(?:\D|$)")
 
 
 @dataclass(frozen=True)
@@ -44,11 +45,14 @@ class JitCompiler:
         self.arch = arch
         self._versions: dict[str, str] = {}
 
-    def _version(self, executable: str) -> str:
+    def _version(self, executable: str, cuda: bool = False) -> str:
         if executable not in self._versions:
-            proc = subprocess.run([executable, "--version"], text=True, capture_output=True)
+            proc = subprocess.run([executable, "--version"], text=True, encoding="utf-8",
+                                  errors="replace", capture_output=True)
             if proc.returncode != 0:
                 raise RuntimeError(f"cannot query {executable} version:\n{proc.stderr}")
+            if cuda and not NVCC_13_2.search(proc.stdout):
+                raise RuntimeError(f"nvcc 13.2 required, got:\n{proc.stdout}")
             self._versions[executable] = hashlib.sha256(proc.stdout.encode("utf-8")).hexdigest()
         return self._versions[executable]
 
@@ -56,7 +60,7 @@ class JitCompiler:
              flags: Sequence[str], executable: str) -> tuple[str, Path, Path, object]:
         closure = parse_closure(source, include_dirs)
         digest = hashlib.sha256()
-        parts = [kind.encode(), self._version(executable).encode(),
+        parts = [kind.encode(), self._version(executable, cuda=kind == "cubin").encode(),
                  "|".join(flags).encode(), "|".join(str(p) for p in include_dirs).encode(),
                  source.read_bytes(), closure.sha256.encode()]
         for part in parts:
@@ -69,7 +73,7 @@ class JitCompiler:
         if not manifest.is_file() or not artifact.is_file():
             return None
         try:
-            meta = json.loads(manifest.read_text(encoding="utf-8"))
+            meta = json.loads(manifest.read_text(encoding="utf-8", errors="replace"))
         except (OSError, json.JSONDecodeError):
             return None
         if meta.get("artifact_sha256") != _sha256(artifact):
@@ -84,7 +88,7 @@ class JitCompiler:
         executable = self.nvcc if kind == "cubin" else self.gxx
         key, manifest, artifact, closure = self._key(kind, source, include_dirs, flags, executable)
         previous = self._fresh(manifest, artifact)
-        if previous is not None:
+        if previous is not None and (kind != "cubin" or int(previous.get("spill_bytes", -1)) == 0):
             return JitResult(key, artifact, True, int(previous.get("spill_bytes", 0)),
                              previous["artifact_sha256"], "")
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -99,18 +103,22 @@ class JitCompiler:
             for include in include_dirs:
                 command.extend(["-I", str(include)])
             command.extend(["-o", str(built), str(source)])
-            proc = subprocess.run(command, cwd=work, text=True, capture_output=True)
+            proc = subprocess.run(command, cwd=work, text=True, encoding="utf-8",
+                                  errors="replace", capture_output=True)
             log = proc.stdout + proc.stderr
             if proc.returncode != 0:
                 raise RuntimeError(f"{kind} build failed ({proc.returncode}):\n{log}")
+            spill_bytes = sum(int(x) for x in SPILL.findall(log))
+            if kind == "cubin" and spill_bytes:
+                raise RuntimeError(f"cubin has {spill_bytes} spill bytes:\n{log}")
             artifact_sha = _sha256(built)
             os.replace(built, artifact)
             meta = {"key": key, "kind": kind, "source": str(source), "flags": list(flags),
                     "closure_sha256": closure.sha256, "artifact_sha256": artifact_sha,
-                    "spill_bytes": sum(int(x) for x in SPILL.findall(log)),
-                    "dependencies": closure.digests}
+                    "spill_bytes": spill_bytes, "dependencies": closure.digests}
             temp_meta = work / "manifest.json"
-            temp_meta.write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
+            temp_meta.write_text(json.dumps(meta, indent=2, sort_keys=True),
+                                 encoding="utf-8", errors="replace")
             os.replace(temp_meta, manifest)
             return JitResult(key, artifact, False, meta["spill_bytes"], artifact_sha, log)
         finally:
@@ -125,4 +133,5 @@ class JitCompiler:
         return self._run("shared", source, include_dirs, extra_flags)
 
     def verify(self, result: JitResult) -> bool:
-        return result.artifact.is_file() and _sha256(result.artifact) == result.artifact_sha256
+        return (result.artifact.is_file() and _sha256(result.artifact) == result.artifact_sha256
+                and (result.artifact.suffix != ".cubin" or result.spill_bytes == 0))

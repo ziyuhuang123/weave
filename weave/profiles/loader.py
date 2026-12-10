@@ -23,13 +23,13 @@ def discover_profiles(data_dir: str | Path | None = None) -> tuple[Path, ...]:
 def load_profile(path: str | Path) -> HardwareProfile:
     source = Path(path)
     try:
-        raw: Any = json.loads(source.read_text(encoding="utf-8"))
+        raw: Any = json.loads(source.read_text(encoding="utf-8", errors="replace"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"{source}: unreadable profile JSON: {exc}") from None
     if not isinstance(raw, dict):
         raise ValueError(f"{source}: profile root must be a JSON object")
     try:
-        return HardwareProfile.from_dict(raw, source_path=str(source))
+        return HardwareProfile.from_dict(raw, source_path=source.as_posix())
     except (ValueError, TypeError, KeyError) as exc:
         raise ValueError(f"{source}: {exc}") from None
 

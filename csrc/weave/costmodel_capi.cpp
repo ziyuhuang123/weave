@@ -14,7 +14,8 @@ WeaveCostC weave_compute_costs(const int* hist, int n_experts, int block_m,
                                double b_mem_gbps, double b_combine_gbps,
                                double t0_us, long long dispatch_rows, double hidden,
                                double token_bytes_in, double token_bytes_out,
-                               double comp_eff) {
+                               double comp_eff, int ep, double inter, double l2_bytes,
+                               double rho0, double kappa_l2) {
     weave::CostParams p;
     p.hist = hist;
     p.n_experts = n_experts;
@@ -31,6 +32,11 @@ WeaveCostC weave_compute_costs(const int* hist, int n_experts, int block_m,
     p.token_bytes_in = token_bytes_in;
     p.token_bytes_out = token_bytes_out;
     p.comp_eff = comp_eff;
+    p.ep = ep;
+    p.inter = inter;
+    p.l2_bytes = l2_bytes;
+    p.rho0 = rho0;
+    p.kappa_l2 = kappa_l2;
     const weave::CostBreakdown r = weave::compute_costs(p);
     WeaveCostC out{r.total_us, r.dispatch_us, r.gemm_us, r.scatter_us, r.combine_us};
     return out;
