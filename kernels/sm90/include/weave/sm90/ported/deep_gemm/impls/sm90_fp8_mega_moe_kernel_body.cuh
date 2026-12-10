@@ -38,6 +38,7 @@
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/core_traits.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/core_traits_ext.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/smem_barrier_init.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/gemm_scat_handoff.cuh>
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 struct SM90MegaMoECoreRunner
     : WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS> {
@@ -710,47 +711,7 @@ struct SM90MegaMoECoreRunner
             weave_sm90_gemm_tile<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, WG_SMEM_CD_L1_STRIDE_N, decltype(advance_pipeline), decltype(arrive_empty_barrier), decltype(arrive_tail_empty_barrier), decltype(col_idx), decltype(combine_token_buffer), decltype(epilogue_thread_idx), decltype(epilogue_warp_idx), decltype(epilogue_wg_idx), decltype(full_barriers), decltype(get_scat_l2_elem_idx), decltype(hbm_chunk_count_base), decltype(hbm_chunks_done_base), decltype(hbm_enqueue_descriptor), decltype(hbm_max_chunks), decltype(hbm_scatter_slot_idx), decltype(hbm_stage_base), decltype(interleave_l1_done_base), decltype(interleave_ready_mb_queue), decltype(interleave_wave_cursor_base), decltype(is_linear1_phase), decltype(l1_tma_pending), decltype(l1_token_buffer), decltype(l1_topk_weights_buffer), decltype(l1_weights_sf), decltype(l2_sf_buffer), decltype(l2_weights_sf), decltype(lane_idx), decltype(local_expert_idx), decltype(m_block_idx), decltype(math_scat_phase), decltype(math_tail_pipe_idx), decltype(n_block_idx), decltype(num_k_blocks), decltype(phase), decltype(pool_block_idx), decltype(r_0), decltype(r_1), decltype(row_idx), decltype(scat_ever_used), decltype(scat_free_bar), decltype(scat_meta_ptr), decltype(scat_ready_bar), decltype(scat_slot_free), decltype(sm_idx), decltype(smem_a), decltype(smem_a_tail), decltype(smem_b), decltype(smem_cd_base), decltype(smem_cd_l1), decltype(smem_cd_l2), decltype(smem_cd_swap_l1_fp32), decltype(smem_cd_swap_l1_fp8), decltype(smem_expert_cache), decltype(smem_scat_l2), decltype(smem_sfa), decltype(smem_sfa_tail), decltype(stage_idx), decltype(sym_buffer), decltype(tensor_map_l1_output), decltype(valid_m), decltype(warp_idx_in_wg), decltype(workspace)>(advance_pipeline, arrive_empty_barrier, arrive_tail_empty_barrier, col_idx, combine_token_buffer, epilogue_thread_idx, epilogue_warp_idx, epilogue_wg_idx, full_barriers, get_scat_l2_elem_idx, hbm_chunk_count_base, hbm_chunks_done_base, hbm_enqueue_descriptor, hbm_max_chunks, hbm_scatter_slot_idx, hbm_stage_base, interleave_l1_done_base, interleave_ready_mb_queue, interleave_wave_cursor_base, is_linear1_phase, l1_tma_pending, l1_token_buffer, l1_topk_weights_buffer, l1_weights_sf, l2_sf_buffer, l2_weights_sf, lane_idx, local_expert_idx, m_block_idx, math_scat_phase, math_tail_pipe_idx, n_block_idx, num_k_blocks, phase, pool_block_idx, r_0, r_1, row_idx, scat_ever_used, scat_free_bar, scat_meta_ptr, scat_ready_bar, scat_slot_free, sm_idx, smem_a, smem_a_tail, smem_b, smem_cd_base, smem_cd_l1, smem_cd_l2, smem_cd_swap_l1_fp32, smem_cd_swap_l1_fp8, smem_expert_cache, smem_scat_l2, smem_sfa, smem_sfa_tail, stage_idx, sym_buffer, tensor_map_l1_output, valid_m, warp_idx_in_wg, workspace);
         });
 
-        if constexpr (kWeaveSm90DeferL1Tma) {
-            if (l1_tma_pending) {
-                if (epilogue_warp_idx == 0 and cute::elect_one_sync())
-                    ptx::tma_store_wait<0>();
-                ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                l1_tma_pending = false;
-            }
-        }
-
-        if constexpr (!MegaMoEPhase::runs_linear2) {
-            SM90_MOE_PROF_MATH_CLOSE(MegaMoEPhase, sm_idx, epilogue_wg_idx, warp_idx_in_wg, lane_idx);
-            return;
-        }
-
-        if constexpr (kHbmScatQueueActive) {
-            // Every epilogue warpgroup has published its staging chunks. Signal
-            // the throttled drainer; under chunked combine sync we skip the
-            // rendezvous and stream Combine concurrently with tail Scatter.
-            ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-            if (epilogue_thread_idx == 0u) {
-                asm volatile("fence.acq_rel.gpu;" ::: "memory");
-                ptx::red_add_rel(hbm_epilogue_done, 1u);
-            }
-            if constexpr (not kCombineSyncChunkActive) {
-                ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads,
-                                    kDispatchWithEpilogueBarrierIdx);
-            }
-        } else if constexpr (kScatDispActive) {
-            if (not scat_slot_free) {
-                sm90_fp8_mega_moe_scat_bar_wait(scat_free_bar, math_scat_phase);
-                scat_slot_free = true;
-            }
-            if (epilogue_warp_idx == 0 and lane_idx == 0) {
-                ptx::st_shared(scat_meta_ptr, 0u, 0u, 0u, 1u);
-            }
-            __syncwarp();
-            if (lane_idx == 0) {
-                sm90_fp8_mega_moe_scat_bar_arrive(scat_ready_bar);
-            }
-            ptx::sync_unaligned(kScatHandoffSyncThreads, kDispatchWithEpilogueBarrierIdx);
-        }
+        weave_sm90_gemm_scat_handoff<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kRoleMode, decltype(epilogue_thread_idx), decltype(epilogue_warp_idx), decltype(epilogue_wg_idx), decltype(hbm_epilogue_done), decltype(l1_tma_pending), decltype(lane_idx), decltype(math_scat_phase), decltype(scat_free_bar), decltype(scat_meta_ptr), decltype(scat_ready_bar), decltype(scat_slot_free), decltype(sm_idx), decltype(warp_idx_in_wg)>(epilogue_thread_idx, epilogue_warp_idx, epilogue_wg_idx, hbm_epilogue_done, l1_tma_pending, lane_idx, math_scat_phase, scat_free_bar, scat_meta_ptr, scat_ready_bar, scat_slot_free, sm_idx, warp_idx_in_wg);
         } // end kRoleMode != 3 (GEMM + Epilogue/Scatter)
         if constexpr (!MegaMoEPhase::runs_linear2 or kRoleMode == 2) {
             return;
