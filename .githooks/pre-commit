@@ -1,0 +1,3 @@
+#!/bin/sh
+# Weave V1 local L0 gate: runs the same mechanical guard as CI before every commit.
+python tools/ci/guard.py --mode pre-commit || { echo 'EDR guard rejected this commit (see gates above).'; exit 1; }
