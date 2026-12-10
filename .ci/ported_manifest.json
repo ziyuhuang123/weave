@@ -912,9 +912,9 @@
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f"
     },
     "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe_kernel_body.cuh": {
-      "lines": 6592,
-      "limit": 6592,
-      "sha256": "e2ce84cb20ad04d71fd68fbe6c4c85158c76cd8b510e65950ac2b22d02539c43",
+      "lines": 6278,
+      "limit": 6278,
+      "sha256": "8258f242f5e15bf16184d6ab8609bd20255c847a9c1615c1fb45686bfe84e564",
       "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
       "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
       "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda",
@@ -1104,6 +1104,33 @@
       "lines": 401,
       "limit": 600,
       "sha256": "e184229e57b51a08a3843197ba9bf6968d509b166dbd2184f14183c91f956a67",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/block_role.cuh": {
+      "lines": 310,
+      "limit": 600,
+      "sha256": "0d6c5c97d49dba596ea79c1f27edb392cc69452f14acbac0797df90e66f6b185",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/policy_ring.cuh": {
+      "lines": 128,
+      "limit": 600,
+      "sha256": "b929c548619db9e045bc0af3b7814ef4014fda2f4ebca68d68329c6988c126fe",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/scatter_helpers.cuh": {
+      "lines": 184,
+      "limit": 600,
+      "sha256": "f4b3160d31d80964d5f9ccb0c6fdc98cbbafb56f73a17737a71dea2f6913e082",
       "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
       "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",

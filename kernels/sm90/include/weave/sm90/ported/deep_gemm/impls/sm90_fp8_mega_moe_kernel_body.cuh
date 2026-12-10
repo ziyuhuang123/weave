@@ -9,6 +9,9 @@
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/bf16_scaled_accum_gemm_loop.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/run_flattened_combine.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/head_pull.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/policy_ring.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/block_role.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/scatter_helpers.cuh>
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 struct SM90MegaMoECoreRunner {
     template <int kRoleMode>
@@ -575,15 +578,7 @@ struct SM90MegaMoECoreRunner {
     const uint32_t weave_epoch_base = kNeedCta0Policy
         ? *reinterpret_cast<volatile uint32_t*>(&weave_control->published_epoch) : 0u;
     const auto await_policy_epoch = [&]() -> bool {
-        if constexpr (not kNeedCta0Policy) {
-            return false;
-        } else {
-            uint32_t ok = 0u;
-            if (lane_idx == 0u) {
-                ok = weave::wait_policy_epoch(weave_control, weave_epoch_base + 1u) ? 1u : 0u;
-            }
-            return __shfl_sync(0xffffffffu, ok, 0) != 0u;
-        }
+        return weave_sm90_await_policy_epoch<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(lane_idx), decltype(weave_control), decltype(weave_epoch_base)>(lane_idx, weave_control, weave_epoch_base);
     };
 #if defined(SM90_MOE_REG_COMB) && SM90_MOE_REG_COMB
     constexpr int kWeaveSm90RegCombMode = SM90_MOE_REG_COMB;
@@ -989,28 +984,11 @@ struct SM90MegaMoECoreRunner {
         dyn_phase ^= (dyn_slot == 0u);
     };
     const auto dsmem_publish_peer_ring = [&](const uint32_t& slot, const uint32_t& peer_val) {
-        const uint32_t local_smem_u32 = static_cast<uint32_t>(
-            __cvta_generic_to_shared(smem_expert_cache->dyn_tile_ring + slot));
-        uint32_t peer_dsmem_u32;
-        asm volatile(
-            "mapa.shared::cluster.u32 %0, %1, %2;\n"
-            "st.shared::cluster.u32 [%0], %3;\n"
-            "fence.acq_rel.cluster;\n"
-            : "=r"(peer_dsmem_u32)
-            : "r"(local_smem_u32), "r"(1u), "r"(peer_val)
-            : "memory"
-        );
-        dyn_ready_barriers[slot]->arrive(1u);
+        weave_sm90_dsmem_publish_peer_ring<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(dyn_ready_barriers), decltype(smem_expert_cache)>(slot, peer_val, dyn_ready_barriers, smem_expert_cache);
     };
 
     const auto load_scheduler_from_expert_cache = [&]() {
-        #pragma unroll
-        for (uint32_t i = 0; i < math::constexpr_ceil_div(kNumExpertsPerRank, 32u); ++ i) {
-            const uint32_t e = i * 32u + lane_idx;
-            scheduler.stored_num_tokens_per_expert[i] =
-                (e < kNumExpertsPerRank) ? smem_expert_cache->recv_tokens[e] : 0u;
-        }
-        __syncwarp();
+        weave_sm90_load_scheduler_from_expert_cache<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(lane_idx), decltype(scheduler), decltype(smem_expert_cache)>(lane_idx, scheduler, smem_expert_cache);
     };
 
 
@@ -1051,191 +1029,7 @@ struct SM90MegaMoECoreRunner {
     };
 
     const auto run_single_phase_blocks = [&](const bool is_l1, const int role_id, auto&& func) {
-        const uint32_t phase_block_ks = is_l1 ? (L1_SHAPE_K / BLOCK_K) : (L2_SHAPE_K / BLOCK_K);
-        const uint32_t phase_block_ns = is_l1 ? (L1_SHAPE_N / BLOCK_N) : (L2_SHAPE_N / BLOCK_N);
-        const bool phase_nmajor = is_l1 ? MegaMoEPhase::l1_nmajor_schedule : MegaMoEPhase::l2_nmajor_schedule;
-
-        if constexpr (kWeaveSm90DynSched) {
-            const uint32_t* tile_prefix = is_l1 ? smem_expert_cache->l1_tile_prefix
-                                                : smem_expert_cache->l2_tile_prefix;
-            const uint32_t total_tiles = tile_prefix[kNumExpertsPerRank];
-            if (sm_idx >= total_tiles)
-                return;
-            uint32_t* task_ptr = is_l1 ? workspace.get_l1_task_count_ptr()
-                                       : workspace.get_l2_task_count_ptr();
-
-            auto dispatch_tile_id = [&](const uint32_t& tile_id) {
-                uint32_t lo = 0u, hi = kNumExpertsPerRank;
-                while (hi - lo > 1u) {
-                    const uint32_t mid = (lo + hi) >> 1;
-                    if (tile_prefix[mid] <= tile_id) lo = mid;
-                    else hi = mid;
-                }
-                const uint32_t local_tile = tile_id - tile_prefix[lo];
-                const uint32_t local_expert_idx = smem_expert_cache->exec_expert[lo];
-                const uint32_t num_m_blocks = smem_expert_cache->m_blocks[local_expert_idx];
-                const uint32_t recv_tokens = smem_expert_cache->recv_tokens[local_expert_idx];
-                const uint32_t pool_block_offset = smem_expert_cache->pool_block_offset[local_expert_idx];
-                uint32_t m_block_idx, n_block_idx;
-                if constexpr (kWeaveSm90Mcast == 2u) {
-                    const uint32_t pair_m = num_m_blocks & ~1u;
-                    const uint32_t pair_tiles = pair_m * phase_block_ns;
-                    if (local_tile < pair_tiles) {
-                        const uint32_t raw_gm = is_l1 ? (kWeaveSm90L1GroupM > 1u ? kWeaveSm90L1GroupM : 2u)
-                                                      : (kWeaveSm90L2GroupM > 1u ? kWeaveSm90L2GroupM : 2u);
-                        const uint32_t even_gm = (raw_gm >= 2u) ? (raw_gm & ~1u) : 2u;
-                        const uint32_t tiles_per_group = even_gm * phase_block_ns;
-                        const uint32_t group_id = local_tile / tiles_per_group;
-                        const uint32_t in_group = local_tile - group_id * tiles_per_group;
-                        const uint32_t group_base_m = group_id * even_gm;
-                        const uint32_t rem_m = pair_m - group_base_m;
-                        const uint32_t eff_gm = rem_m < even_gm ? rem_m : even_gm;
-                        n_block_idx = in_group / eff_gm;
-                        m_block_idx = group_base_m + (in_group - n_block_idx * eff_gm);
-                    } else {
-                        m_block_idx = pair_m;
-                        n_block_idx = local_tile - pair_tiles;
-                    }
-                } else if constexpr (kWeaveSm90SwizzleTiles) {
-                    const uint32_t phase_group_m = is_l1 ? kWeaveSm90L1GroupM : kWeaveSm90L2GroupM;
-                    if (phase_group_m > 1u) {
-                        if (is_l1) {
-                            constexpr uint32_t kL1GroupM = kWeaveSm90L1GroupM > 1u ? kWeaveSm90L1GroupM : 4u;
-                            constexpr uint32_t kL1TilesPerGroup = kL1GroupM * (L1_SHAPE_N / BLOCK_N);
-                            const uint32_t group_id = local_tile / kL1TilesPerGroup;
-                            const uint32_t in_group = local_tile - group_id * kL1TilesPerGroup;
-                            const uint32_t group_base_m = group_id * kL1GroupM;
-                            const uint32_t rem_m = num_m_blocks - group_base_m;
-                            if (rem_m >= kL1GroupM) {
-                                n_block_idx = in_group / kL1GroupM;
-                                m_block_idx = group_base_m + (in_group - n_block_idx * kL1GroupM);
-                            } else {
-                                n_block_idx = in_group / rem_m;
-                                m_block_idx = group_base_m + (in_group - n_block_idx * rem_m);
-                            }
-                        } else {
-                            constexpr uint32_t kL2GroupM = kWeaveSm90L2GroupM > 1u ? kWeaveSm90L2GroupM : 4u;
-                            constexpr uint32_t kL2TilesPerGroup = kL2GroupM * (L2_SHAPE_N / BLOCK_N);
-                            const uint32_t group_id = local_tile / kL2TilesPerGroup;
-                            const uint32_t in_group = local_tile - group_id * kL2TilesPerGroup;
-                            const uint32_t group_base_m = group_id * kL2GroupM;
-                            const uint32_t rem_m = num_m_blocks - group_base_m;
-                            if (rem_m >= kL2GroupM) {
-                                n_block_idx = in_group / kL2GroupM;
-                                m_block_idx = group_base_m + (in_group - n_block_idx * kL2GroupM);
-                            } else {
-                                n_block_idx = in_group / rem_m;
-                                m_block_idx = group_base_m + (in_group - n_block_idx * rem_m);
-                            }
-                        }
-                    } else if (phase_nmajor) {
-                        n_block_idx = local_tile / num_m_blocks;
-                        m_block_idx = local_tile - n_block_idx * num_m_blocks;
-                    } else {
-                        m_block_idx = local_tile / phase_block_ns;
-                        n_block_idx = local_tile - m_block_idx * phase_block_ns;
-                    }
-                } else if (phase_nmajor) {
-                    n_block_idx = local_tile / num_m_blocks;
-                    m_block_idx = local_tile - n_block_idx * num_m_blocks;
-                } else {
-                    m_block_idx = local_tile / phase_block_ns;
-                    n_block_idx = local_tile - m_block_idx * phase_block_ns;
-                }
-                const uint32_t ebm = kWeaveSm90AdaptBm ? smem_expert_cache->expert_bm[local_expert_idx] : BLOCK_M;
-                const uint32_t m_start = m_block_idx * ebm;
-                const uint32_t valid_m = (kTailFuseMax > 0u and m_block_idx + 1u == num_m_blocks)
-                    ? (m_start < recv_tokens ? (recv_tokens - m_start) : 0u)
-                    : (m_start < recv_tokens ? cute::min(recv_tokens - m_start, ebm) : 0u);
-                func(is_l1, local_expert_idx, phase_block_ks, m_block_idx, n_block_idx,
-                     pool_block_offset + m_block_idx, valid_m);
-            };
-
-            if constexpr (kWeaveSm90StaticStride) {
-                for (uint32_t next_tile = sm_idx; next_tile < total_tiles; next_tile += kNumSMs) {
-                    dispatch_tile_id(next_tile);
-                }
-            } else {
-                // Wave 0 starts with deterministic sm_idx (zero atomics), then dynamic ring
-                uint32_t next_tile = sm_idx;
-                while (true) {
-                    dispatch_tile_id(next_tile);
-                    if (total_tiles <= kNumSMs)
-                        break;
-                    if constexpr (kWeaveSm90Mcast == 2u) {
-                        const uint32_t cta_rank = cute::block_rank_in_cluster();
-                        if (role_id == 1 and cta_rank == 0u) {
-                            dyn_free_barriers[dyn_slot]->wait(dyn_phase ^ 1u);
-                            if (lane_idx == 0) {
-                                next_tile = kNumSMs + ptx::atomic_add(task_ptr, 2u);
-                                ptx::st_shared(smem_expert_cache->dyn_tile_ring + dyn_slot, next_tile);
-                                dyn_ready_barriers[dyn_slot]->arrive();
-                                dsmem_publish_peer_ring(dyn_slot, next_tile + 1u);
-                            }
-                            next_tile = __shfl_sync(0xffffffff, next_tile, 0);
-                        } else {
-                            dyn_ready_barriers[dyn_slot]->wait(dyn_phase);
-                            next_tile = ptx::ld_shared(smem_expert_cache->dyn_tile_ring + dyn_slot);
-                            if (lane_idx == 0)
-                                dyn_free_barriers[dyn_slot]->arrive(0u);
-                        }
-                    } else {
-                        if (role_id == 1) {
-                            // TMA B producer fetches next global tile index
-                            dyn_free_barriers[dyn_slot]->wait(dyn_phase ^ 1u);
-                            if (lane_idx == 0) {
-                                next_tile = kNumSMs + ptx::atomic_add(task_ptr, 1u);
-                                ptx::st_shared(smem_expert_cache->dyn_tile_ring + dyn_slot, next_tile);
-                                dyn_ready_barriers[dyn_slot]->arrive();
-                            }
-                            next_tile = __shfl_sync(0xffffffff, next_tile, 0);
-                        } else {
-                            // TMA A (role_id == 0) and Role 3 warps (role_id == 2) consume next tile index
-                            dyn_ready_barriers[dyn_slot]->wait(dyn_phase);
-                            next_tile = ptx::ld_shared(smem_expert_cache->dyn_tile_ring + dyn_slot);
-                            if (lane_idx == 0)
-                                dyn_free_barriers[dyn_slot]->arrive();
-                        }
-                    }
-                    advance_dyn_ring();
-                    if (next_tile >= total_tiles)
-                        break;
-                }
-            }
-        } else {
-            if constexpr (kWeaveSm90UseExpertCache) {
-                load_scheduler_from_expert_cache();
-            } else {
-                scheduler.fetch_expert_recv_count();
-            }
-            scheduler.block_idx = sm_idx;
-            scheduler.set_expert_idx(0);
-            if (is_l1) {
-                while (scheduler.current_local_expert_idx < kNumExpertsPerRank) {
-                    if (scheduler.template fetch_next_phase_block<sched::SM90BlockPhase::Linear1>()) {
-                        scheduler.block_idx += kNumSMs;
-                        func(true, scheduler.current_local_expert_idx, L1_SHAPE_K / BLOCK_K,
-                             scheduler.m_block_idx, scheduler.n_block_idx,
-                             scheduler.get_current_pool_block_offset() + scheduler.m_block_idx,
-                             scheduler.template get_valid_m<false>());
-                    } else if (scheduler.current_local_expert_idx >= kNumExpertsPerRank) {
-                        break;
-                    }
-                }
-            } else {
-                while (scheduler.current_local_expert_idx < kNumExpertsPerRank) {
-                    if (scheduler.template fetch_next_phase_block<sched::SM90BlockPhase::Linear2>()) {
-                        scheduler.block_idx += kNumSMs;
-                        func(false, scheduler.current_local_expert_idx, L2_SHAPE_K / BLOCK_K,
-                             scheduler.m_block_idx, scheduler.n_block_idx,
-                             scheduler.get_current_pool_block_offset() + scheduler.m_block_idx,
-                             scheduler.template get_valid_m<false>());
-                    } else if (scheduler.current_local_expert_idx >= kNumExpertsPerRank) {
-                        break;
-                    }
-                }
-            }
-        }
+        weave_sm90_run_single_phase_blocks<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(advance_dyn_ring), decltype(dsmem_publish_peer_ring), decltype(dyn_free_barriers), decltype(dyn_phase), decltype(dyn_ready_barriers), decltype(dyn_slot), decltype(lane_idx), decltype(load_scheduler_from_expert_cache), decltype(scheduler), decltype(sm_idx), decltype(smem_expert_cache), decltype(workspace)>(is_l1, role_id, func, advance_dyn_ring, dsmem_publish_peer_ring, dyn_free_barriers, dyn_phase, dyn_ready_barriers, dyn_slot, lane_idx, load_scheduler_from_expert_cache, scheduler, sm_idx, smem_expert_cache, workspace);
     };
 
     uint32_t* const interleave_l1_done_base =
@@ -1921,30 +1715,14 @@ struct SM90MegaMoECoreRunner {
     };
 
     const auto for_each_selected_block_role = [&](const int role_id, const uint32_t& fused_tid, auto&& func) {
-        if constexpr (MegaMoEPhase::is_fused) {
-            // The ONLY fused path: barrier-free L1<->L2 interleave.  Every L2 tile
-            // waits only on the K-block readiness bits of the L1 tiles it consumes
-            // (red.release.gpu.or by the L1 epilogue, ld.acquire by TMA-A).
-            run_interleaved_l1_l2_blocks(role_id, fused_tid, func);
-        } else if constexpr (MegaMoEPhase::runs_linear1) {
-            SM90_MOE_PROF_ROLE_PHASE_BEGIN(MegaMoEPhase, sm_idx, role_id, fused_tid, true);
-            run_single_phase_blocks(true, role_id, func);
-            SM90_MOE_PROF_ROLE_PHASE_END(MegaMoEPhase, sm_idx, role_id, fused_tid, true);
-        } else {
-            SM90_MOE_PROF_ROLE_PHASE_BEGIN(MegaMoEPhase, sm_idx, role_id, fused_tid, false);
-            run_single_phase_blocks(false, role_id, func);
-            SM90_MOE_PROF_ROLE_PHASE_END(MegaMoEPhase, sm_idx, role_id, fused_tid, false);
-        }
+        weave_sm90_for_each_selected_block_role<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(run_interleaved_l1_l2_blocks), decltype(run_single_phase_blocks), decltype(sm_idx)>(role_id, fused_tid, func, run_interleaved_l1_l2_blocks, run_single_phase_blocks, sm_idx);
     };
 
     // Converts a cleanup range (pool block offset in this phase's BLOCK_M units and
     // #m-blocks) into l1_full_count units (WEAVE_BLOCK_M_L1) for the split L2 kernel
     // of a decoupled-BLOCK_M launch.  Identity when both phases share BLOCK_M.
     const auto to_l1_count_units = [&](uint32_t& pool_off, uint32_t& num_mb, const uint32_t num_tokens_e) {
-        if constexpr (kL1CountBlockM != BLOCK_M) {
-            pool_off = (pool_off * BLOCK_M) / kL1CountBlockM;
-            num_mb = math::ceil_div(num_tokens_e, kL1CountBlockM);
-        }
+        weave_sm90_to_l1_count_units<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>(pool_off, num_mb, num_tokens_e);
     };
 
 
@@ -1952,17 +1730,7 @@ struct SM90MegaMoECoreRunner {
     const auto get_scat_l2_elem_idx = [](const uint32_t& wg_idx,
                                          const uint32_t& row_in_wg,
                                          const uint32_t& col_in_wg) -> uint32_t {
-        if constexpr (kSwizzleScatL2) {
-            const uint32_t chunk = col_in_wg >> 3;
-            const uint32_t rem   = col_in_wg & 7u;
-            const uint32_t row_swz = kSwapABActive ? ((row_in_wg >> 1) & 7u) : (row_in_wg & 7u);
-            return wg_idx * WG_BLOCK_M * WG_BLOCK_N +
-                   row_in_wg * WG_BLOCK_N +
-                   ((chunk ^ row_swz) << 3) + rem;
-        } else {
-            return wg_idx * WG_BLOCK_M * WG_BLOCK_N +
-                   row_in_wg * WG_BLOCK_N + col_in_wg;
-        }
+        return weave_sm90_get_scat_l2_elem_idx<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>(wg_idx, row_in_wg, col_in_wg);
     };
 
     // ---- Global HBM/L2 dedup scatter staging -------------------------------
@@ -2007,21 +1775,14 @@ struct SM90MegaMoECoreRunner {
 
     const auto hbm_scatter_slot_idx = [](const uint32_t& dst_rank,
                                          const uint32_t& dst_token) -> uint32_t {
-        return dst_rank * kNumMaxTokensPerRank + dst_token;
+        return weave_sm90_hbm_scatter_slot_idx<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>(dst_rank, dst_token);
     };
 
     const auto hbm_enqueue_descriptor = [&](const uint32_t& slot,
                                             const uint32_t& dst_rank,
                                             const uint32_t& dst_token,
                                             const uint32_t& dst_topk) {
-        const uint32_t ticket = ptx::atomic_add(hbm_queue_tail, 1u);
-        auto* desc = hbm_queue_desc + ticket;
-        desc->dst_rank = dst_rank;
-        desc->token = dst_token;
-        desc->topk = dst_topk;
-        desc->reserved = slot;
-        asm volatile("st.release.gpu.global.u32 [%0], %1;"
-                     :: "l"(hbm_queue_ready + ticket), "r"(1u) : "memory");
+        weave_sm90_hbm_enqueue_descriptor<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(hbm_queue_desc), decltype(hbm_queue_ready), decltype(hbm_queue_tail)>(slot, dst_rank, dst_token, dst_topk, hbm_queue_desc, hbm_queue_ready, hbm_queue_tail);
     };
 
     // Non-blocking probe of a scatter-handoff mbarrier phase (7.2a gap Reduce):
@@ -2030,68 +1791,13 @@ struct SM90MegaMoECoreRunner {
     // result is per lane; the caller makes it warp-uniform and flips the parity.
     const auto scat_bar_try_wait = [](cutlass::arch::ClusterTransactionBarrier* bar,
                                       const uint32_t parity) -> bool {
-        uint32_t done;
-        asm volatile(
-            "{\n\t"
-            ".reg .pred P1;\n\t"
-            "mbarrier.try_wait.parity.shared::cta.b64 P1, [%1], %2, 128;\n\t"
-            "selp.u32 %0, 1, 0, P1;\n\t"
-            "}\n\t"
-            : "=r"(done)
-            : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(bar))), "r"(parity)
-            : "memory");
-        return done != 0u;
+        return weave_sm90_scat_bar_try_wait<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>(bar, parity);
     };
 
 
     // One HBM scatter-queue row: stage -> remote combine buffer, then chunk accounting.
     const auto hbm_queue_process_entry = [&](const uint32_t queue_idx) {
-        if constexpr (kHbmScatQueueActive) {
-            constexpr uint32_t kHiddenVecs = (kHidden * sizeof(nv_bfloat16)) / sizeof(uint4);
-            const auto* const stage_bytes = hbm_stage_base;
-            const layout::nv_moe::ScatterQueueDesc desc = hbm_queue_desc[queue_idx];
-            SM90_MOE_PROF_DISP_SCAT_BEGIN(MegaMoEPhase, sm_idx, warp_idx, lane_idx,
-                                     kNumDispatchWarps, desc.token / BLOCK_M,
-                                     desc.topk);
-            const uint64_t stage_off =
-                static_cast<uint64_t>(desc.reserved) * kHidden * sizeof(nv_bfloat16);
-            const auto* src_vec = reinterpret_cast<const uint4*>(stage_bytes + stage_off);
-            const auto dst_token =
-                combine_token_buffer.get_rank_buffer(desc.topk)
-                    .get_data_buffer(desc.token);
-            auto* dst_vec = reinterpret_cast<uint4*>(
-                sym_buffer.map(dst_token.get_base_ptr(), desc.dst_rank));
-            #pragma unroll 4
-            for (uint32_t v = lane_idx; v < kHiddenVecs; v += 32u) {
-                dst_vec[v] = src_vec[v];
-            }
-            __syncwarp();
-            if (lane_idx == 0u) {
-                hbm_queue_ready[queue_idx] = 0u;
-                if constexpr (kCombineSyncChunkActive) {
-                    const uint32_t chunk_id = desc.token / kCombineSyncChunk;
-                    // Flush this warp's NVLink stores to system visibility before
-                    // incrementing the cheap local L2 chunk counter.
-                    ptx::fence_acq_rel_sys();
-                    auto* sent_ptr = workspace.get_combine_chunk_sent_ptr(desc.dst_rank, chunk_id);
-                    const uint32_t prev_sent = ptx::atomic_add_acq_rel_gpu(sent_ptr, 1u);
-                    auto* exp_ptr = workspace.get_combine_chunk_expected_ptr(desc.dst_rank, chunk_id);
-                    const uint32_t expected = *exp_ptr;
-                    if (prev_sent + 1u == expected) {
-                        *sent_ptr = 0u;
-                        *exp_ptr = 0u;
-                        auto* remote_ready = sym_buffer.map(
-                            workspace.get_combine_chunk_ready_ptr(chunk_id), desc.dst_rank);
-                        asm volatile("red.release.sys.global.add.u32 [%0], 1;"
-                                     :: "l"(remote_ready) : "memory");
-                    }
-                }
-                ptx::red_add_rel(hbm_queue_completed, 1u);
-            }
-            SM90_MOE_PROF_DISP_SCAT_END(MegaMoEPhase, sm_idx, warp_idx, lane_idx,
-                                   kNumDispatchWarps, desc.token / BLOCK_M,
-                                   desc.topk);
-        }
+        weave_sm90_hbm_queue_process_entry<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(combine_token_buffer), decltype(hbm_queue_completed), decltype(hbm_queue_desc), decltype(hbm_queue_ready), decltype(hbm_stage_base), decltype(lane_idx), decltype(sm_idx), decltype(sym_buffer), decltype(warp_idx), decltype(workspace)>(queue_idx, combine_token_buffer, hbm_queue_completed, hbm_queue_desc, hbm_queue_ready, hbm_stage_base, lane_idx, sm_idx, sym_buffer, warp_idx, workspace);
     };
 
     // Non-blocking HBM queue claim (warp-uniform result): a queue index, kQueueNone
@@ -2099,27 +1805,7 @@ struct SM90MegaMoECoreRunner {
     // published and the queue is empty.
     constexpr uint32_t kQueueNone = 0xffffffffu, kQueueDrained = 0xfffffffeu;
     const auto hbm_queue_try_claim = [&]() -> uint32_t {
-        uint32_t result = kQueueNone;
-        if constexpr (kHbmScatQueueActive) {
-            if (lane_idx == 0u) {
-                const uint32_t head = ptx::ld_acq(hbm_queue_head);
-                uint32_t tail = ptx::ld_acq(hbm_queue_tail);
-                if (head < tail) {
-                    if (atomicCAS(hbm_queue_head, head, head + 1u) == head) {
-                        while (ptx::ld_acq(hbm_queue_ready + head) == 0u) {
-                            __nanosleep(50);
-                        }
-                        result = head;
-                    }
-                } else if (ptx::ld_acq(hbm_epilogue_done) >= kNumSMs) {
-                    tail = ptx::ld_acq(hbm_queue_tail);
-                    if (head >= tail)
-                        result = kQueueDrained;
-                }
-            }
-            result = __shfl_sync(0xffffffffu, result, 0);
-        }
-        return result;
+        return weave_sm90_hbm_queue_try_claim<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(hbm_epilogue_done), decltype(hbm_queue_head), decltype(hbm_queue_ready), decltype(hbm_queue_tail), decltype(lane_idx)>(hbm_epilogue_done, hbm_queue_head, hbm_queue_ready, hbm_queue_tail, lane_idx);
     };
 
     // ---- Chunked stream Combine Reduce, shared by the epilogue warps and the ----
