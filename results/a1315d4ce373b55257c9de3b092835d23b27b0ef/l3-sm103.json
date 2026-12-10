@@ -1,0 +1,51 @@
+{
+  "cards": 2,
+  "compile": {
+    "reason": "",
+    "status": "not_run"
+  },
+  "cos": 0.9999999999999998,
+  "ep2": {
+    "log_tail": "^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/multiprocessing/spawn.py\", line 131, in _main\n    prepare(preparation_data)\n  File \"/usr/lib/python3.12/multiprocessing/spawn.py\", line 246, in prepare\n    _fixup_main_from_path(data['init_main_from_path'])\n  File \"/usr/lib/python3.12/multiprocessing/spawn.py\", line 297, in _fixup_main_from_path\n    main_content = runpy.run_path(main_path,\n                   ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"<frozen runpy>\", line 285, in run_path\n  File \"<frozen runpy>\", line 254, in _get_code_from_file\nFileNotFoundError: [Errno 2] No such file or directory: '/root/weave_ci/a1315d4ce373b55257c9de3b092835d23b27b0ef/<stdin>'\nW1210 21:07:59.143000 317831 torch/multiprocessing/spawn.py:165] Terminating process 318013 via signal SIGTERM\nTraceback (most recent call last):\n  File \"<stdin>\", line 30, in <module>\n  File \"/usr/local/lib/python3.12/dist-packages/torch/multiprocessing/spawn.py\", line 340, in spawn\n    return start_processes(fn, args, nprocs, join, daemon, start_method=\"spawn\")\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/dist-packages/torch/multiprocessing/spawn.py\", line 296, in start_processes\n    while not context.join():\n              ^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/dist-packages/torch/multiprocessing/spawn.py\", line 200, in join\n    raise ProcessExitedException(\ntorch.multiprocessing.spawn.ProcessExitedException: process 0 terminated with exit code 1\n",
+    "status": "fail"
+  },
+  "finished_at": "2026-12-10T13:08:32Z",
+  "gpu_id": 2,
+  "gpu_ids": [
+    2,
+    4
+  ],
+  "gpu_names": [
+    "NVIDIA L20D",
+    "NVIDIA L20D"
+  ],
+  "layer": "l3",
+  "max_abs_err": 0.0,
+  "note": "EP2 cross-card smoke failed",
+  "pass": false,
+  "platform": "sm103",
+  "ratio": 0.9996833994777123,
+  "real_test": {
+    "reason": "runner rc=1 (internal gate failed)",
+    "runner": "tests/gpu/run_l3_sm103_ep2_abba.py",
+    "status": "fail"
+  },
+  "schema": "weave-gpu-gate/1",
+  "sha": "a1315d4ce373b55257c9de3b092835d23b27b0ef",
+  "smoke": {
+    "failed": 0,
+    "log_tail": "5e1eb5df62613a8ae7b440c3a033fa53659839\"\n        },\n        \"v1\": {\n          \"cubin_sha256\": \"ce26e497bdfc391d35a38db9babcfb10329df23c35df316dfa25ab584e752598\",\n          \"entry_resolved\": \"/root/weave_ci/a1315d4ce373b55257c9de3b092835d23b27b0ef/kernels/sm103/include/weave/sm103/ported/impls/mega_moe_kernel_body.cuh\",\n          \"include_dirs\": [\n            \"/tmp/l3_sm103_ep2_55n9r52z/rank1/v1_overlay/include\"\n          ],\n          \"sass_sha256\": \"533ce7b301c9369477aef45c23146566988503995084029a4294b41b5caac3cd\"\n        }\n      },\n      \"cos\": 1.0,\n      \"cos_ref\": 0.999578595161438,\n      \"max_abs_err\": 0.0,\n      \"provenance\": {\n        \"ported_files\": 29,\n        \"v1_entry\": \"/root/weave_ci/a1315d4ce373b55257c9de3b092835d23b27b0ef/kernels/sm103/include/weave/sm103/ported/impls/mega_moe_kernel_body.cuh\",\n        \"v1_ported_sha256\": \"e73bf80119b96f6a9775d72bf1337b6431d8081c3bcf51c2558cf9b213ff6fe2\"\n      },\n      \"rank\": 1,\n      \"ratio\": 0.9996833994777123,\n      \"sass_identical\": false,\n      \"status\": \"pass\",\n      \"v0_us\": 151.60000324249268,\n      \"v1_us\": 151.5520066022873\n    }\n  ],\n  \"ratio\": 0.9996833994777123,\n  \"schema\": \"weave-l3-sm103-ep2-abba/1\",\n  \"shape\": {\n    \"E\": 64,\n    \"H\": 6144,\n    \"I\": 3072,\n    \"K\": 4,\n    \"S_per_rank\": 8,\n    \"ep\": 2\n  },\n  \"started_at\": \"2026-12-10T13:08:05Z\",\n  \"status\": \"fail\",\n  \"thresholds\": {\n    \"max_abs_err\": 0.02,\n    \"max_ratio\": 1.05,\n    \"min_cos\": 0.99\n  },\n  \"v0_us\": 151.60000324249268,\n  \"v1_us\": 151.5520066022873\n}\n",
+    "skipped": 0,
+    "status": "skipped",
+    "tests": 0
+  },
+  "started_at": "2026-12-10T13:07:54Z",
+  "status": "fail",
+  "thresholds": {
+    "max_abs_err": 0.02,
+    "max_ratio": 1.05,
+    "min_cos": 0.99
+  },
+  "v0_us": 151.60000324249268,
+  "v1_us": 151.5520066022873
+}

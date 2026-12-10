@@ -4,6 +4,7 @@ Written by `tools/ci/agentmail_gpu_bridge.py`; one row per (commit, layer).
 
 | sha | layer | platform | status | cos | v1_us | v0_us | ratio | cards | finished |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| a1315d4ce373 | l3 | sm103 | fail | 1.00000 | 151.55 | 151.60 | 1.000 | 2,4 | 2026-12-10T13:08:32Z |
 | 93822b885428 | l2 | sm103 | pass | 1.00000 | 258.10 | 258.05 | 1.000 | 1 | 2026-12-10T10:59:40Z |
 | 9cf63a45cb67 | l2 | sm103 | fail | - | - | - | - | 6 | 2026-12-10T10:55:40Z |
 | e6085b0bd0f6 | l3 | sm103 | error | - | - | - | - | - |  |
