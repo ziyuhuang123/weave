@@ -40,6 +40,7 @@
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/smem_barrier_init.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/gemm_scat_handoff.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/dispatch_idle_warps.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/tma_b_tile.cuh>
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 struct SM90MegaMoECoreRunner
     : WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS> {
@@ -570,47 +571,7 @@ struct SM90MegaMoECoreRunner
                 const uint32_t& num_k_blocks,
                 const uint32_t& m_block_idx, const uint32_t& n_block_idx,
                 const uint32_t& pool_block_idx, const uint32_t& valid_m) {
-            const auto tensor_map_b_ptr =
-                !is_linear1_phase ? &tensor_map_l2_weights : &tensor_map_l1_weights;
-
-            const uint32_t shape_n = !is_linear1_phase ? L2_SHAPE_N : L1_SHAPE_N;
-            const uint32_t mcast_b =
-                (kWeaveSm90Mcast == 2u and m_block_idx < (smem_expert_cache->m_blocks[local_expert_idx] & ~1u))
-                    ? 2u : 1u;
-
-            SM90_MOE_PROF_TMA_TILE_LOAD_BEGIN(MegaMoEPhase, sm_idx, lane_idx, kWeaveSm90ProfTrackTmaB,
-                                         is_linear1_phase, local_expert_idx, m_block_idx, n_block_idx);
-            for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-                empty_barriers[stage_idx]->wait(phase ^ 1);
-
-                if (cute::elect_one_sync()) {
-                    const uint32_t n_idx = local_expert_idx * shape_n + n_block_idx * BLOCK_N;
-                    const uint32_t k_idx = k_block_idx * BLOCK_K;
-
-                    // TMA load B in independent BK128 x BN<=256 planes. The
-                    // tensor-map box limit requires two N planes for BN512.
-                    #pragma unroll
-                    for (uint32_t k_tile = 0; k_tile < kNumTMATilesPerStage; ++ k_tile) {
-                        #pragma unroll
-                        for (uint32_t n_tile = 0;
-                             n_tile < kNumTMANTilesPerStage; ++ n_tile) {
-                            tma::copy<kTMATileK, kTMATileN, kSwizzleBMode, b_dtype_t>(
-                                tensor_map_b_ptr, full_barriers[stage_idx],
-                                smem_b[stage_idx] +
-                                    k_tile * LOAD_BLOCK_N * kTMATileK +
-                                    n_tile * kTMATileN * kTMATileK,
-                                k_idx + k_tile * kTMATileK,
-                                n_idx + n_tile * kTMATileN,
-                                mcast_b);
-                        }
-                    }
-
-                    full_barriers[stage_idx]->arrive_and_expect_tx(SMEM_B_SIZE_PER_STAGE);
-                }
-                __syncwarp();
-            }
-            SM90_MOE_PROF_TMA_TILE_LOAD_END(MegaMoEPhase, sm_idx, lane_idx, kWeaveSm90ProfTrackTmaB,
-                                       is_linear1_phase, local_expert_idx, m_block_idx, n_block_idx);
+            weave_sm90_tma_b_tile<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(advance_pipeline), decltype(empty_barriers), decltype(full_barriers), decltype(is_linear1_phase), decltype(lane_idx), decltype(local_expert_idx), decltype(m_block_idx), decltype(n_block_idx), decltype(num_k_blocks), decltype(phase), decltype(pool_block_idx), decltype(sm_idx), decltype(smem_b), decltype(smem_expert_cache), decltype(stage_idx), decltype(tensor_map_l1_weights), decltype(tensor_map_l2_weights), decltype(valid_m)>(advance_pipeline, empty_barriers, full_barriers, is_linear1_phase, lane_idx, local_expert_idx, m_block_idx, n_block_idx, num_k_blocks, phase, pool_block_idx, sm_idx, smem_b, smem_expert_cache, stage_idx, tensor_map_l1_weights, tensor_map_l2_weights, valid_m);
         });
         if constexpr (kWeaveSm90Mcast == 2u) {
             for (uint32_t i = 0; i < kNumStages; advance_pipeline(i))
