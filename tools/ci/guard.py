@@ -5,7 +5,7 @@ from pathlib import Path
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 PUBLIC_KNOBS = {"WEAVE_DEDUP_MODE", "WEAVE_REG_PULL_BYTES", "WEAVE_WARP_SPLIT",
                 "WEAVE_COMM_SMS", "WEAVE_V_HEAD", "WEAVE_SCATTER_OWNER",
-                "WEAVE_DEBUG_OVERRIDE"}
+                "WEAVE_DEBUG_OVERRIDE", "WEAVE_CI_STATUS_TOKEN"}
 PROD_EXT = {".py", ".hpp", ".cpp", ".cu", ".cuh"}
 LINE_LIMIT = {".py": 500, ".hpp": 500, ".cpp": 500, ".cu": 600, ".cuh": 600}
 ENV_IN_USE = re.compile(r"\bWEAVE_[A-Z0-9_]+\b")
