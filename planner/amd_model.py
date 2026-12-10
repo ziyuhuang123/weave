@@ -129,7 +129,11 @@ def stage_coeffs(profile: HardwareProfile, workload: Workload, plan: WeavePlan) 
     model, hw = profile.model, profile.hw
     b_w, b_a, b_o = byte_widths(workload.mma_type)
     warps = 8 if plan.comm_ratio == "0-8" else 4
-    d_sms = hw.num_sms if plan.dispatch_active_sms <= 0 else min(plan.dispatch_active_sms, hw.num_sms)
+    if plan.dispatch_active_sms > 0:
+        d_sms = min(int(plan.dispatch_active_sms), hw.num_sms)
+    else:
+        knee = hw.dispatch_active_sms(warps)
+        d_sms = hw.num_sms if knee <= 0 else min(knee, hw.num_sms)
     row_bytes = int(round(workload.hidden * b_a))
     q = hw.reg_pull_bytes(warps, row_bytes=row_bytes) or 2048
     b_in = min(hw.b_in(d_sms, warps), d_sms * warps * hw.b_w(q)) * model.in_eff(warps)

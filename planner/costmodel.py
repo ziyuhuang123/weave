@@ -37,8 +37,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from probe.hwprobe import HardwareProfile
 from .gemm_curve import GemmCurve, route_a_tau_us, task_counts
-from .plan import BM_CHOICES, GEMM_PARAM_NAMES, WeavePlan, comm_warps, derive_gemm_config, \
-    resolved_active_sms
+from .plan import BM_CHOICES, GEMM_PARAM_NAMES, WeavePlan, comm_warps, derive_gemm_config
 
 CLUSTER_N = 256
 MAX_ROWS = 512
@@ -267,7 +266,12 @@ def stage2_coeffs(profile: HardwareProfile, workload: Workload, plan: WeavePlan)
     hw, model = profile.hw, profile.model
     b_w, b_a, b_o = byte_widths(workload.mma_type)
     warps = comm_warps(plan)
-    d_sms = resolved_active_sms(plan, hw.num_sms)
+    if plan.dispatch_active_sms > 0:
+        d_sms = min(int(plan.dispatch_active_sms), hw.num_sms)
+    else:
+        # 0 is "auto": the measured 95%-ingress knee (V0 _active_sms), or every SM.
+        knee = hw.dispatch_active_sms(warps)
+        d_sms = hw.num_sms if knee <= 0 else min(knee, hw.num_sms)
     row_bytes = int(round(workload.hidden * b_a))
     q = hw.reg_pull_bytes(warps, row_bytes=row_bytes)
     if q <= 0:
