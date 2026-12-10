@@ -12,6 +12,10 @@
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/policy_ring.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/block_role.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/scatter_helpers.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/stream_combine.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/stream_smem_engine.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/all_idle_reg_combine.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/interleaved_tiles.cuh>
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 struct SM90MegaMoECoreRunner {
     template <int kRoleMode>
@@ -1055,170 +1059,15 @@ struct SM90MegaMoECoreRunner {
         uint32_t* const ready_l2_avail_ptr = workspace.get_shared_l2_task_count_ptr();
 
         auto dispatch_interleaved_l1 = [&](const uint32_t& tile_id) {
-            uint32_t lo = 0u, hi = kNumExpertsPerRank;
-            while (hi - lo > 1u) {
-                const uint32_t mid = (lo + hi) >> 1;
-                if (smem_expert_cache->l1_tile_prefix[mid] <= tile_id) lo = mid;
-                else hi = mid;
-            }
-            const uint32_t local_tile = tile_id - smem_expert_cache->l1_tile_prefix[lo];
-            const uint32_t local_expert_idx = smem_expert_cache->exec_expert[lo];
-            const uint32_t num_m_blocks = smem_expert_cache->m_blocks[local_expert_idx];
-            const uint32_t recv_tokens = smem_expert_cache->recv_tokens[local_expert_idx];
-            const uint32_t pool_block_offset = smem_expert_cache->pool_block_offset[local_expert_idx];
-            uint32_t m_block_idx, n_block_idx;
-            if constexpr (kWeaveSm90Mcast == 2u) {
-                const uint32_t pair_m = num_m_blocks & ~1u;
-                const uint32_t pair_tiles = pair_m * kL1BlockNs;
-                if (local_tile < pair_tiles) {
-                    constexpr uint32_t kRawGm = kWeaveSm90L1GroupM > 1u ? kWeaveSm90L1GroupM : 2u;
-                    constexpr uint32_t kEvenGm = (kRawGm >= 2u) ? (kRawGm & ~1u) : 2u;
-                    const uint32_t tiles_per_group = kEvenGm * kL1BlockNs;
-                    const uint32_t group_id = local_tile / tiles_per_group;
-                    const uint32_t in_group = local_tile - group_id * tiles_per_group;
-                    const uint32_t group_base_m = group_id * kEvenGm;
-                    const uint32_t rem_m = pair_m - group_base_m;
-                    const uint32_t eff_gm = rem_m < kEvenGm ? rem_m : kEvenGm;
-                    n_block_idx = in_group / eff_gm;
-                    m_block_idx = group_base_m + (in_group - n_block_idx * eff_gm);
-                } else {
-                    m_block_idx = pair_m;
-                    n_block_idx = local_tile - pair_tiles;
-                }
-            } else if constexpr (kWeaveSm90SwizzleTiles and (kWeaveSm90L1GroupM > 1u)) {
-                constexpr uint32_t kL1GroupM = kWeaveSm90L1GroupM > 1u ? kWeaveSm90L1GroupM : 4u;
-                constexpr uint32_t kL1TilesPerGroup = kL1GroupM * kL1BlockNs;
-                const uint32_t group_id = local_tile / kL1TilesPerGroup;
-                const uint32_t in_group = local_tile - group_id * kL1TilesPerGroup;
-                const uint32_t group_base_m = group_id * kL1GroupM;
-                const uint32_t rem_m = num_m_blocks - group_base_m;
-                if (rem_m >= kL1GroupM) {
-                    n_block_idx = in_group / kL1GroupM;
-                    m_block_idx = group_base_m + (in_group - n_block_idx * kL1GroupM);
-                } else {
-                    n_block_idx = in_group / rem_m;
-                    m_block_idx = group_base_m + (in_group - n_block_idx * rem_m);
-                }
-            } else if constexpr (MegaMoEPhase::l1_nmajor_schedule) {
-                n_block_idx = local_tile / num_m_blocks;
-                m_block_idx = local_tile - n_block_idx * num_m_blocks;
-            } else {
-                m_block_idx = local_tile / kL1BlockNs;
-                n_block_idx = local_tile - m_block_idx * kL1BlockNs;
-            }
-            const uint32_t ebm = kWeaveSm90AdaptBm ? smem_expert_cache->expert_bm[local_expert_idx] : BLOCK_M;
-            const uint32_t m_start = m_block_idx * ebm;
-            const uint32_t valid_m = (kTailFuseMax > 0u and m_block_idx + 1u == num_m_blocks)
-                ? (m_start < recv_tokens ? (recv_tokens - m_start) : 0u)
-                : (m_start < recv_tokens ? cute::min(recv_tokens - m_start, ebm) : 0u);
-            SM90_MOE_PROF_INTERLEAVE_TILE_BEGIN(MegaMoEPhase, sm_idx, role_id, fused_tid, true);
-            func(true, local_expert_idx, kL1BlockKs, m_block_idx, n_block_idx,
-                 pool_block_offset + m_block_idx, valid_m);
-            SM90_MOE_PROF_INTERLEAVE_TILE_END(MegaMoEPhase, sm_idx, role_id, fused_tid, true);
+            weave_sm90_dispatch_interleaved_l1<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(func), decltype(fused_tid), decltype(kL1BlockKs), decltype(kL1BlockNs), decltype(role_id), decltype(sm_idx), decltype(smem_expert_cache)>(tile_id, func, fused_tid, kL1BlockKs, kL1BlockNs, role_id, sm_idx, smem_expert_cache);
         };
 
         auto dispatch_interleaved_l2_direct_tile = [&](const uint32_t& l2_tile_id) {
-            uint32_t lo = 0u, hi = kNumExpertsPerRank;
-            while (hi - lo > 1u) {
-                const uint32_t mid = (lo + hi) >> 1;
-                if (smem_expert_cache->l2_tile_prefix[mid] <= l2_tile_id) lo = mid;
-                else hi = mid;
-            }
-            const uint32_t local_tile = l2_tile_id - smem_expert_cache->l2_tile_prefix[lo];
-            const uint32_t local_expert_idx = smem_expert_cache->exec_expert[lo];
-            const uint32_t num_m_blocks = smem_expert_cache->m_blocks[local_expert_idx];
-            const uint32_t recv_tokens = smem_expert_cache->recv_tokens[local_expert_idx];
-            const uint32_t pool_block_offset = smem_expert_cache->pool_block_offset[local_expert_idx];
-            uint32_t m_block_idx, n_block_idx;
-            if constexpr (kWeaveSm90Mcast == 2u) {
-                const uint32_t pair_m = num_m_blocks & ~1u;
-                const uint32_t pair_tiles = pair_m * kL2BlockNs;
-                if (local_tile < pair_tiles) {
-                    constexpr uint32_t kRawGm = kWeaveSm90L2GroupM > 1u ? kWeaveSm90L2GroupM : 2u;
-                    constexpr uint32_t kEvenGm = (kRawGm >= 2u) ? (kRawGm & ~1u) : 2u;
-                    const uint32_t tiles_per_group = kEvenGm * kL2BlockNs;
-                    const uint32_t group_id = local_tile / tiles_per_group;
-                    const uint32_t in_group = local_tile - group_id * tiles_per_group;
-                    const uint32_t group_base_m = group_id * kEvenGm;
-                    const uint32_t rem_m = pair_m - group_base_m;
-                    const uint32_t eff_gm = rem_m < kEvenGm ? rem_m : kEvenGm;
-                    n_block_idx = in_group / eff_gm;
-                    m_block_idx = group_base_m + (in_group - n_block_idx * eff_gm);
-                } else {
-                    m_block_idx = pair_m;
-                    n_block_idx = local_tile - pair_tiles;
-                }
-            } else if constexpr (kWeaveSm90SwizzleTiles and (kWeaveSm90L2GroupM > 1u)) {
-                constexpr uint32_t kL2GroupM = kWeaveSm90L2GroupM > 1u ? kWeaveSm90L2GroupM : 4u;
-                constexpr uint32_t kL2TilesPerGroup = kL2GroupM * kL2BlockNs;
-                const uint32_t group_id = local_tile / kL2TilesPerGroup;
-                const uint32_t in_group = local_tile - group_id * kL2TilesPerGroup;
-                const uint32_t group_base_m = group_id * kL2GroupM;
-                const uint32_t rem_m = num_m_blocks - group_base_m;
-                if (rem_m >= kL2GroupM) {
-                    n_block_idx = in_group / kL2GroupM;
-                    m_block_idx = group_base_m + (in_group - n_block_idx * kL2GroupM);
-                } else {
-                    n_block_idx = in_group / rem_m;
-                    m_block_idx = group_base_m + (in_group - n_block_idx * rem_m);
-                }
-            } else if constexpr (MegaMoEPhase::l2_nmajor_schedule) {
-                n_block_idx = local_tile / num_m_blocks;
-                m_block_idx = local_tile - n_block_idx * num_m_blocks;
-            } else {
-                m_block_idx = local_tile / kL2BlockNs;
-                n_block_idx = local_tile - m_block_idx * kL2BlockNs;
-            }
-            const uint32_t ebm = kWeaveSm90AdaptBm ? smem_expert_cache->expert_bm[local_expert_idx] : BLOCK_M;
-            const uint32_t m_start = m_block_idx * ebm;
-            const uint32_t valid_m = (kTailFuseMax > 0u and m_block_idx + 1u == num_m_blocks)
-                ? (m_start < recv_tokens ? (recv_tokens - m_start) : 0u)
-                : (m_start < recv_tokens ? cute::min(recv_tokens - m_start, ebm) : 0u);
-            SM90_MOE_PROF_INTERLEAVE_TILE_BEGIN(MegaMoEPhase, sm_idx, role_id, fused_tid, false);
-            func(false, local_expert_idx, kL2BlockKs, m_block_idx, n_block_idx,
-                 pool_block_offset + m_block_idx, valid_m);
-            SM90_MOE_PROF_INTERLEAVE_TILE_END(MegaMoEPhase, sm_idx, role_id, fused_tid, false);
+            weave_sm90_dispatch_interleaved_l2_direct_tile<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(func), decltype(fused_tid), decltype(kL2BlockKs), decltype(kL2BlockNs), decltype(role_id), decltype(sm_idx), decltype(smem_expert_cache)>(l2_tile_id, func, fused_tid, kL2BlockKs, kL2BlockNs, role_id, sm_idx, smem_expert_cache);
         };
 
         auto dispatch_interleaved_l2 = [&](const uint32_t& l2_seq_tile, const uint32_t& packed_desc) {
-            const uint32_t local_expert_idx = (packed_desc >> 20) - 1u;
-            const uint32_t ord_idx = packed_desc & 0xfffffu;
-            const uint32_t in_mb_n = l2_seq_tile % kL2BlockNs;
-            const uint32_t num_m_blocks = smem_expert_cache->m_blocks[local_expert_idx];
-            const uint32_t recv_tokens = smem_expert_cache->recv_tokens[local_expert_idx];
-            const uint32_t pool_block_offset = smem_expert_cache->pool_block_offset[local_expert_idx];
-            uint32_t m_block_idx = ord_idx;
-            uint32_t n_block_idx = in_mb_n;
-            if constexpr (kWeaveSm90InterleaveMode != 3) {
-                const uint32_t local_tile = ord_idx * kL2BlockNs + in_mb_n;
-                if constexpr (kWeaveSm90SwizzleTiles and (kWeaveSm90L2GroupM > 1u)) {
-                    constexpr uint32_t kL2GroupM = kWeaveSm90L2GroupM > 1u ? kWeaveSm90L2GroupM : 4u;
-                    constexpr uint32_t kL2TilesPerGroup = kL2GroupM * kL2BlockNs;
-                    const uint32_t group_id = local_tile / kL2TilesPerGroup;
-                    const uint32_t in_group = local_tile - group_id * kL2TilesPerGroup;
-                    const uint32_t group_base_m = group_id * kL2GroupM;
-                    const uint32_t rem_m = num_m_blocks - group_base_m;
-                    if (rem_m >= kL2GroupM) {
-                        n_block_idx = in_group / kL2GroupM;
-                        m_block_idx = group_base_m + (in_group - n_block_idx * kL2GroupM);
-                    } else {
-                        n_block_idx = in_group / rem_m;
-                        m_block_idx = group_base_m + (in_group - n_block_idx * rem_m);
-                    }
-                } else if constexpr (MegaMoEPhase::l2_nmajor_schedule) {
-                    n_block_idx = local_tile / num_m_blocks;
-                    m_block_idx = local_tile - n_block_idx * num_m_blocks;
-                }
-            }
-            const uint32_t ebm = kWeaveSm90AdaptBm ? smem_expert_cache->expert_bm[local_expert_idx] : BLOCK_M;
-            const uint32_t m_start = m_block_idx * ebm;
-            const uint32_t valid_m = (kTailFuseMax > 0u and m_block_idx + 1u == num_m_blocks)
-                ? (m_start < recv_tokens ? (recv_tokens - m_start) : 0u)
-                : (m_start < recv_tokens ? cute::min(recv_tokens - m_start, ebm) : 0u);
-            SM90_MOE_PROF_INTERLEAVE_TILE_BEGIN(MegaMoEPhase, sm_idx, role_id, fused_tid, false);
-            func(false, local_expert_idx, kL2BlockKs, m_block_idx, n_block_idx,
-                 pool_block_offset + m_block_idx, valid_m);
-            SM90_MOE_PROF_INTERLEAVE_TILE_END(MegaMoEPhase, sm_idx, role_id, fused_tid, false);
+            weave_sm90_dispatch_interleaved_l2<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(func), decltype(fused_tid), decltype(kL2BlockKs), decltype(kL2BlockNs), decltype(role_id), decltype(sm_idx), decltype(smem_expert_cache)>(l2_seq_tile, packed_desc, func, fused_tid, kL2BlockKs, kL2BlockNs, role_id, sm_idx, smem_expert_cache);
         };
 
         if constexpr (kWeaveSm90InterleaveMode == 7) {
@@ -1814,22 +1663,7 @@ struct SM90MegaMoECoreRunner {
     // warps after them.  Every (token, sub-chunk) item of a ready chunk is reduced by
     // exactly one participant (static stride kTotalStreamWarps), zero SMEM.
     const auto stream_combine_mask = [&](const uint32_t& token_idx) -> uint32_t {
-        const int stored_topk_slot_idx = lane_idx < kNumTopk ?
-            static_cast<int>(__ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() + token_idx * kNumTopk + lane_idx)) : -1;
-        uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
-        if constexpr (kDedupScatActive) {
-            bool keep_slot = false;
-            if (stored_topk_slot_idx >= 0) {
-                const uint32_t slot_dst_rank = static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank;
-                const uint32_t peer_mask = __match_any_sync(total_mask, slot_dst_rank);
-                const uint32_t leader_lane = static_cast<uint32_t>(__ffs(peer_mask) - 1);
-                keep_slot = kHbmScatQueueActive
-                    ? (lane_idx == leader_lane)
-                    : ((slot_dst_rank == sym_buffer.rank_idx) or (lane_idx == leader_lane));
-            }
-            total_mask = __ballot_sync(0xffffffff, keep_slot);
-        }
-        return total_mask;
+        return weave_sm90_stream_combine_mask<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(input_topk_idx_buffer), decltype(lane_idx), decltype(sym_buffer)>(token_idx, input_topk_idx_buffer, lane_idx, sym_buffer);
     };
     // stream_stride is the live participant count: kTotalStreamWarps when the
     // Tier-3 gate keeps the dedicated Reduce lanes, kNumSMs*kNumEpilogueWarps
@@ -1839,105 +1673,7 @@ struct SM90MegaMoECoreRunner {
     const auto stream_reduce_token_range = [&](const uint32_t my_warp_gid,
                                                const uint32_t tok_lo, const uint32_t tok_hi,
                                                const uint32_t stream_stride) {
-        if constexpr (kCombineSyncChunkActive) {
-            constexpr uint32_t kElemsPerVector = 8u;
-            constexpr uint32_t kNumBF16PairsPerVector = kElemsPerVector / 2u;
-            constexpr uint32_t kFineChunks = kHidden / 256u;
-            constexpr uint32_t kDualChunks = ((kHidden % 512u) == 0u) ? (kHidden / 512u) : kFineChunks;
-            constexpr uint32_t kStreamChunks =
-                ((kCombineSyncChunk * kFineChunks) <= kTotalStreamWarps) ? kFineChunks : kDualChunks;
-            constexpr uint32_t kStreamInputBytes = kCombineInputHiddenBytes / kStreamChunks;
-            constexpr uint32_t kStreamOutputBytes = kCombineOutputHiddenBytes / kStreamChunks;
-            constexpr uint32_t kStreamVecsPerLane = (kHidden / kStreamChunks) / (32u * kElemsPerVector);
-            static_assert(kStreamVecsPerLane <= 2u, "Chunked stream combine expects <= 2 uint4 per lane");
-            const bool y_aligned_16 = (reinterpret_cast<uintptr_t>(y) & 15u) == 0u;
-                const uint32_t range_tokens = tok_hi - tok_lo;
-                const uint32_t total_items = range_tokens * kStreamChunks;
-                uint32_t cached_token = 0xffffffffu;
-                uint32_t cached_mask = 0u;
-                for (uint32_t work_id = my_warp_gid; work_id < total_items; work_id += stream_stride) {
-                    const uint32_t token_idx = tok_lo + (work_id / kStreamChunks);
-                    const uint32_t chunk = work_id % kStreamChunks;
-                    if (token_idx != cached_token) {
-                        cached_token = token_idx;
-                        cached_mask = stream_combine_mask(token_idx);
-                    }
-                    const uint32_t input_off = chunk * kStreamInputBytes;
-                    const uint32_t output_off = chunk * kStreamOutputBytes;
-                    uint32_t mask = cached_mask;
-                    float2 reduced[kStreamVecsPerLane * kNumBF16PairsPerVector] = {};
-                    while (mask & (mask - 1u)) {
-                        const uint32_t slot0 = static_cast<uint32_t>(__ffs(mask) - 1);
-                        mask &= (mask - 1u);
-                        const uint32_t slot1 = static_cast<uint32_t>(__ffs(mask) - 1);
-                        mask &= (mask - 1u);
-                        const auto* src0 = reinterpret_cast<const uint4*>(
-                            math::advance_ptr<uint8_t>(
-                                combine_token_buffer.get_rank_buffer(slot0).get_data_buffer(token_idx).get_base_ptr(),
-                                input_off));
-                        const auto* src1 = reinterpret_cast<const uint4*>(
-                            math::advance_ptr<uint8_t>(
-                                combine_token_buffer.get_rank_buffer(slot1).get_data_buffer(token_idx).get_base_ptr(),
-                                input_off));
-                        uint4 v0[kStreamVecsPerLane], v1[kStreamVecsPerLane];
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kStreamVecsPerLane; ++j)
-                            v0[j] = ptx::ld_evict_first(src0 + j * 32u + lane_idx);
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kStreamVecsPerLane; ++j)
-                            v1[j] = ptx::ld_evict_first(src1 + j * 32u + lane_idx);
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kStreamVecsPerLane; ++j) {
-                            const auto* bf0 = reinterpret_cast<const nv_bfloat162*>(&v0[j]);
-                            const auto* bf1 = reinterpret_cast<const nv_bfloat162*>(&v1[j]);
-                            #pragma unroll
-                            for (uint32_t l = 0; l < kNumBF16PairsPerVector; ++l) {
-                                ptx::accumulate(reduced[j * kNumBF16PairsPerVector + l], bf0[l]);
-                                ptx::accumulate(reduced[j * kNumBF16PairsPerVector + l], bf1[l]);
-                            }
-                        }
-                    }
-                    if (mask) {
-                        const uint32_t slot0 = static_cast<uint32_t>(__ffs(mask) - 1);
-                        const auto* src0 = reinterpret_cast<const uint4*>(
-                            math::advance_ptr<uint8_t>(
-                                combine_token_buffer.get_rank_buffer(slot0).get_data_buffer(token_idx).get_base_ptr(),
-                                input_off));
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kStreamVecsPerLane; ++j) {
-                            const uint4 v0 = ptx::ld_evict_first(src0 + j * 32u + lane_idx);
-                            const auto* bf0 = reinterpret_cast<const nv_bfloat162*>(&v0);
-                            #pragma unroll
-                            for (uint32_t l = 0; l < kNumBF16PairsPerVector; ++l)
-                                ptx::accumulate(reduced[j * kNumBF16PairsPerVector + l], bf0[l]);
-                        }
-                    }
-                    auto* dst_y_ptr = math::advance_ptr<uint8_t>(
-                        y, static_cast<uint64_t>(token_idx) * kCombineOutputHiddenBytes + output_off);
-                    if (y_aligned_16) {
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kStreamVecsPerLane; ++j) {
-                            uint4 casted;
-                            auto* casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted);
-                            #pragma unroll
-                            for (uint32_t l = 0; l < kNumBF16PairsPerVector; ++l)
-                                casted_bf16[l] = __float22bfloat162_rn(reduced[j * kNumBF16PairsPerVector + l]);
-                            *reinterpret_cast<uint4*>(dst_y_ptr + (j * 32u + lane_idx) * 16u) = casted;
-                        }
-                    } else {
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kStreamVecsPerLane; ++j) {
-                            auto* dst_bf16 = reinterpret_cast<nv_bfloat16*>(dst_y_ptr + (j * 32u + lane_idx) * 16u);
-                            #pragma unroll
-                            for (uint32_t l = 0; l < kNumBF16PairsPerVector; ++l) {
-                                const float2 r_pair = reduced[j * kNumBF16PairsPerVector + l];
-                                dst_bf16[2u * l + 0u] = __float2bfloat16_rn(r_pair.x);
-                                dst_bf16[2u * l + 1u] = __float2bfloat16_rn(r_pair.y);
-                            }
-                        }
-                    }
-                }
-        }
+        weave_sm90_stream_reduce_token_range<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(combine_token_buffer), decltype(lane_idx), decltype(stream_combine_mask), decltype(y)>(my_warp_gid, tok_lo, tok_hi, stream_stride, combine_token_buffer, lane_idx, stream_combine_mask, y);
     };
 
     // ---- Mid-kernel streaming Combine on the comm_owned SMEM engine ---------
@@ -1957,83 +1693,7 @@ struct SM90MegaMoECoreRunner {
     constexpr uint32_t kStreamPairsPerVec = 4u;   // 8 bf16 lanes per uint4
     const auto stream_smem_reduce_rows = [&](const uint32_t token_idx, const uint32_t chunk,
                                              const uint32_t mask) {
-        if constexpr (kSmemStreamCombineActive) {
-            constexpr uint32_t kPairsPerVec = kStreamPairsPerVec;
-            // Rows in flight per round: the same 4 x uint4 per lane of memory
-            // parallelism as the R=0 all-idle register Combine (2 rows x 2 vecs).
-#ifdef WEAVE_STREAM_ROWS_IN_FLIGHT
-            // Internal A/B hook: rows of loads in flight per round (register
-            // pressure of the whole-CTA tail on the 32-register frontend warps).
-            constexpr uint32_t kRowsInFlight = static_cast<uint32_t>(WEAVE_STREAM_ROWS_IN_FLIGHT);
-            DG_STATIC_ASSERT(kRowsInFlight >= 1u and kRowsInFlight <= 8u, "WEAVE_STREAM_ROWS_IN_FLIGHT must be 1..8");
-#else
-            constexpr uint32_t kRowsInFlight = kStreamVecsPerLane == 1u ? 4u : 2u;
-#endif
-            constexpr uint32_t kSubChunkInputBytes = kStreamItemCols * kCombineElementBytes;
-            constexpr uint32_t kSubChunkOutputBytes = kStreamItemCols * sizeof(nv_bfloat16);
-            const uint32_t input_off = chunk * kSubChunkInputBytes;
-            const uint32_t output_off = chunk * kSubChunkOutputBytes;
-            float2 reduced[kStreamVecsPerLane * kPairsPerVec] = {};
-            uint32_t m = mask;
-            #pragma unroll 1
-            while (m) {
-                uint4 v[kRowsInFlight][kStreamVecsPerLane];
-                bool valid[kRowsInFlight];
-                #pragma unroll
-                for (uint32_t i = 0; i < kRowsInFlight; ++i) {
-                    valid[i] = m != 0u;
-                    if (valid[i]) {
-                        const uint32_t slot = static_cast<uint32_t>(__ffs(m) - 1);
-                        m &= (m - 1u);
-                        const auto* src = reinterpret_cast<const uint4*>(
-                            math::advance_ptr<uint8_t>(
-                                combine_token_buffer.get_rank_buffer(slot).get_data_buffer(token_idx).get_base_ptr(),
-                                input_off));
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kStreamVecsPerLane; ++j)
-                            v[i][j] = ptx::ld_evict_first(src + j * 32u + lane_idx);
-                    }
-                }
-                // Ascending slot order, one row at a time per element: the same
-                // FP32 summation order as the single-row form.
-                #pragma unroll
-                for (uint32_t i = 0; i < kRowsInFlight; ++i) {
-                    if (valid[i]) {
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kStreamVecsPerLane; ++j) {
-                            const auto* bf = reinterpret_cast<const nv_bfloat162*>(&v[i][j]);
-                            #pragma unroll
-                            for (uint32_t l = 0; l < kPairsPerVec; ++l)
-                                ptx::accumulate(reduced[j * kPairsPerVec + l], bf[l]);
-                        }
-                    }
-                }
-            }
-            auto* dst_y = math::advance_ptr<uint8_t>(
-                y, static_cast<uint64_t>(token_idx) * kCombineOutputHiddenBytes + output_off);
-            if ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u) {
-                #pragma unroll
-                for (uint32_t j = 0; j < kStreamVecsPerLane; ++j) {
-                    uint4 casted;
-                    auto* casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted);
-                    #pragma unroll
-                    for (uint32_t l = 0; l < kPairsPerVec; ++l)
-                        casted_bf16[l] = __float22bfloat162_rn(reduced[j * kPairsPerVec + l]);
-                    *reinterpret_cast<uint4*>(dst_y + (j * 32u + lane_idx) * 16u) = casted;
-                }
-            } else {
-                #pragma unroll
-                for (uint32_t j = 0; j < kStreamVecsPerLane; ++j) {
-                    auto* dst_bf16 = reinterpret_cast<nv_bfloat16*>(dst_y + (j * 32u + lane_idx) * 16u);
-                    #pragma unroll
-                    for (uint32_t l = 0; l < kPairsPerVec; ++l) {
-                        const float2 r_pair = reduced[j * kPairsPerVec + l];
-                        dst_bf16[2u * l + 0u] = __float2bfloat16_rn(r_pair.x);
-                        dst_bf16[2u * l + 1u] = __float2bfloat16_rn(r_pair.y);
-                    }
-                }
-            }
-        }
+        weave_sm90_stream_smem_reduce_rows<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(combine_token_buffer), decltype(lane_idx), decltype(y)>(token_idx, chunk, mask, combine_token_buffer, lane_idx, y);
     };
 
     // Work item -> (token, column block).  Default: token-major (v9).  With
@@ -2045,52 +1705,14 @@ struct SM90MegaMoECoreRunner {
     // fewer than C tokens), and the middle and the tail use the same map, so the
     // sole-visitor rule of the claim bits is unchanged.
     const auto stream_item_coords = [&](const uint32_t work_id, uint32_t& token_idx, uint32_t& chunk) {
-        if constexpr (kStreamColMajor) {
-            constexpr uint32_t kPer = kSmemCombChunk * kStreamSubChunks;
-            const uint32_t c = work_id / kPer;
-            const uint32_t r = work_id - c * kPer;
-            const uint32_t tok_lo = c * kSmemCombChunk;
-            const uint32_t ct = cute::min(kSmemCombChunk, num_tokens - tok_lo);
-            chunk = r / ct;
-            token_idx = tok_lo + (r - chunk * ct);
-        } else {
-            token_idx = work_id / kStreamSubChunks;
-            chunk = work_id % kStreamSubChunks;
-        }
+        weave_sm90_stream_item_coords<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(num_tokens)>(work_id, token_idx, chunk, num_tokens);
     };
 
     // Middle-of-kernel step on one item: reduce it iff every valid top-k row
     // has landed its column block (arrival >= popc(mask)) and this visitor has
     // not reduced it yet.  Returns true iff it reduced the item.
     const auto stream_smem_try_item = [&](const uint32_t work_id) -> bool {
-        if constexpr (kSmemStreamCombineActive and not kStreamMidOff) {
-            uint32_t token_idx, chunk;
-            stream_item_coords(work_id, token_idx, chunk);
-            const uint32_t bit = 1u << chunk;
-            // Repeated middle sweeps revisit the same items; an already
-            // claimed one needs neither the top-k load nor the arrival poll.
-            // Lane 0 issues the claim red.or below, so lane 0 reads it back
-            // (program order) and broadcasts: the skip is warp-uniform.
-            uint32_t claim_word = 0u;
-            if (lane_idx == 0u)
-                claim_word = ptx::ld_acq(stream_claim + token_idx);
-            if (__shfl_sync(0xffffffffu, claim_word, 0) & bit)
-                return false;
-            const uint32_t mask = stream_combine_mask(token_idx);
-            const uint32_t expected = static_cast<uint32_t>(__popc(mask)) * kStreamTilesPerItem;
-            auto* arrival_ptr = stream_arrival + token_idx * kStreamRowBlocks + chunk;
-            uint32_t ready = 0u;
-            if (lane_idx == 0u)
-                ready = (ptx::ld_acq_sys(arrival_ptr) >= expected) ? 1u : 0u;
-            ready = __shfl_sync(0xffffffffu, ready, 0);
-            if (not ready)
-                return false;
-            if (lane_idx == 0u)
-                atomicOr(stream_claim + token_idx, bit);   // sole visitor: no-return red.or
-            stream_smem_reduce_rows(token_idx, chunk, mask);
-            return true;
-        }
-        return false;
+        return weave_sm90_stream_smem_try_item<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(lane_idx), decltype(stream_arrival), decltype(stream_claim), decltype(stream_combine_mask), decltype(stream_item_coords), decltype(stream_smem_reduce_rows)>(work_id, lane_idx, stream_arrival, stream_claim, stream_combine_mask, stream_item_coords, stream_smem_reduce_rows);
     };
 
     // v11 gap-Reduce form of the step above: the comm warps (W0/W1) are not tied
@@ -2103,27 +1725,7 @@ struct SM90MegaMoECoreRunner {
     // top-k rows had landed and the FP32 summation order is fixed), so a race
     // only costs a redundant reduce, never a wrong value.
     const auto stream_smem_try_item_any = [&](const uint32_t work_id) -> bool {
-        if constexpr (kSmemStreamCombineActive and not kStreamMidOff) {
-            uint32_t token_idx, chunk;
-            stream_item_coords(work_id, token_idx, chunk);
-            const uint32_t bit = 1u << chunk;
-            uint32_t claim_word = 0u;
-            if (lane_idx == 0u)
-                claim_word = ptx::ld_acq(stream_claim + token_idx);
-            if (__shfl_sync(0xffffffffu, claim_word, 0) & bit)
-                return false;
-            const uint32_t mask = stream_combine_mask(token_idx);
-            const uint32_t expected = static_cast<uint32_t>(__popc(mask)) * kStreamTilesPerItem;
-            auto* arrival_ptr = stream_arrival + token_idx * kStreamRowBlocks + chunk;
-            uint32_t won = 0u;
-            if (lane_idx == 0u and ptx::ld_acq_sys(arrival_ptr) >= expected)
-                won = ((atomicOr(stream_claim + token_idx, bit) & bit) == 0u) ? 1u : 0u;
-            if (__shfl_sync(0xffffffffu, won, 0) == 0u)
-                return false;
-            stream_smem_reduce_rows(token_idx, chunk, mask);
-            return true;
-        }
-        return false;
+        return weave_sm90_stream_smem_try_item_any<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(lane_idx), decltype(stream_arrival), decltype(stream_claim), decltype(stream_combine_mask), decltype(stream_item_coords), decltype(stream_smem_reduce_rows)>(work_id, lane_idx, stream_arrival, stream_claim, stream_combine_mask, stream_item_coords, stream_smem_reduce_rows);
     };
     constexpr uint32_t kGapReduceParticipants = kNumSMs * (kNumReduceWarps > 0u ? kNumReduceWarps : 1u);
     const uint32_t gap_reduce_gid = sm_idx * kNumReduceWarps +
@@ -2132,11 +1734,7 @@ struct SM90MegaMoECoreRunner {
     // One full middle sweep over this visitor's items (epilogue warps, and the
     // Reduce warps' rank-skew loop).
     const auto stream_smem_reduce_items = [&](const uint32_t my_gid, const uint32_t stride) {
-        if constexpr (kSmemStreamCombineActive) {
-            const uint32_t total_items = num_tokens * kStreamSubChunks;
-            for (uint32_t work_id = my_gid; work_id < total_items; work_id += stride)
-                stream_smem_try_item(work_id);
-        }
+        weave_sm90_stream_smem_reduce_items<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(num_tokens), decltype(stream_smem_try_item)>(my_gid, stride, num_tokens, stream_smem_try_item);
     };
 
     // Ready-gated whole-CTA tail Combine (zero grid_sync, zero before-combine
@@ -2163,351 +1761,23 @@ struct SM90MegaMoECoreRunner {
     //   have claimed an item (claim bit) and the end-of-kernel clean resets the
     //   arrival/claim words, so the tail only skips claimed items.
     const auto run_stream_smem_tail_combine = [&](const uint32_t warp_in_cta) {
-        if constexpr (kSmemStreamCombineActive) {
-            constexpr bool kSoleConsumer = (kNumReduceWarps == 0u);
-            constexpr uint32_t kMaxPendingItems = 32u * 32u;
-            const uint32_t total_items = num_tokens * kStreamSubChunks;
-            const uint32_t gid = sm_idx * kAllCombWarpsPerSM + warp_in_cta;
-            const auto t_start = clock64();
-            // Returns true (warp-uniform) iff the item is done (reduced or claimed).
-            const auto ready_item = [&](const uint32_t work_id, const bool blocking) -> bool {
-                uint32_t token_idx, chunk;
-                stream_item_coords(work_id, token_idx, chunk);
-                if constexpr (not kSoleConsumer) {
-                    // Lane 0 issued this visitor's red.or claims, so its own load
-                    // sees them in program order; the shfl makes the skip uniform.
-                    uint32_t claim_word = 0u;
-                    if (lane_idx == 0u)
-                        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
-                                     : "=r"(claim_word) : "l"(stream_claim + token_idx) : "memory");
-                    claim_word = __shfl_sync(0xffffffffu, claim_word, 0);
-                    if (claim_word & (1u << chunk))
-                        return true;
-                }
-                const uint32_t mask = stream_combine_mask(token_idx);
-                const uint32_t expected = static_cast<uint32_t>(__popc(mask)) * kStreamTilesPerItem;
-                auto* arrival_ptr = stream_arrival + token_idx * kStreamRowBlocks + chunk;
-                uint32_t ready = 1u;
-                if (lane_idx == 0u and expected > 0u) {
-                    uint32_t seen = ptx::ld_acq_sys(arrival_ptr);
-                    while (blocking and seen < expected) {
-                        __nanosleep(40);
-                        if (clock64() - t_start >= comm::kNumTimeoutCycles)
-                            asm volatile("trap;");
-                        seen = ptx::ld_acq_sys(arrival_ptr);
-                    }
-                    ready = seen >= expected ? 1u : 0u;
-                    if constexpr (kSoleConsumer) {
-                        if (ready)
-                            *arrival_ptr = 0u;
-                    }
-                }
-                if (__shfl_sync(0xffffffffu, ready, 0) == 0u)
-                    return false;
-                stream_smem_reduce_rows(token_idx, chunk, mask);
-                return true;
-            };
-            uint32_t pending = 0u;   // per lane: bit b <-> item k = 32 * b + lane
-            uint32_t k = 0u;
-            for (uint32_t work_id = gid; work_id < total_items; work_id += kStreamParticipants, ++ k) {
-                const bool done = ready_item(work_id, k >= kMaxPendingItems);
-                if (not done and lane_idx == (k & 31u))
-                    pending |= 1u << (k >> 5);
-            }
-            while (__any_sync(0xffffffffu, pending != 0u)) {
-                bool progress = false;
-                #pragma unroll 1
-                for (uint32_t b = 0u; b < 32u; ++ b) {
-                    uint32_t lanes = __ballot_sync(0xffffffffu, (pending >> b) & 1u);
-                    while (lanes != 0u) {
-                        const uint32_t l = static_cast<uint32_t>(__ffs(lanes) - 1);
-                        lanes &= lanes - 1u;
-                        if (ready_item(gid + (32u * b + l) * kStreamParticipants, false)) {
-                            progress = true;
-                            if (lane_idx == l)
-                                pending &= ~(1u << b);
-                        }
-                    }
-                }
-                if (not progress) {
-                    __nanosleep(64);
-                    if (lane_idx == 0u and clock64() - t_start >= comm::kNumTimeoutCycles)
-                        asm volatile("trap;");
-                }
-            }
-        }
+        weave_sm90_run_stream_smem_tail_combine<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(lane_idx), decltype(num_tokens), decltype(sm_idx), decltype(stream_arrival), decltype(stream_claim), decltype(stream_combine_mask), decltype(stream_item_coords), decltype(stream_smem_reduce_rows)>(warp_in_cta, lane_idx, num_tokens, sm_idx, stream_arrival, stream_claim, stream_combine_mask, stream_item_coords, stream_smem_reduce_rows);
     };
 
     // WEAVE_REDUCE_WARPS: the last kNumReduceWarps dispatch warps leave Pull and
     // stream-reduce ready combine chunks during Middle, cooperatively draining the
     // HBM scatter queue (scatter SMs only) so no chunk can starve its senders.
     const auto run_stream_reduce_warp = [&](const uint32_t disp_warp_idx) {
-        if constexpr (kSmemStreamCombineActive) {
-            // Middle pass on the SMEM engine: claim whatever is already ready and
-            // skip the rest (the tail owns the leftovers).  The sweep keeps running
-            // through the rank-skew window -- after this CTA's own scatter has
-            // terminated (scat_meta.w == 1) while the peers are still landing
-            // their top-k rows -- and only stops once the epilogue has entered the
-            // tail (scat_meta.w == 2); the whole-CTA ready-gated tail then finishes
-            // the rest, waiting per item on its arrival counter.
-            // Stopping at the local terminate (the previous rule) left exactly the
-            // skew window, where the data keeps arriving, without any Reduce
-            // progress.  Dedicated Reduce warps are not part of the post-terminate
-            // Dispatch<->Epilogue rendezvous (kScatHandoffSyncThreads); gap-Reduce
-            // warps (kStreamGapReduce) enter this loop only AFTER it.  Either way,
-            // waiting on the epilogue here cannot wedge it.  w is re-checked after
-            // every item so the tail rendezvous is not held by a whole sweep.
-            // The exit decision is warp-uniform: a 128-bit ld.shared.v4 has no
-            // single-copy-atomicity guarantee against the epilogue's st.shared.v4,
-            // so lanes could otherwise split on w and the full-mask ballot /
-            // match / shfl inside the sweep would run with a partial warp.  The
-            // loop must also only exit at w >= 2: these warps next arrive at the
-            // post-tail Dispatch<->Epilogue rendezvous (barrier 1), which must not
-            // overlap the still-pending post-terminate instance.
-            // v11: gap-Reduce warps keep walking the global gap partition (any
-            // owner, contended claim); dedicated Reduce warps their own share.
-            const uint32_t my_gid = kStreamGapReduce ? gap_reduce_gid
-                                                     : (sm_idx * kAllCombWarpsPerSM + disp_warp_idx);
-            constexpr uint32_t kMyStride = kStreamGapReduce ? kGapReduceParticipants : kStreamParticipants;
-            const uint32_t total_items = num_tokens * kStreamSubChunks;
-            uint32_t work_id = my_gid;
-            while (true) {
-                const uint32_t meta_w = __shfl_sync(0xffffffffu, ptx::ld_shared(scat_meta_ptr).w, 0);
-                if (meta_w >= 2u)
-                    break;
-                if (work_id >= total_items) {
-                    work_id = my_gid;
-                    __nanosleep(200);
-                    continue;
-                }
-                if constexpr (kStreamGapReduce)
-                    stream_smem_try_item_any(work_id);
-                else
-                    stream_smem_try_item(work_id);
-                work_id += kMyStride;
-            }
-        } else if constexpr (kNumReduceWarps > 0u) {
-            const uint32_t reduce_gid = kNumSMs * kNumEpilogueWarps + sm_idx * kNumReduceWarps +
-                (disp_warp_idx - (kNumDispatchWarps - kNumReduceWarps));
-            bool drain_done = not ScatterSmPol::is_active(sm_idx);
-            const uint32_t num_chunks = math::ceil_div(num_tokens, kCombineSyncChunk);
-            const auto drain_step = [&]() -> bool {
-                if (drain_done) return false;
-                const uint32_t q = hbm_queue_try_claim();
-                if (q == kQueueDrained) { drain_done = true; return false; }
-                if (q == kQueueNone) return false;
-                hbm_queue_process_entry(q);
-                return true;
-            };
-            for (uint32_t c_base = 0u; c_base < num_chunks; c_base += 64u) {
-                const uint32_t n_batch = cute::min(64u, num_chunks - c_base);
-                uint64_t pending = (n_batch == 64u) ? ~0ull : ((1ull << n_batch) - 1ull);
-                while (pending != 0ull) {
-                    bool progressed = drain_step();
-                    uint64_t scan = pending;
-                    while (scan != 0ull) {
-                        const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(scan)) - 1);
-                        scan &= (scan - 1ull);
-                        const uint32_t c = c_base + bit;
-                        uint32_t is_ready = 0u;
-                        if (lane_idx == 0u) {
-                            uint32_t cur = 0u;
-                            asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
-                                         : "=r"(cur)
-                                         : "l"(workspace.get_combine_chunk_ready_ptr(c))
-                                         : "memory");
-                            const uint32_t tgt = *workspace.get_combine_chunk_target_ptr(c);
-                            is_ready = (cur >= tgt) ? 1u : 0u;
-                        }
-                        is_ready = __shfl_sync(0xffffffffu, is_ready, 0);
-                        if (is_ready) {
-                            pending &= ~(1ull << bit);
-                            progressed = true;
-                            const uint32_t tok_lo = c * kCombineSyncChunk;
-                            const uint32_t tok_hi = cute::min(tok_lo + kCombineSyncChunk, num_tokens);
-                            stream_reduce_token_range(reduce_gid, tok_lo, tok_hi, kTotalStreamWarps);
-                        }
-                    }
-                    if (not progressed) {
-                        __nanosleep(200);
-                    }
-                }
-            }
-            while (not drain_done) {
-                if (not drain_step())
-                    __nanosleep(200);
-            }
-        }
+        weave_sm90_run_stream_reduce_warp<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(gap_reduce_gid), decltype(hbm_queue_process_entry), decltype(hbm_queue_try_claim), decltype(lane_idx), decltype(num_tokens), decltype(scat_meta_ptr), decltype(sm_idx), decltype(stream_reduce_token_range), decltype(stream_smem_try_item), decltype(stream_smem_try_item_any), decltype(workspace)>(disp_warp_idx, gap_reduce_gid, hbm_queue_process_entry, hbm_queue_try_claim, lane_idx, num_tokens, scat_meta_ptr, sm_idx, stream_reduce_token_range, stream_smem_try_item, stream_smem_try_item_any, workspace);
     };
 
     const auto run_hbm_scatter_queue_drain = [&]() {
-        if constexpr (kHbmScatQueueActive) {
-            const bool is_scatter_sm = ScatterSmPol::is_active(sm_idx);
-            if (not is_scatter_sm or warp_idx >= kNumScatWarps) {
-                // Quiet dispatch warps: Pull is complete; do not touch L2/NVLink.
-                if constexpr (not kCombineSyncChunkActive) {
-                    while (ptx::ld_acq(hbm_epilogue_done) < kNumSMs) {
-                        __nanosleep(2000);
-                    }
-                }
-                return;
-            }
-
-            while (true) {
-                uint32_t queue_idx = 0xffffffffu;
-                if (lane_idx == 0u) {
-                    while (true) {
-                        const uint32_t head = ptx::ld_acq(hbm_queue_head);
-                        uint32_t tail = ptx::ld_acq(hbm_queue_tail);
-                        if (head >= tail) {
-                            if (ptx::ld_acq(hbm_epilogue_done) >= kNumSMs) {
-                                // Acquire the producer epoch before re-reading the
-                                // tail; otherwise a stale tail read could make the
-                                // drainer exit with rows still queued.
-                                tail = ptx::ld_acq(hbm_queue_tail);
-                                if (head >= tail) {
-                                    break;
-                                }
-                            } else {
-                                __nanosleep(200);
-                                continue;
-                            }
-                        }
-                        if (atomicCAS(hbm_queue_head, head, head + 1u) == head) {
-                            queue_idx = head;
-                            break;
-                        }
-                    }
-                    if (queue_idx != 0xffffffffu) {
-                        while (ptx::ld_acq(hbm_queue_ready + queue_idx) == 0u) {
-                            __nanosleep(50);
-                        }
-                    }
-                }
-                queue_idx = __shfl_sync(0xffffffffu, queue_idx, 0);
-                if (queue_idx == 0xffffffffu) {
-                    break;
-                }
-
-                hbm_queue_process_entry(queue_idx);
-            }
-            // Order every peer-memory store before CTA/NVLink barriers that release combine.
-            if constexpr (not kCombineSyncChunkActive) {
-                ptx::fence_acq_rel_sys();
-            }
-        }
+        weave_sm90_run_hbm_scatter_queue_drain<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(hbm_epilogue_done), decltype(hbm_queue_head), decltype(hbm_queue_process_entry), decltype(hbm_queue_ready), decltype(hbm_queue_tail), decltype(lane_idx), decltype(sm_idx), decltype(warp_idx)>(hbm_epilogue_done, hbm_queue_head, hbm_queue_process_entry, hbm_queue_ready, hbm_queue_tail, lane_idx, sm_idx, warp_idx);
     };
 
     const auto run_all_idle_reg_combine = [&](const uint32_t& comb_warp_global_id,
                                               const uint32_t& comb_warp_global_stride) {
-        if constexpr (kWeaveSm90AllIdleCombActive) {
-            auto run_chunked = [&]<uint32_t kRunChunks>() {
-                constexpr uint32_t kElemsPerVector = 8u;
-                constexpr uint32_t kNumBF16PairsPerVector = 4u;
-                constexpr uint32_t kRunChunkElems = kHidden / kRunChunks;
-                constexpr uint32_t kRunInputBytes = kCombineInputHiddenBytes / kRunChunks;
-                constexpr uint32_t kRunOutputBytes = kCombineOutputHiddenBytes / kRunChunks;
-                constexpr uint32_t kRunVecsPerLane = kRunChunkElems / (32u * kElemsPerVector);
-                static_assert(kRunVecsPerLane <= 2u, "All-idle register combine expects <= 2 uint4 per lane");
-                const uint32_t total_items = num_tokens * kRunChunks;
-                const bool y_aligned_16 = (reinterpret_cast<uintptr_t>(y) & 15u) == 0u;
-                uint32_t cached_token = 0xffffffffu;
-                uint32_t cached_mask = 0u;
-                for (uint32_t work_id = comb_warp_global_id;
-                     work_id < total_items;
-                     work_id += comb_warp_global_stride) {
-                    const uint32_t token_idx = work_id / kRunChunks;
-                    const uint32_t chunk = work_id - token_idx * kRunChunks;
-                    if (token_idx != cached_token) {
-                        cached_token = token_idx;
-                        const int stored_slot = lane_idx < kNumTopk
-                            ? static_cast<int>(__ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() +
-                                                     token_idx * kNumTopk + lane_idx))
-                            : -1;
-                        cached_mask = __ballot_sync(0xffffffff, stored_slot >= 0);
-                    }
-                    const uint32_t input_off = chunk * kRunInputBytes;
-                    const uint32_t output_off = chunk * kRunOutputBytes;
-                    uint32_t mask = cached_mask;
-                    float2 reduced[kRunVecsPerLane * kNumBF16PairsPerVector] = {};
-                    while (mask & (mask - 1u)) {
-                        const uint32_t s0 = static_cast<uint32_t>(__ffs(mask) - 1);
-                        mask &= (mask - 1u);
-                        const uint32_t s1 = static_cast<uint32_t>(__ffs(mask) - 1);
-                        mask &= (mask - 1u);
-                        const auto* src0 = reinterpret_cast<const uint4*>(
-                            math::advance_ptr<uint8_t>(
-                                combine_token_buffer.get_rank_buffer(s0).get_data_buffer(token_idx).get_base_ptr(),
-                                input_off));
-                        const auto* src1 = reinterpret_cast<const uint4*>(
-                            math::advance_ptr<uint8_t>(
-                                combine_token_buffer.get_rank_buffer(s1).get_data_buffer(token_idx).get_base_ptr(),
-                                input_off));
-                        uint4 v0[kRunVecsPerLane], v1[kRunVecsPerLane];
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kRunVecsPerLane; ++ j) v0[j] = ptx::ld_evict_first(src0 + j * 32u + lane_idx);
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kRunVecsPerLane; ++ j) v1[j] = ptx::ld_evict_first(src1 + j * 32u + lane_idx);
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kRunVecsPerLane; ++ j) {
-                            const auto* bf0 = reinterpret_cast<const nv_bfloat162*>(&v0[j]);
-                            const auto* bf1 = reinterpret_cast<const nv_bfloat162*>(&v1[j]);
-                            #pragma unroll
-                            for (uint32_t l = 0; l < kNumBF16PairsPerVector; ++ l) {
-                                ptx::accumulate(reduced[j * kNumBF16PairsPerVector + l], bf0[l]);
-                                ptx::accumulate(reduced[j * kNumBF16PairsPerVector + l], bf1[l]);
-                            }
-                        }
-                    }
-                    if (mask) {
-                        const uint32_t s0 = static_cast<uint32_t>(__ffs(mask) - 1);
-                        const auto* src0 = reinterpret_cast<const uint4*>(
-                            math::advance_ptr<uint8_t>(
-                                combine_token_buffer.get_rank_buffer(s0).get_data_buffer(token_idx).get_base_ptr(),
-                                input_off));
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kRunVecsPerLane; ++ j) {
-                            const uint4 v0 = ptx::ld_evict_first(src0 + j * 32u + lane_idx);
-                            const auto* bf0 = reinterpret_cast<const nv_bfloat162*>(&v0);
-                            #pragma unroll
-                            for (uint32_t l = 0; l < kNumBF16PairsPerVector; ++ l)
-                                ptx::accumulate(reduced[j * kNumBF16PairsPerVector + l], bf0[l]);
-                        }
-                    }
-                    auto* dst_y_ptr = math::advance_ptr<uint8_t>(
-                        y, static_cast<uint64_t>(token_idx) * kCombineOutputHiddenBytes + output_off);
-                    if (y_aligned_16) {
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kRunVecsPerLane; ++ j) {
-                            uint4 casted;
-                            auto* casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted);
-                            #pragma unroll
-                            for (uint32_t l = 0; l < kNumBF16PairsPerVector; ++ l)
-                                casted_bf16[l] = __float22bfloat162_rn(reduced[j * kNumBF16PairsPerVector + l]);
-                            *reinterpret_cast<uint4*>(dst_y_ptr + (j * 32u + lane_idx) * 16u) = casted;
-                        }
-                    } else {
-                        #pragma unroll
-                        for (uint32_t j = 0; j < kRunVecsPerLane; ++ j) {
-                            auto* dst_bf16 = reinterpret_cast<nv_bfloat16*>(dst_y_ptr + (j * 32u + lane_idx) * 16u);
-                            #pragma unroll
-                            for (uint32_t l = 0; l < kNumBF16PairsPerVector; ++ l) {
-                                const float2 r_pair = reduced[j * kNumBF16PairsPerVector + l];
-                                dst_bf16[2u * l + 0u] = __float2bfloat16_rn(r_pair.x);
-                                dst_bf16[2u * l + 1u] = __float2bfloat16_rn(r_pair.y);
-                            }
-                        }
-                    }
-                }
-            };
-            constexpr uint32_t kFineChunks = kHidden / 256u;
-            constexpr uint32_t kDualChunks = kHidden / 512u;
-            if (num_tokens * kFineChunks <= comb_warp_global_stride) {
-                run_chunked.template operator()<kFineChunks>();
-            } else {
-                run_chunked.template operator()<kDualChunks>();
-            }
-        }
+        weave_sm90_run_all_idle_reg_combine<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(combine_token_buffer), decltype(input_topk_idx_buffer), decltype(lane_idx), decltype(num_tokens), decltype(y)>(comb_warp_global_id, comb_warp_global_stride, combine_token_buffer, input_topk_idx_buffer, lane_idx, num_tokens, y);
     };
 
     // ROLE 1: DISPATCH WARPS
