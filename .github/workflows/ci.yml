@@ -17,7 +17,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - name: Install test runner
-        run: pip install pytest
+        run: pip install pytest numpy build wheel setuptools
       - name: Check 4-dir layout, line limits, 5-knob whitelist, and sealed tests
         run: |
           BASE=$(git rev-parse HEAD~1 2>/dev/null || echo 4b825dc642cb6eb9a060e54bf8d69288fbee4904)
@@ -36,7 +36,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - name: Install Python dependencies
-        run: pip install pytest numpy
+        run: pip install pytest numpy build wheel setuptools
       - name: Verify C++ compiler
         run: g++ --version
       - name: Run planner, runtime, guard, and 448-case C++ parity tests
@@ -59,3 +59,54 @@ jobs:
           assert skipped == 0, f"{skipped} skipped tests"
           print(f"All {tests} tests passed with 0 skipped.")
           PY
+
+  packaging:
+    name: Build & Verify Wheel / sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Install packaging and test dependencies
+        run: pip install build wheel setuptools pytest numpy
+      - name: Build real wheel and sdist
+        run: python3 -m build --no-isolation --outdir dist
+      - name: Verify every bundled profile, C++ source, and kernel header
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import tarfile
+          import zipfile
+
+          root = Path.cwd()
+          wheel = next(Path("dist").glob("*.whl"))
+          sdist = next(Path("dist").glob("*.tar.gz"))
+          expected = {p.relative_to(root).as_posix()
+                      for p in (root / "probe" / "profiles").glob("*.json")}
+          expected.update(p.relative_to(root).as_posix()
+                          for p in (root / "planner" / "csrc").glob("*")
+                          if p.suffix in {".hpp", ".cpp"})
+          expected.update(p.relative_to(root).as_posix()
+                          for p in (root / "kernels").rglob("*")
+                          if p.is_file() and "include" in p.parts
+                          and p.suffix in {".cuh", ".hpp", ".h", ".hip"})
+          with zipfile.ZipFile(wheel) as archive:
+              wheel_names = set(archive.namelist())
+          with tarfile.open(sdist, "r:gz") as archive:
+              sdist_names = {n.split("/", 1)[1] for n in archive.getnames() if "/" in n}
+          assert expected <= wheel_names, sorted(expected - wheel_names)
+          assert expected <= sdist_names, sorted(expected - sdist_names)
+          print(f"Verified {len(expected)} assets in {wheel.name} and {sdist.name}")
+          PY
+      - name: Install wheel into an isolated venv outside the repository
+        run: |
+          python3 -m venv /tmp/verify
+          /tmp/verify/bin/python -m pip install --no-deps --no-index dist/*.whl
+      - name: Run installed CLIs and imports outside the source tree
+        run: |
+          cd /tmp
+          /tmp/verify/bin/weave-info
+          /tmp/verify/bin/weave-plan --platform B300 --model default --S 4096 --zipf 1.1
+          /tmp/verify/bin/python -c "import kernels, planner, probe, runtime; print('isolated imports: OK')"
+      - name: Run packaging regression tests
+        run: PYTHONPATH=. python3 -m pytest -q tests/test_packaging.py -p no:cacheprovider
