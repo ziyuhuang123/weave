@@ -187,9 +187,9 @@ def worker(rank, world, port):
         got = world * (world + 1) / 2
         if not torch.allclose(value, torch.full_like(value, got)):
             raise SystemExit(f"rank {rank}: all_reduce gave {value.tolist()} expected {got}")
-        peer = (rank + 1) % world
-        dist.broadcast(value, src=peer)
-        print(f"rank {rank} device {device} peer {peer} ok sum={got}")
+        dist.broadcast(value, src=0)
+        dist.broadcast(value, src=1)
+        print(f"rank {rank} device {device} ok sum={got}")
     finally:
         dist.destroy_process_group()
 
@@ -197,7 +197,7 @@ def worker(rank, world, port):
 if __name__ == "__main__":
     mp.spawn(worker, args=(2, free_port()), nprocs=2, join=True)
 PY
-  timeout 300 python3 "$TMP/ep2_smoke.py" >"$TMP/ep2.log" 2>&1
+  timeout 60 python3 "$TMP/ep2_smoke.py" >"$TMP/ep2.log" 2>&1
   local rc=$?
   log "ep2 rc=$rc"
   if [ "$rc" -eq 0 ]; then R_EP2_STATUS=pass; else R_EP2_STATUS=fail; fi
