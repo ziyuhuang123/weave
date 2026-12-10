@@ -1,0 +1,291 @@
+{
+  "schema": "weave_costmodel_hwmodel/v1",
+  "hw_id": "gfx942_amd_instinct_mi308x_80cu_ep8",
+  "precision": "fp8xfp8",
+  "family": "cdna3",
+  "num_sms": 80,
+  "b_mem": 4392.34,
+  "b_epi": 300.0,
+  "t_hoff": 0.6901950435913209,
+  "t0": 161.72082410126652,
+  "p_peak": 1500.0,
+  "bm_half": 64.0,
+  "comm_in_eff": {
+    "4": 1.0
+  },
+  "comm_out_eff": {
+    "4": 1.0
+  },
+  "tc_dw_eff": {
+    "4": 1.0
+  },
+  "v_head_in_eff": {
+    "0": 1.0,
+    "8": 1.1252749480478224
+  },
+  "cu_comp_eff": {
+    "0-8": 0.4,
+    "4-4": 0.4,
+    "auto": 0.5736928227643513
+  },
+  "cu_in_eff": {
+    "0-8": 0.15507728695667974,
+    "4-4": 0.24076014239227608,
+    "auto": 0.30531718120953205
+  },
+  "cu_out_eff": {
+    "0-8": 0.6299644949591318,
+    "4-4": 0.2503884918499009,
+    "auto": 0.6049407071733278
+  },
+  "c_cont": 0.5,
+  "alpha_wave": 0.05,
+  "rho_0": 0.9571528563302896,
+  "kappa_l2": 0.30140927382674787,
+  "s_sm": 0.0,
+  "t_tail": 42.16494853285552,
+  "head_rows": 2048.0,
+  "hot_straggler": 0.0,
+  "l2_bytes": 268435456,
+  "default_comp_factor": 1.0,
+  "default_comp_low": 1.0,
+  "epi_hidden": false,
+  "default_preferred": true,
+  "guard_residual": 0.0,
+  "gemm_curves": "gemm__gfx942_amd_instinct_mi308x_80cu_ep8__<H>_<I>_fp8xfp8.json (tools/gemm_probe.py, real machine)",
+  "variants": [
+    {
+      "name": "auto",
+      "env": {},
+      "block_m": 64,
+      "block_m2": 64,
+      "adaptive_plan": true
+    },
+    {
+      "name": "a16",
+      "env": {
+        "WEAVE_ADAPT_BM": "0",
+        "WEAVE_GEMM1_CONFIG": "16",
+        "WEAVE_GEMM2_CONFIG": "16"
+      },
+      "block_m": 16,
+      "block_m2": 16,
+      "adaptive_plan": false
+    },
+    {
+      "name": "f64",
+      "env": {
+        "WEAVE_ADAPT_BM": "0"
+      },
+      "block_m": 64,
+      "block_m2": 64,
+      "adaptive_plan": false
+    },
+    {
+      "name": "a64",
+      "env": {
+        "WEAVE_ADAPT_BM": "0",
+        "WEAVE_GEMM1_CONFIG": "64",
+        "WEAVE_GEMM2_CONFIG": "64"
+      },
+      "block_m": 64,
+      "block_m2": 64,
+      "adaptive_plan": false
+    },
+    {
+      "name": "auto+w0-8",
+      "env": {
+        "WEAVE_CU_WAVE_SPLIT": "0-8",
+        "WEAVE_DISPATCH_ACTIVE_SMS": "48"
+      },
+      "block_m": 64,
+      "block_m2": 64,
+      "adaptive_plan": true
+    },
+    {
+      "name": "auto+sm0",
+      "env": {
+        "WEAVE_BN2_MODE": "128",
+        "WEAVE_DISPATCH_ACTIVE_SMS": "16",
+        "WEAVE_SCATTER_ACTIVE_SMS": "64",
+        "WEAVE_SM0_STREAM_SCHED": "1"
+      },
+      "block_m": 64,
+      "block_m2": 64,
+      "adaptive_plan": true
+    },
+    {
+      "name": "auto+bn2",
+      "env": {
+        "WEAVE_BN2_MODE": "128",
+        "WEAVE_CU_WAVE_SPLIT": "0-8",
+        "WEAVE_DISPATCH_ACTIVE_SMS": "48",
+        "WEAVE_S2_NGROUP_MODE": "4",
+        "WEAVE_SCATTER_OWNER": "epilogue_only",
+        "WEAVE_V_HEAD": "8"
+      },
+      "block_m": 64,
+      "block_m2": 64,
+      "adaptive_plan": true
+    },
+    {
+      "name": "sw4",
+      "env": {
+        "WEAVE_SCATTER_WARPS": "4"
+      },
+      "block_m": 64,
+      "block_m2": 64,
+      "adaptive_plan": true
+    },
+    {
+      "name": "a16+w0-8",
+      "env": {
+        "WEAVE_ADAPT_BM": "0",
+        "WEAVE_CU_WAVE_SPLIT": "0-8",
+        "WEAVE_DISPATCH_ACTIVE_SMS": "48",
+        "WEAVE_GEMM1_CONFIG": "16",
+        "WEAVE_GEMM2_CONFIG": "16"
+      },
+      "block_m": 16,
+      "block_m2": 16,
+      "adaptive_plan": false
+    },
+    {
+      "name": "a16+w4-4+d32",
+      "env": {
+        "WEAVE_ADAPT_BM": "0",
+        "WEAVE_CU_WAVE_SPLIT": "4-4",
+        "WEAVE_DISPATCH_ACTIVE_SMS": "32",
+        "WEAVE_GEMM1_CONFIG": "16",
+        "WEAVE_GEMM2_CONFIG": "16"
+      },
+      "block_m": 16,
+      "block_m2": 16,
+      "adaptive_plan": false
+    },
+    {
+      "name": "a16+vh8+epi",
+      "env": {
+        "WEAVE_ADAPT_BM": "0",
+        "WEAVE_CU_WAVE_SPLIT": "0-8",
+        "WEAVE_DISPATCH_ACTIVE_SMS": "48",
+        "WEAVE_GEMM1_CONFIG": "16",
+        "WEAVE_GEMM2_CONFIG": "16",
+        "WEAVE_SCATTER_OWNER": "epilogue_only",
+        "WEAVE_V_HEAD": "8"
+      },
+      "block_m": 16,
+      "block_m2": 16,
+      "adaptive_plan": false
+    },
+    {
+      "name": "a16+vh8+comm",
+      "env": {
+        "WEAVE_ADAPT_BM": "0",
+        "WEAVE_CU_WAVE_SPLIT": "0-8",
+        "WEAVE_DISPATCH_ACTIVE_SMS": "48",
+        "WEAVE_GEMM1_CONFIG": "16",
+        "WEAVE_GEMM2_CONFIG": "16",
+        "WEAVE_SCATTER_OWNER": "comm_only",
+        "WEAVE_V_HEAD": "8"
+      },
+      "block_m": 16,
+      "block_m2": 16,
+      "adaptive_plan": false
+    },
+    {
+      "name": "f64+w0-8",
+      "env": {
+        "WEAVE_ADAPT_BM": "0",
+        "WEAVE_CU_WAVE_SPLIT": "0-8",
+        "WEAVE_DISPATCH_ACTIVE_SMS": "48"
+      },
+      "block_m": 64,
+      "block_m2": 64,
+      "adaptive_plan": false
+    },
+    {
+      "name": "f64+w4-4+d32",
+      "env": {
+        "WEAVE_ADAPT_BM": "0",
+        "WEAVE_CU_WAVE_SPLIT": "4-4",
+        "WEAVE_DISPATCH_ACTIVE_SMS": "32"
+      },
+      "block_m": 64,
+      "block_m2": 64,
+      "adaptive_plan": false
+    },
+    {
+      "name": "f64+vh8+epi",
+      "env": {
+        "WEAVE_ADAPT_BM": "0",
+        "WEAVE_CU_WAVE_SPLIT": "0-8",
+        "WEAVE_DISPATCH_ACTIVE_SMS": "48",
+        "WEAVE_SCATTER_OWNER": "epilogue_only",
+        "WEAVE_V_HEAD": "8"
+      },
+      "block_m": 64,
+      "block_m2": 64,
+      "adaptive_plan": false
+    },
+    {
+      "name": "f64+vh8+comm",
+      "env": {
+        "WEAVE_ADAPT_BM": "0",
+        "WEAVE_CU_WAVE_SPLIT": "0-8",
+        "WEAVE_DISPATCH_ACTIVE_SMS": "48",
+        "WEAVE_SCATTER_OWNER": "comm_only",
+        "WEAVE_V_HEAD": "8"
+      },
+      "block_m": 64,
+      "block_m2": 64,
+      "adaptive_plan": false
+    },
+    {
+      "name": "f64+sm0",
+      "env": {
+        "WEAVE_ADAPT_BM": "0",
+        "WEAVE_BN2_MODE": "128",
+        "WEAVE_S2_NGROUP_MODE": "4",
+        "WEAVE_SM0_STREAM_SCHED": "1"
+      },
+      "block_m": 64,
+      "block_m2": 64,
+      "adaptive_plan": false
+    },
+    {
+      "name": "f64+sm0+d16",
+      "env": {
+        "WEAVE_ADAPT_BM": "0",
+        "WEAVE_BN2_MODE": "128",
+        "WEAVE_DISPATCH_ACTIVE_SMS": "16",
+        "WEAVE_S2_NGROUP_MODE": "4",
+        "WEAVE_SCATTER_ACTIVE_SMS": "64",
+        "WEAVE_SM0_STREAM_SCHED": "1"
+      },
+      "block_m": 64,
+      "block_m2": 64,
+      "adaptive_plan": false
+    }
+  ],
+  "b_combine": 289.2099573821204,
+  "fit_rms_rel": 0.13613013362195034,
+  "params_state": "physically refitted on 8xMI308X 6-model sweeps: b_mem=4392.34 GB/s pinned to L0 HBM3, b_combine=289.2 GB/s real xGMI EP8 combine, clean OLS 5-tier GEMM wave curves, cu_comp_eff in [0.40, 0.57], cu_out_eff <= 0.63",
+  "evidence": {
+    "holdout_144": {
+      "med_regret_pct": 0.72,
+      "mean_regret_pct": 2.139,
+      "le2_cnt": 98,
+      "abs_err_pct": 8.8,
+      "spd_vs_auto": 1.0125
+    },
+    "lomo_144": {
+      "med_regret_pct": 0.732,
+      "mean_regret_pct": 2.151,
+      "le2_cnt": 96,
+      "abs_err_pct": 9.2,
+      "spd_vs_auto": 1.0124,
+      "models_beating_auto": "6/6"
+    }
+  }
+}

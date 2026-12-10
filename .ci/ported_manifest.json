@@ -1,0 +1,1061 @@
+{
+  "schema": "weave-ported-manifest/2",
+  "note": "Verbatim V0 ports, pinned by sha256. `limit` is the one-way oversize ratchet ceiling used by tools/ci/guard.py.",
+  "files": {
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/direct_gather_and_greedy_tiles.hpp": {
+      "lines": 238,
+      "limit": 500,
+      "sha256": "4344aaba9e94e100d3919dc24355f352d2b50a774285df03752d35af5a0b9039",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/direct_gather_and_greedy_tiles.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/direct_gather_and_greedy_tiles_p02.hpp": {
+      "lines": 174,
+      "limit": 500,
+      "sha256": "f527af107e1a9737ea9a31916d53adfe5c53151d4377030c57548ca1bfc6b80d",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/direct_gather_and_greedy_tiles.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/direct_gather_and_greedy_tiles_p03.hpp": {
+      "lines": 471,
+      "limit": 500,
+      "sha256": "c28043816d92907a3627b4a936e5a3ac8cd3d89aeadc1b9e7e5724e1851f29e8",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/direct_gather_and_greedy_tiles.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/direct_gather_and_greedy_tiles_p04.hpp": {
+      "lines": 10,
+      "limit": 500,
+      "sha256": "bfdc0a140822475793bc5dd773ae98296ea0856c49db444372885018a2ec6b4e",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/direct_gather_and_greedy_tiles.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/weave_comm_4wave.hpp": {
+      "lines": 446,
+      "limit": 500,
+      "sha256": "b1e356ba79e17b7bb4660b0d1fc12c6459fa2d27d09f166569e6cf8df27467c8",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/weave_comm_4wave.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/weave_comm_4wave_p02.hpp": {
+      "lines": 475,
+      "limit": 500,
+      "sha256": "5062701d763e97d9c0238f1fd5f2294b9e6861b639b148797dc81bfdd04831c1",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/weave_comm_4wave.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/weave_comm_4wave_p03.hpp": {
+      "lines": 250,
+      "limit": 500,
+      "sha256": "4ccab151285bbefdae1a0e608118ae04d06086af10119beacca8c5ff73e8ab73",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/weave_comm_4wave.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/weave_comm_4wave_p04.hpp": {
+      "lines": 224,
+      "limit": 500,
+      "sha256": "0e3a09168663a6ebce9543ab33646dafa85186af3cc73000a7ff5b4a317017fe",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/weave_comm_4wave.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/weave_ep8_agpr_gemm.hpp": {
+      "lines": 409,
+      "limit": 500,
+      "sha256": "df8889f1dfde520688fd0af9ecf691d671ff324ef9594c7caeee5c86a91aec31",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/weave_ep8_agpr_gemm.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/weave_ep8_agpr_gemm_p02.hpp": {
+      "lines": 261,
+      "limit": 500,
+      "sha256": "1884ff5280f35ae5de39cb9802f7a851776aa771d039a402c572e4f0afc00a76",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/weave_ep8_agpr_gemm.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/weave_ep8_agpr_gemm_p03.hpp": {
+      "lines": 337,
+      "limit": 500,
+      "sha256": "288db30c420faf5d4b3588f455032930ac496d8c1b3b468963792819b7664e3d",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/weave_ep8_agpr_gemm.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/weave_ep8_agpr_gemm_p04.hpp": {
+      "lines": 230,
+      "limit": 500,
+      "sha256": "1e887d6432b9a93f3c9bba67f8a4d22623a4da9bc7629f753af327e459512c60",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/weave_ep8_agpr_gemm.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/weave_ep8_agpr_gemm_p05.hpp": {
+      "lines": 451,
+      "limit": 500,
+      "sha256": "40223652768104cf6faa5efb2dba0ea41bb38c568261e427ab7d4ed3eef8830d",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/weave_ep8_agpr_gemm.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/weave_ep8_agpr_gemm_p06.hpp": {
+      "lines": 253,
+      "limit": 500,
+      "sha256": "bd0a0744de8becc6a7cb4e521ce1a77eebe4684c68deeebf7884de60ab22d939",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/weave_ep8_agpr_gemm.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/weave_ep8_agpr_gemm_p07.hpp": {
+      "lines": 382,
+      "limit": 500,
+      "sha256": "0aa6c4e711cd63ce365d9bd20790acb323374bbd947c59b895be27024a9c03ef",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/weave_ep8_agpr_gemm.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/include/weave_ep8_r2x_gemm.hpp": {
+      "lines": 537,
+      "limit": 537,
+      "sha256": "0f94e0ddd97a81a903f8b1f47b7c48f900e32e102394baea03eb8f0b8b8e1ced",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/include/weave_ep8_r2x_gemm.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/megamoe_amd_ep8.hip": {
+      "lines": 5,
+      "limit": 600,
+      "sha256": "b113c4f2bee92c2031d06dda942185cadc3ba9994e672bd237375b8fdc04c315",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/megamoe_amd_ep8.hip",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/megamoe_amd_ep8_abi.cuh": {
+      "lines": 347,
+      "limit": 600,
+      "sha256": "4d79c1cf27796e8a391fbd2f7d02b9b006e5f30a7f26ef6986a8025bf903db39",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/megamoe_amd_ep8.hip",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/megamoe_amd_ep8_config.cuh": {
+      "lines": 296,
+      "limit": 600,
+      "sha256": "a11e60a80e5da9fdff58590698f69ca1a4087e14e96192e096bc47820d5d462e",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/megamoe_amd_ep8.hip",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/megamoe_amd_ep8_gemm1_comm_helpers.cuh": {
+      "lines": 378,
+      "limit": 600,
+      "sha256": "1fb2db6117ff3f1092e6bc65691dbde19c3ecd600b5c18b316117b98363dcd32",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/megamoe_amd_ep8.hip",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/megamoe_amd_ep8_gemm2_helpers.cuh": {
+      "lines": 314,
+      "limit": 600,
+      "sha256": "ee5a3f1c25249c5624ba361b43562ccad769f11765918a94037a11d4aef793ef",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/megamoe_amd_ep8.hip",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/ep8/megamoe_amd_ep8_kernel_body.cuh": {
+      "lines": 197,
+      "limit": 600,
+      "sha256": "6f62d993c12daef341ea35fb4c596810211c609908955656b3538c8121833a3e",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/ep8/megamoe_amd_ep8.hip",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/direct_gather_and_greedy_tiles.hpp": {
+      "lines": 119,
+      "limit": 500,
+      "sha256": "560f1aa73fa8c753ff2b2393c7f77a8000e79330fe57499f12bf7268dfec93ff",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/direct_gather_and_greedy_tiles.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/direct_gather_and_greedy_tiles_p02.hpp": {
+      "lines": 147,
+      "limit": 500,
+      "sha256": "bd95477da387a6199f1853eac90f3a99dc651982edcd246f3053af1d8498f432",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/direct_gather_and_greedy_tiles.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/direct_gather_and_greedy_tiles_p03.hpp": {
+      "lines": 372,
+      "limit": 500,
+      "sha256": "984ac2080a3d42343e92c619be4dd0803f8ef538d8c9030f28dea78a3da5db39",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/direct_gather_and_greedy_tiles.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/gemm_bk64.hpp": {
+      "lines": 448,
+      "limit": 500,
+      "sha256": "27bd870c4071c0a467f74c7c6e484641724d187a36098d78ea450acdeb9cddb8",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/gemm_bk64.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/gemm_bk64_p02.hpp": {
+      "lines": 383,
+      "limit": 500,
+      "sha256": "6fb451bf480ae842670eb0708795e50b863145cf1d939a638bcbc8f4a6a4cbb7",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/gemm_bk64.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/gemm_bk64_p03.hpp": {
+      "lines": 369,
+      "limit": 500,
+      "sha256": "3d651ffcc2a8d98614afb737b490d7b892616290f37b46f484a37bdf7e38b24a",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/gemm_bk64.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/gemm_bk64_p04.hpp": {
+      "lines": 428,
+      "limit": 500,
+      "sha256": "ffe0818a13c2214b6ff933e95b8fdda24c8dd082f9a6b4e4436740842492ee91",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/gemm_bk64.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/gemm_bk64_p05.hpp": {
+      "lines": 437,
+      "limit": 500,
+      "sha256": "f907196e0a7633271d1370efd5eb826fd5661e1c27ef113ebd01f83b1773f0bd",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/gemm_bk64.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/gemm_bk64_p06.hpp": {
+      "lines": 392,
+      "limit": 500,
+      "sha256": "2e2b4f825f87842098047e874c96362c0e027d83cd66459b144f089b465b2098",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/gemm_bk64.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/gemm_bk64_p07.hpp": {
+      "lines": 213,
+      "limit": 500,
+      "sha256": "db77e1c462b9797e81a5154225a542aac7b56e80be7c1661f607e222bccaafba",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/gemm_bk64.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/gemm_bk64_p08.hpp": {
+      "lines": 290,
+      "limit": 500,
+      "sha256": "a0ab2f4cb44742605293b10da41bf67b72b47dcb9fae931983b4791e2bd5cc2d",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/gemm_bk64.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/gemm_bk64_p09.hpp": {
+      "lines": 447,
+      "limit": 500,
+      "sha256": "85c09a9b2a2c5a2922dd1fad3c585406a4f160bf1351085b2bdd6b74434b0d68",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/gemm_bk64.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/sub6_6models_generalize.hpp": {
+      "lines": 211,
+      "limit": 500,
+      "sha256": "ea34a1e89622b9b86a2d5e8823684a4b5281cb1d9acd3ca5608262faa0e5a0a2",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/sub6_6models_generalize.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/v1262_subwave_barrier.hpp": {
+      "lines": 288,
+      "limit": 500,
+      "sha256": "0a600b9187a0b2753a598c61f4494f4bedeb2daa7b966fc52c16979eb541dcc2",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/v1262_subwave_barrier.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/weave_agpr_gemm_gfx942.hpp": {
+      "lines": 235,
+      "limit": 500,
+      "sha256": "b2ed40b6e1cedaef624e1ad110aa1ba445a5ba79b1f46431ebcf34c323fa5383",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/weave_agpr_gemm_gfx942.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/weave_ck_512_configs.hpp": {
+      "lines": 111,
+      "limit": 500,
+      "sha256": "672f73c8f3cd40e33c653e157237cf2036534957acb9c0c73fcf574efe031073",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/weave_ck_512_configs.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/weave_comm_4wave.hpp": {
+      "lines": 383,
+      "limit": 500,
+      "sha256": "304efb8ca48084041fafe4719e247314182a6616d1567e248c7d0b602347faca",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/weave_comm_4wave.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/weave_comm_4wave_p02.hpp": {
+      "lines": 389,
+      "limit": 500,
+      "sha256": "487047f7ef9c82b85cf520dda82d1ba593f902ec1b2c84da6fba9d60882cc749",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/weave_comm_4wave.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/include/weave_comm_4wave_p03.hpp": {
+      "lines": 234,
+      "limit": 500,
+      "sha256": "0995566a493bd61b59662b85a67feac5a456ba158c1d4dfe63bab40896e0d609",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/include/weave_comm_4wave.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/scheduler/weave_knobs.cuh": {
+      "lines": 284,
+      "limit": 600,
+      "sha256": "137fa39c00542a77b79443e4c3e3dd0955f69c1aad7b27dd06b642f02d8aa5c5",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/scheduler/weave_knobs.cuh",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/scheduler/weave_knobs_p02.cuh": {
+      "lines": 486,
+      "limit": 600,
+      "sha256": "8260d02622a9493541606f9c53ed9d9bb8ca3fa3d84b32036f517843efac7fd5",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/scheduler/weave_knobs.cuh",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/third_party_overlay/fi_lite_hip.h": {
+      "lines": 312,
+      "limit": 500,
+      "sha256": "f78f8f14a106b46843cdd8abd0d24ac16d0b48773371f05cd5b02567b2800ec9",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/third_party_overlay/fi_lite_hip.h",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/third_party_overlay/gemm2_configs_v1010_hip.hpp": {
+      "lines": 87,
+      "limit": 500,
+      "sha256": "e92aaf8e741ebb672a9a13695d61265a3d54bef9b464c9751297ff52c4ed6e62",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/third_party_overlay/gemm2_configs_v1010_hip.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/third_party_overlay/m16_packet_support.hpp": {
+      "lines": 390,
+      "limit": 500,
+      "sha256": "ac20ceadc59ae8bc723f7d721ee768fa0c7195c78e6fb44383f23bee99b27e66",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/third_party_overlay/m16_packet_support.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/third_party_overlay/official_m16_m32_configs_v1262.hpp": {
+      "lines": 101,
+      "limit": 500,
+      "sha256": "0727e329e4b38f195df7cfe2ca2bf5164e920644409d24c1e98af21f430106c9",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/third_party_overlay/official_m16_m32_configs_v1262.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/third_party_overlay/v1198_site_trace.hpp": {
+      "lines": 229,
+      "limit": 500,
+      "sha256": "495787a2b1aa36cf66ff955c5371e0c778880589ad477cf58da89211e03723d0",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/third_party_overlay/v1198_site_trace.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/gfx942/include/weave/gfx942/ported/third_party_overlay/v956_stage1_body.hpp": {
+      "lines": 450,
+      "limit": 500,
+      "sha256": "7a4f5d4a214bcbe6f3dc33d4c59597ddcde98ca79a94bd7d9a38fa32afdbbb0f",
+      "v0_commit": "e367edc0879a21f93a1a270193d03672e30de3de",
+      "v0_source": "weave_moe/include/deep_gemm/impls/amd/third_party_overlay/v956_stage1_body.hpp",
+      "sass_sha256": "c864a66db4a5daa871c24d4c18644510ca677d1201d4c0dfd44cf3f31c37b699"
+    },
+    "kernels/sm103/include/weave/sm103/ported/comm/barrier.cuh": {
+      "lines": 105,
+      "limit": 600,
+      "sha256": "33ffe5c458becc9960d2c4239eb7f0360cf3ff6e3249f8d127fb101b7e98ff0f",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/comm/barrier.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/common/compile.cuh": {
+      "lines": 27,
+      "limit": 600,
+      "sha256": "9291f208685868facac466c02635b9ba98c7a0213c2b64c1af6d26e46276b2c9",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/common/compile.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/common/cute_tie.cuh": {
+      "lines": 59,
+      "limit": 600,
+      "sha256": "64824c0001aec099f9d61dab1d97bd31ef105945c9cc686f667639020cf87b70",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/common/cute_tie.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/common/exception.cuh": {
+      "lines": 52,
+      "limit": 600,
+      "sha256": "7b1046809b6152bd1524c31a400f6d8531863e23053070af4720420675279793",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/common/exception.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/common/math.cuh": {
+      "lines": 294,
+      "limit": 600,
+      "sha256": "8a7c8d958476303ae05719c412ddbc92c8cc8ec7ac788f1f50baf97b63e1fba9",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/common/math.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/common/packing.cuh": {
+      "lines": 23,
+      "limit": 600,
+      "sha256": "6fe1af502c4fcb03d9ba4e1cd1fd62ca3387fa57c5c48c28935a4f51ff736dbf",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/common/packing.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/common/tma_copy.cuh": {
+      "lines": 115,
+      "limit": 600,
+      "sha256": "15001bde43121a9f71198941b99cb9bae89d992c006f749a14f4f2d2a59508fa",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/common/tma_copy.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/common/types.cuh": {
+      "lines": 69,
+      "limit": 600,
+      "sha256": "d4b2d2cbce36eb12465e765ff5c1216094b7c951fd2cd46b5833564ffb452871",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/common/types.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/common/utils.cuh": {
+      "lines": 61,
+      "limit": 600,
+      "sha256": "a8eba9b2dd008963680dbbdb3118923a3788490246a066f628de1b5c2d2fd124",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/common/utils.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/impls/kernel_config.cuh": {
+      "lines": 75,
+      "limit": 600,
+      "sha256": "1f4c42a78934df47cdeb2088fa9a78e34d60f1ab167416e6fc5a90b76256f282",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/impls/sm100_fp8_fp4_mega_moe_inference.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/impls/mega_moe_kernel_body.cuh": {
+      "lines": 589,
+      "limit": 600,
+      "sha256": "e73bf80119b96f6a9775d72bf1337b6431d8081c3bcf51c2558cf9b213ff6fe2",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/impls/sm100_fp8_fp4_mega_moe_inference.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/layout/barrier.cuh": {
+      "lines": 45,
+      "limit": 600,
+      "sha256": "a1376eecb0f1e0c8596ddef26ea851ac46b5c62d725b71a8db8f3a8df8106e3e",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/layout/barrier.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/layout/mega_moe_inference.cuh": {
+      "lines": 481,
+      "limit": 600,
+      "sha256": "d46dd0c3da5701b26ea7a0763812097265408474327a20cfbaf37f0589bdc502",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/layout/mega_moe_inference.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/layout/sym_buffer.cuh": {
+      "lines": 53,
+      "limit": 600,
+      "sha256": "95de64362b7df80af7145bd08f0bc67f6f91c00f0e97ff4ef9bc3484b2493784",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/layout/sym_buffer.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/mma/sm100.cuh": {
+      "lines": 169,
+      "limit": 600,
+      "sha256": "5ca7b78aff34b2121b60cb8350b83c1ec5b3fb83438425954cf552d9aebec1d5",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/mma/sm100.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/phases/combine.cuh": {
+      "lines": 223,
+      "limit": 600,
+      "sha256": "4ccd573cd2afcc13a9a1a06124687f7d5431e0cc9aa88bc62047f376d3ee6b4c",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/impls/sm100_fp8_fp4_mega_moe_inference.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/phases/dispatch.cuh": {
+      "lines": 599,
+      "limit": 600,
+      "sha256": "dddf116f5accee7932c2977d5106d4624d7113f1f74fe62adf4b42fb74ed7bfa",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/impls/sm100_fp8_fp4_mega_moe_inference.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/phases/gemm_epilogue.cuh": {
+      "lines": 388,
+      "limit": 600,
+      "sha256": "3d9af15c49e04753168bffe91501295eb525fbd84e6384d97f0cddf55777e7f5",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/impls/sm100_fp8_fp4_mega_moe_inference.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/phases/mma_issue.cuh": {
+      "lines": 146,
+      "limit": 600,
+      "sha256": "bc66c36ab982d909d2f94e847acdd67012d47bc01fda57f50ed87a9c57e57ae8",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/impls/sm100_fp8_fp4_mega_moe_inference.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/phases/tma_acts.cuh": {
+      "lines": 100,
+      "limit": 600,
+      "sha256": "42eb6369f9741be7a66ca99b06693b7cb2d362e884e34971b1e7f29bccbd87e7",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/impls/sm100_fp8_fp4_mega_moe_inference.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/phases/tma_weights.cuh": {
+      "lines": 94,
+      "limit": 600,
+      "sha256": "1309ede91090b73b3fcb28be4cc8368203913e97c545f0ac6d635b43a0ed1c10",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/impls/sm100_fp8_fp4_mega_moe_inference.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/ptx/ld_st.cuh": {
+      "lines": 481,
+      "limit": 600,
+      "sha256": "cd1c4fdd4dfd207d924acac0286d91a6fe03543d5694727ee722333bbf3a0beb",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/ptx/ld_st.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/ptx/math.cuh": {
+      "lines": 119,
+      "limit": 600,
+      "sha256": "e51eb9718600e2192e632ac4f20b844e54f4a91a2a93c053bea6d7919f72fae3",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/ptx/math.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/ptx/tcgen05.cuh": {
+      "lines": 228,
+      "limit": 600,
+      "sha256": "274db73b36cbea71120446bfd237ce88e486b4f7d796a81a17149a26c5da8c3b",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/ptx/tcgen05.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/ptx/tma.cuh": {
+      "lines": 164,
+      "limit": 600,
+      "sha256": "3dd53d05e21a14d3d17eaad20c710b66dc50a66e97f73222c113df1d8d00f64e",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/ptx/tma.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/ptx/utils.cuh": {
+      "lines": 64,
+      "limit": 600,
+      "sha256": "5c8616238d09fad7494cb6d03add582932020ad8d2192f17332b9755baf2475e",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/ptx/utils.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/scheduler/inference_task.cuh": {
+      "lines": 160,
+      "limit": 600,
+      "sha256": "fb2275bc25a89c6f5eec708856c688e7b9e14e230c02463814cf5e53abbabd11",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/scheduler/mega_moe/inference.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/scheduler/l2_k_block_dependency.cuh": {
+      "lines": 44,
+      "limit": 600,
+      "sha256": "2fad9c993fcfeb2f5ce382b1014edc4a2fe9a00e016b0128a975062440b1eb39",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/scheduler/mega_moe/inference.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm103/include/weave/sm103/ported/scheduler/mega_moe.cuh": {
+      "lines": 495,
+      "limit": 600,
+      "sha256": "56cbd684283aeac756d1d08b30aa9de37976fefacd33c2b5c9f32872fab0c3d3",
+      "v0_commit": "7a2e58699fab7b2e357d495bc6b39da1cdd346bb",
+      "v0_source": "/root/wvrace/J0/J0_q4/weave/weave_moe/include/deep_gemm/v2_inference/scheduler/mega_moe/inference.cuh",
+      "sass_sha256": "173d1aaaac4ed6be5df09d1f67a7138ca44bca5913d9317ee77f1235a3df97d7",
+      "additional_sass_sha256": {
+        "qwen38_prefill_4096": "36e49c3d9655ce4c87f68912e1c34993c76f014402ea2c356d6b428af4dc2e8e"
+      }
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/comm/barrier.cuh": {
+      "lines": 228,
+      "limit": 600,
+      "sha256": "48ed5126c43a5ba3a721f5410b7cc5d14a6a56c651f5fa4c40f21f116984b966",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/comm/barrier.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/comm/barrier_with_timeout_policy.cuh": {
+      "lines": 41,
+      "limit": 600,
+      "sha256": "a391878401cc02dea5da38c222f5986363f095bbbafb69f0ce8330a77e7915fc",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/comm/barrier_with_timeout_policy.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/common/compile.cuh": {
+      "lines": 19,
+      "limit": 600,
+      "sha256": "0322aea75509a33dfde241ffc26b452a1b6758845e49d01d61921815c2882a4e",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/common/compile.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/common/exception.cuh": {
+      "lines": 44,
+      "limit": 600,
+      "sha256": "c750f58f06c93ff2beb1e1caec128d1c518bc53d010bec4d804e6aa02b18a4b4",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/common/exception.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/common/math.cuh": {
+      "lines": 238,
+      "limit": 600,
+      "sha256": "91d1c91b48894f75116c3e810bbfe23a1a35671983f3b1eb70a2f2a50c2a798f",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/common/math.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/common/packing.cuh": {
+      "lines": 15,
+      "limit": 600,
+      "sha256": "be3f98af4df22f20179e786c1c5a2a82dc93b0daf8ccc46e3aef9bbbb8ceadda",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/common/packing.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/common/tma_copy.cuh": {
+      "lines": 101,
+      "limit": 600,
+      "sha256": "f5f43fca2ac6e9c176169ac193dadeaf0e86631e0ad4b8648fcc9550f77370b5",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/common/tma_copy.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/common/utils.cuh": {
+      "lines": 53,
+      "limit": 600,
+      "sha256": "0d782fe3d5a85fb65735a6d6494b752005fa56544806e09a4ef8e366089cbf0c",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/common/utils.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe.cuh": {
+      "lines": 18,
+      "limit": 600,
+      "sha256": "ff175dd2ca17a06989b012553dc536ff63cd6e904797326ced321de403528c0a",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/core_macros.cuh": {
+      "lines": 65,
+      "limit": 600,
+      "sha256": "76e0e47d7f3ac6650b84a0070982febad44873b4e63680cd7a77f06756c388bb",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/kernel_entry.cuh": {
+      "lines": 74,
+      "limit": 600,
+      "sha256": "d9e014f766a5e434b124075641b949cbac380ee50c672c40308240bb14370b5b",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/knobs.cuh": {
+      "lines": 313,
+      "limit": 600,
+      "sha256": "0dbeb00587acf3e5d13d60b2c9034c017c670f63c1e2d47d28b1c99e739f720b",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/policies.cuh": {
+      "lines": 219,
+      "limit": 600,
+      "sha256": "d6e248dd76ccee38a177f68ef0404e7784e558a8472ecb1a2586d55f66e60462",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/bf16_scaled_accum_gemm_loop.cuh": {
+      "lines": 324,
+      "limit": 600,
+      "sha256": "abc23993a94d1146f2ca7dfaa4cb87c77fdf8443a0fcc99c448baeb28d6d264d",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/default_gemm_loop.cuh": {
+      "lines": 594,
+      "limit": 600,
+      "sha256": "7d551e7536745b47a6039fee850018bd2c8570ac7d29b0624420a6cea0082cda",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/dispatch_l2_scatter_loop.cuh": {
+      "lines": 279,
+      "limit": 600,
+      "sha256": "20f63a117f74c1ad83dc6f8b4b33be96cb2119493c01aa6b618d427305c479ff",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/dispatch_workspace_cleanup.cuh": {
+      "lines": 227,
+      "limit": 600,
+      "sha256": "bf46702774fc8b10fac794d37983207b9133fe85df3d27d28255f46b96700c41",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/fp32_piped_gemm_loop.cuh": {
+      "lines": 254,
+      "limit": 600,
+      "sha256": "2f832948d9151d4c9535b1bf601df8ee8297683a766630834daf9f6d9941589a",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/l1_swiglu_epilogue.cuh": {
+      "lines": 469,
+      "limit": 600,
+      "sha256": "173811c78afa90645223f48e665bb96971ee82d2f8560df995494ac3eb6d7fb3",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/l2_scatter_epilogue.cuh": {
+      "lines": 522,
+      "limit": 600,
+      "sha256": "c2f2cc168b2ad243576c894f383bc908e34a7f6ef65271689dde8c83f5cd3216",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/populate_smem_expert_cache.cuh": {
+      "lines": 214,
+      "limit": 600,
+      "sha256": "f9456f52075c4cc91d37bbf4f8d295d08f4ecdfddc5f651c2443f5fde242b411",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/run_flattened_combine.cuh": {
+      "lines": 218,
+      "limit": 600,
+      "sha256": "27195ce989d0dadcf3b74d19b8eb30013dcc00ba67e771dbd4a377f7bdcaf90f",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe_kernel_body.cuh": {
+      "lines": 6780,
+      "limit": 6780,
+      "sha256": "29e4e45cdcc07b1a5443f21df1ee851ad0b58e78c3d38d27ca563f9c52bc56f9",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_mega_moe_math.cuh": {
+      "lines": 25,
+      "limit": 600,
+      "sha256": "3a12f973e72133bd54c95736a3d961196ad17d9f3f9228d61c8e2b215037eb50",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_mega_moe_math.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_weave_profiler.cuh": {
+      "lines": 190,
+      "limit": 600,
+      "sha256": "cb8558faee2b7027ffe64689c6a2d16290f95bc6a3acf1e317f857ae5bd16d98",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_weave_profiler.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_weave_profiler/device_helpers.cuh": {
+      "lines": 271,
+      "limit": 600,
+      "sha256": "abfafff131381d0ec91ba6cc5170d2e607534ce5608ca498ee28399ea02d10db",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_weave_profiler.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_weave_profiler/macros.cuh": {
+      "lines": 352,
+      "limit": 600,
+      "sha256": "d62f99c4085f95e222690a82e2de8843b478b89b7d94bdf73728c5955e167984",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_weave_profiler.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/layout/mega_moe.cuh": {
+      "lines": 60,
+      "limit": 600,
+      "sha256": "1ff947d673b7a66542cafd63de5ced20bd5e696be894a78add9e8b2ead36c6c8",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/layout/mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/layout/mega_moe/buffers.cuh": {
+      "lines": 416,
+      "limit": 600,
+      "sha256": "a79116ff5e9824c48e8f33a18e8019877d7d570bd9171dac017bebef500dd2e8",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/layout/mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/layout/mega_moe/mega_moe_buffer.cuh": {
+      "lines": 342,
+      "limit": 600,
+      "sha256": "6cb6ea0feabbd9930a4ca1a861be31e030c6fe4b57d1d95bfcda527f880ab3aa",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/layout/mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/layout/nv_moe_workspace.cuh": {
+      "lines": 466,
+      "limit": 600,
+      "sha256": "11283fd85126c9c1ebe7a53b2e0db0c5319bd7fcf4b3d9f54a7a392654fb5a8a",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/layout/nv_moe_workspace.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/layout/sm90_mega_moe.cuh": {
+      "lines": 84,
+      "limit": 600,
+      "sha256": "474c82ffd960903f5e6e8c6a440b0d89b5ebbb1aa12f17b52604543f7db8bfd0",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/layout/sm90_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/layout/sym_buffer.cuh": {
+      "lines": 45,
+      "limit": 600,
+      "sha256": "bb63497857388ec616abcd569c865a51a4e014a9e746c1deb75665fff22596bd",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/layout/sym_buffer.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/mma/sm90.cuh": {
+      "lines": 294,
+      "limit": 600,
+      "sha256": "06272171ea2c697851e19f73a9bef7af3817f0fa46a2773c24e0a173926b16c9",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/mma/sm90.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/ptx/ld_st.cuh": {
+      "lines": 427,
+      "limit": 600,
+      "sha256": "2a3e59870674672f2d37807537cdf56edee08afc92550f2254ab2c828c874e55",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/ptx/ld_st.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/ptx/tma.cuh": {
+      "lines": 140,
+      "limit": 600,
+      "sha256": "77662e045578e1b90ad4290d8c6f29f3365789137a3ea549cab3ef59b2834886",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/ptx/tma.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/ptx/utils.cuh": {
+      "lines": 96,
+      "limit": 600,
+      "sha256": "72468557a8f95785eb6ed806749270c768cf8c365c9ddfdc1422a61765e5a123",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/ptx/utils.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/ptx/wgmma.cuh": {
+      "lines": 26,
+      "limit": 600,
+      "sha256": "31b711459e96d279f6c5580eda60009c12f342e99fe5772b567ba5e0c895e516",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/ptx/wgmma.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/scheduler/sm90_mega_moe.cuh": {
+      "lines": 207,
+      "limit": 600,
+      "sha256": "4a9aa4b1c7af012e00f9276cbbc06d861f62406a63fbd5c6a56d967efa3c2cb1",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/scheduler/sm90_mega_moe.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/scheduler/weave_cost_model.cuh": {
+      "lines": 294,
+      "limit": 600,
+      "sha256": "7f1f9b325ebf254ccfe1ad6c66eaaccdf60d38c8d5152fc127bd4b78c65e47d2",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/scheduler/weave_cost_model.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/scheduler/weave_knobs.cuh": {
+      "lines": 495,
+      "limit": 600,
+      "sha256": "6da2afb5be4c9fb4e45fbd659d6f3476c90320c198deef0ad0431f686bc61e7c",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/scheduler/weave_knobs.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/scheduler/weave_knobs/knobs.cuh": {
+      "lines": 274,
+      "limit": 600,
+      "sha256": "a859264e869a6a63b95f22b599443c2b69c217bc6937721d63e98f81c2e94029",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/scheduler/weave_knobs.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/scheduler/weave_policy_runtime.cuh": {
+      "lines": 249,
+      "limit": 600,
+      "sha256": "84ef57e9bfa3b2bfcd60e0963615d4d9db8243bef32fdc89bfebc0fab7463dba",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/scheduler/weave_policy_runtime.cuh",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    }
+  }
+}
