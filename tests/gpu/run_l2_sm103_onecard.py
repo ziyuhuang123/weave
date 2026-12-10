@@ -89,6 +89,10 @@ def device_probe() -> tuple[bool, str, dict]:
             "sms": prop.multi_processor_count, "l2_bytes": prop.L2_cache_size}
     if (prop.major, prop.minor) != (10, 3):
         return False, f"lease card is sm_{prop.major}{prop.minor}, not a B300 (sm_103)", info
+    try:
+        torch.cuda.Stream()
+    except Exception as exc:
+        return False, f"CUDA context unavailable inside lease: {exc}", info
     return True, "", info
 
 
