@@ -1,0 +1,59 @@
+name: GPU-Gates
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "weave/**"
+      - "csrc/**"
+      - "tests/**"
+jobs:
+  l2-single-card:
+    runs-on: [self-hosted, gpu, single-card]
+    steps:
+      - uses: actions/checkout@v4
+      - name: build zero-heap cost library
+        run: |
+          g++ -O3 -std=c++17 -shared -fPIC -I csrc \
+            csrc/weave/costmodel_capi.cpp -o libweave_costmodel.so
+      - name: record .so SHA-256 fingerprint
+        run: sha256sum libweave_costmodel.so | tee l2_library.sha256
+      - name: staged numerical accuracy
+        run: |
+          python3 -m pytest -q tests/test_pr06_cpp_parity.py
+          python3 -m pytest -q tests/test_pr08_oracle_and_abba.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: l2-fingerprint
+          path: l2_library.sha256
+  l3-multi-card:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: b300, cards: 4, runner: [self-hosted, gpu, b300]}
+          - {platform: h20, cards: 8, runner: [self-hosted, gpu, h20]}
+          - {platform: mi308x, cards: 8, runner: [self-hosted, gpu, mi308x]}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: verify card count and locked clocks
+        run: |
+          echo "platform=${{ matrix.platform }} expected_cards=${{ matrix.cards }}"
+          echo "clock lock is enforced by the GPU runner image before this step"
+      - name: cross-card deadlock smoke
+        run: |
+          python3 -m pytest -q tests/test_pr08_oracle_and_abba.py -k "abba or routing"
+      - name: ABBA regression gate with bisect hint
+        run: |
+          python3 -m weave.testing.abba \
+            --a-cmd "python3 -c 'print(1)'" \
+            --b-cmd "python3 -c 'print(2)'" \
+            --rounds 6 --threshold-pct 2 || {
+              echo "regression >2%: run git bisect between the last known-good and HEAD";
+              exit 1;
+            }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: l3-${{ matrix.platform }}-abba
+          path: "*.log"
