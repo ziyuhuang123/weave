@@ -45,10 +45,13 @@ def utcnow() -> str:
 
 
 def pack_command(script: str) -> str:
-    """Pack a long remote script under the Windows 32KB command-line limit."""
+    """Pack a long remote bash script under the Windows 32KB command-line limit."""
     blob = base64.b64encode(zlib.compress(script.encode("utf-8"), 9)).decode("ascii")
-    packed = ("python3 -c 'import base64,zlib;exec(zlib.decompress("
-              f'base64.b64decode("{blob}")).decode())\'')
+    packed = (
+        "python3 -c 'import base64,subprocess,sys,zlib;"
+        f's=zlib.decompress(base64.b64decode("{blob}")).decode();'
+        "sys.exit(subprocess.run([\"bash\",\"-s\"],input=s,text=True).returncode)'"
+    )
     if len(packed) >= MAX_COMMAND:
         raise ValueError(f"packed command is {len(packed)} bytes, limit {MAX_COMMAND}")
     return packed
@@ -198,7 +201,7 @@ case "$RC" in
   0) : ;;
   *) [ -s "$OUT" ] || fail error "gpulock_rc_$RC" ;;
 esac
-if [ -s "$OUT" ]; then cat "$OUT"; fi
+if [ -s "$OUT" ]; then emit "$(cat "$OUT")"; fi
 """
         replacements = {"@SHA@": sha, "@LAYER@": layer, "@CARDS@": str(cards),
                         "@OUT@": out, "@URL@": self.remote, "@ALLOW@": ALLOWED_CARDS}
@@ -222,7 +225,7 @@ if [ -s "$OUT" ]; then cat "$OUT"; fi
                                        "--follow", timeout=1500)
         full_log = self.mailbox_call("log", "--device", self.device, "--task", task_id, "--full")
         (self.ci / f"{sha}-{layer}.log").write_text(full_log, encoding="utf-8")
-        result = parse_result(transcript)
+        result = parse_result(full_log) or parse_result(transcript)
         if result is None:
             return {"schema": "weave-gpu-gate/1", "status": "error", "layer": layer,
                     "platform": "sm103", "sha": sha, "gpu_ids": [],

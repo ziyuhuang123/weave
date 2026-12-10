@@ -30,7 +30,7 @@ jobs:
       - run: g++ --version
       - name: pure CPU + C++ parity suite (no nvcc, no hipcc, no skips)
         run: |
-          python3 -m pytest -q tests/ --ignore=tests/gpu \
+          PYTHONPATH=. python3 -m pytest -v --tb=short tests/ --ignore=tests/gpu \
             --junitxml=/tmp/weave_cpu.xml -p no:cacheprovider
       - name: assert zero skipped tests
         run: |

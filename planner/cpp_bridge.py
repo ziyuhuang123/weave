@@ -176,8 +176,8 @@ class CostModelBridge:
               out_dir: str | Path | None = None) -> "CostModelBridge":
         root = Path(csrc) if csrc is not None else CSRC
         out = Path(out_dir or tempfile.mkdtemp(prefix="weave_capi_")) / "libweave_costmodel.so"
-        command = ["g++", "-O2", "-std=c++17", "-shared", "-fPIC", "-I", str(root),
-                   str(root / "costmodel_capi.cpp"), "-o", str(out)]
+        command = ["g++", "-O2", "-ffp-contract=off", "-std=c++17", "-shared", "-fPIC",
+                   "-I", str(root), str(root / "costmodel_capi.cpp"), "-o", str(out)]
         proc = subprocess.run(command, text=True, encoding="utf-8", errors="replace",
                               capture_output=True)
         if proc.returncode != 0:
