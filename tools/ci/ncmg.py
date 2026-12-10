@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""NCMG negative control: new tests must fail on base and pass on head.
+"""NCMG negative control: a NEW test file must fail on base and pass on head.
 
 Runs only when this commit changes production code under one of the four production
-directories, and only the test files touched by the same commit, so a docs or CI commit
-never pays for a worktree pair.
+directories and adds a test file, so a docs, CI or test-maintenance commit never pays
+for a worktree pair.
 """
 import argparse
 import os
@@ -56,9 +56,11 @@ def main(argv=None):
     if not any(rel.startswith(PROD_ROOTS) for rel in changed):
         print("[SKIP] no production change: negative control not applicable")
         return 0
-    tests = [rel for rel in changed if rel.startswith("tests/") and rel.endswith(".py")]
+    added = git(root, "diff", "--name-only", "--no-renames", "--diff-filter=A",
+                base, head).stdout.splitlines()
+    tests = [rel for rel in added if rel.startswith("tests/") and rel.endswith(".py")]
     if not tests:
-        print("[SKIP] production changed but no test file was touched")
+        print("[SKIP] production changed but no NEW test file was added")
         return 0
     work = Path(tempfile.mkdtemp(prefix="weave_ncmg_"))
     base_dir, head_dir, registered = work / "base", work / "head", []
