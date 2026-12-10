@@ -912,9 +912,9 @@
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f"
     },
     "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe_kernel_body.cuh": {
-      "lines": 728,
-      "limit": 728,
-      "sha256": "ca1752f1ef51eada22a1a19fb26c3d3235755595a9b09eae38c4c83171f38bbd",
+      "lines": 716,
+      "limit": 716,
+      "sha256": "78d028416a22fe4f2f15f1dabafc4ce4b0746a996fc29c54b6aab150519a3c8e",
       "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
       "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
       "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda",
@@ -1235,15 +1235,6 @@
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",
       "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
     },
-    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/dispatch_tma_b.cuh": {
-      "lines": 452,
-      "limit": 600,
-      "sha256": "a6cd2cc95515922622845ace2bd05ae37244cb74111a5d18083992426f800a47",
-      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
-      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
-      "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",
-      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
-    },
     "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/gemm_barriers.cuh": {
       "lines": 119,
       "limit": 600,
@@ -1383,6 +1374,15 @@
       "lines": 107,
       "limit": 600,
       "sha256": "d5939932ab11bbc11d66c3b2b7043bbdc8cbbe1d8753915f970d45e81606006a",
+      "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
+      "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
+      "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",
+      "sass_sha256": "a82c19e93c7d4d5f30d0c53957959b5eaa24b39e52f11937e654c690a73edbda"
+    },
+    "kernels/sm90/include/weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/dispatch_idle_warps.cuh": {
+      "lines": 192,
+      "limit": 600,
+      "sha256": "35469ee36955ec4ebbef915e8c43a4264aae64dd1bf49d5c26139966fd16d2ef",
       "v0_commit": "e3b1e08f3a6e774c789b16887f1cb00b0b45b042",
       "v0_source": "weave_moe/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh",
       "v0_sha256": "56d8bd539d2dee28f43f1aa10c8c1bc6e89756c8218542ba074e61fffdf0ad2f",

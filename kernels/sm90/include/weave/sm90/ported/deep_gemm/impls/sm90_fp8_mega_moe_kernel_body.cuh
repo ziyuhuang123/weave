@@ -39,6 +39,7 @@
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/core_traits_ext.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/smem_barrier_init.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/gemm_scat_handoff.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/dispatch_idle_warps.cuh>
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 struct SM90MegaMoECoreRunner
     : WeaveSM90CoreTraitsExt<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS> {
@@ -631,20 +632,7 @@ struct SM90MegaMoECoreRunner
         SM90_MOE_PROF_TMA_CLOSE(MegaMoEPhase, sm_idx, lane_idx, kWeaveSm90ProfTrackTmaB);
 
     } else if (warp_idx < kNumDispatchWarps + kNumMMANonEpilogueWarps) {
-        // Idle non-epilogue warps (kNumDispatchWarps+2, +3). They must still
-        // participate in the warpgroup-collective `setmaxnreg.dec.sync.aligned`
-        // so that the math warpgroup's `warpgroup_reg_alloc` can succeed.
-        cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
-        if constexpr (kSmemStreamCombineActive) {
-            ptx::sync_unaligned(kNumCTAThreads, kAllWarpCombineBarrierIdx);
-            run_stream_smem_tail_combine(warp_idx);
-            ptx::sync_unaligned(kNumCTAThreads, kAllWarpCombineBarrierIdx);
-        } else if constexpr (kWeaveSm90AllIdleCombActive) {
-            ptx::sync_unaligned(kNumCTAThreads, kAllWarpCombineBarrierIdx);
-            run_all_idle_reg_combine(sm_idx * kAllCombWarpsPerSM + warp_idx,
-                                     kNumSMs * kAllCombWarpsPerSM);
-        }
-
+        weave_sm90_idle_nonepi_warps<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(run_all_idle_reg_combine), decltype(run_stream_smem_tail_combine), decltype(sm_idx), decltype(warp_idx)>(run_all_idle_reg_combine, run_stream_smem_tail_combine, sm_idx, warp_idx);
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         if constexpr (kRoleMode == 1) {
             role3_noinline<2>(DG_SM90_FP8_MOE_KERNEL_ARGS);
