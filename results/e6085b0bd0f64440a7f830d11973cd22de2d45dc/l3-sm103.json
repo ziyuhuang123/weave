@@ -1,0 +1,10 @@
+{
+  "gpu_ids": [],
+  "layer": "l3",
+  "note": "gpulock_rc_125",
+  "pass": false,
+  "platform": "sm103",
+  "schema": "weave-gpu-gate/1",
+  "sha": "e6085b0bd0f64440a7f830d11973cd22de2d45dc",
+  "status": "error"
+}
