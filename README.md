@@ -89,7 +89,7 @@ C++ builder uses the system `g++` and does not invoke a GPU.
    negative-control checks, CPU/C++ parity tests, and the packaging job. Packaging
    builds both archives, checks their assets, and smoke-tests an isolated venv.
 2. **GPU L2:** real one-card kernel/correctness gates on supported hardware.
-3. **GPU L3:** real multi-card EP8 ABBA gates.
+3. **GPU L3:** real multi-card EP2+ ABBA gates.
 
 GPU evidence is published to the
 [`ci-gpu-results` branch](../../tree/ci-gpu-results); missing hardware evidence is
