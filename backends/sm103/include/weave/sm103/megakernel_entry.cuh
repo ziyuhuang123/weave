@@ -7,6 +7,7 @@
 #include <weave/sm103/ring_buffer.cuh>
 #include <weave/sm103/scatter_combine.cuh>
 #include <weave/sm103/scheduler_formula.cuh>
+#include <weave/sm103/spatial_scatter.cuh>
 
 namespace weave {
 namespace sm103 {
@@ -23,6 +24,10 @@ struct MegakernelContext {
     int* unique_count;
     float* dispatch_out;
     int* chunk_signal;
+    int* queue_slots;
+    int* queue_head;
+    int* queue_tail;
+    int queue_capacity;
     int g;
 };
 
@@ -79,12 +84,31 @@ SM103_GLOBAL void weave_sm103_megakernel(MegakernelContext ctx) {
         if (!gemm2_consume_ring(ring, task, rows, inter, hidden, w2e, expert_out)) {
             continue;
         }
-        for (int r = 0; r < rows; ++r) {
-            int token = ctx.route[off + row0 + r];
-            float weight = a.gates.data ? a.gates.data[token] : 1.0f;
-            combine_accumulate(expert_out + static_cast<long long>(r) * hidden,
-                               a.out.data + static_cast<long long>(token) * hidden,
-                               hidden, weight);
+        int owner = resolve_spatial_owner(static_cast<int>(a.scatter_owner_code),
+                                          static_cast<int>(a.comm_sms));
+        if (scatter_owner_uses_epilogue(owner)) {
+            for (int r = 0; r < rows; ++r) {
+                int token = ctx.route[off + row0 + r];
+                float weight = a.gates.data ? a.gates.data[token] : 1.0f;
+                combine_accumulate(expert_out + static_cast<long long>(r) * hidden,
+                                   a.out.data + static_cast<long long>(token) * hidden,
+                                   hidden, weight);
+            }
+        } else if ((threadIdx.x >> 5) == 0) {
+            ScatterQueue queue{ctx.queue_slots, ctx.queue_head, ctx.queue_tail,
+                               ctx.queue_capacity};
+            for (int r = threadIdx.x; r < rows; r += 32) {
+                queue.push(off + row0 + r);
+            }
+            int routed_row = 0;
+            while (queue.pop(&routed_row)) {
+                int token = ctx.route[routed_row];
+                float weight = a.gates.data ? a.gates.data[token] : 1.0f;
+                combine_accumulate(a.expert_out +
+                                       static_cast<long long>(routed_row) * hidden,
+                                   a.out.data + static_cast<long long>(token) * hidden,
+                                   hidden, weight);
+            }
         }
     }
     if (blockIdx.x == 0 && threadIdx.x < 32) {

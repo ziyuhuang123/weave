@@ -10,6 +10,8 @@ from weave.plan import SCATTER_OWNER_CODES, WARP_SPLIT_CODES, WeavePlan
 ARCH = "sm_103a"
 ENTRY = "weave_sm103_megakernel"
 HEADER = "#include <weave/sm103/megakernel_entry.cuh>\n"
+RECIPES = {"4d4n8e": (4, 4, 8, 96, 72, 168), "8d4n8e": (8, 4, 8, 64, 56, 192)}
+REGS_PER_SM = 65536
 
 
 def plan_header(plan: WeavePlan, *, n_experts: int, n_tokens: int, hidden: int,
@@ -42,6 +44,49 @@ def plan_header(plan: WeavePlan, *, n_experts: int, n_tokens: int, hidden: int,
         "scheduler_mode": scheduler_mode,
         "ready_group": ready_group,
     }
+
+
+def warp_recipe(warp_split: str, max_regs: int = REGS_PER_SM) -> dict[str, int]:
+    """Resolve a warp recipe and clamp the epilogue cap into the SM budget."""
+    if warp_split == "auto":
+        warp_split = "4d4n8e"
+    if warp_split not in RECIPES:
+        raise ValueError(f"unsupported warp split {warp_split!r}")
+    dw, nw, ew, dr, nr, er = RECIPES[warp_split]
+    total = (dw * dr + nw * nr + ew * er) * 32
+    tuned = False
+    if total > max_regs:
+        er = (max_regs // 32 - dw * dr - nw * nr) // ew
+        total = (dw * dr + nw * nr + ew * er) * 32
+        tuned = True
+    if er <= 0 or total > max_regs:
+        raise ValueError("warp recipe cannot fit the register budget")
+    return {"dispatch_warps": dw, "norm_warps": nw, "epilogue_warps": ew,
+            "dispatch_regs": dr, "norm_regs": nr, "epilogue_regs": er,
+            "register_total": total, "tuned": tuned}
+
+
+def spatial_plan(plan: WeavePlan, total_sms: int = 148, dispatch_sms: int | None = None,
+                 scatter_sms: int | None = None) -> dict[str, object]:
+    """Split SMs between Dispatch (D) and async Scatter (K); D != K is legal."""
+    owner = plan.scatter_owner
+    if owner == "auto":
+        owner = "comm_only" if plan.comm_sms > 0 else "epilogue_only"
+    if owner not in ("epilogue_only", "comm_only"):
+        raise ValueError(f"invalid scatter owner {owner!r}")
+    if scatter_sms is None:
+        scatter_sms = plan.comm_sms if owner == "comm_only" else 0
+    if owner == "comm_only" and scatter_sms <= 0:
+        scatter_sms = 4
+    if dispatch_sms is None:
+        dispatch_sms = total_sms - scatter_sms
+    if dispatch_sms < 0 or scatter_sms < 0 or dispatch_sms + scatter_sms <= 0:
+        raise ValueError("spatial split must allocate at least one SM")
+    if dispatch_sms + scatter_sms > total_sms:
+        raise ValueError("spatial split exceeds the SM budget")
+    return {"dispatch_sms": dispatch_sms, "scatter_sms": scatter_sms, "owner": owner,
+            "total_sms": total_sms, "asymmetric": dispatch_sms != scatter_sms,
+            "recipe": warp_recipe(plan.warp_split)}
 
 
 @dataclass
