@@ -369,6 +369,12 @@ def run_parity(args) -> dict:
         v0_us = statistics.median(v0.samples)
         v1_us = statistics.median(v1.samples)
         ratio = v1_us / v0_us
+        sass_equal = v0.evidence["sass_sha256"] == v1.evidence["sass_sha256"]
+        r0 = v0.evidence.get("resources") or {}
+        r1 = v1.evidence.get("resources") or {}
+        resources_ok = bool(r0) and bool(r1) and all(
+            int(r1.get(key, 1 << 60)) <= int(r0.get(key, -1))
+            for key in ("REG", "STACK", "SHARED", "LOCAL"))
         gates = {"cos": cos >= MIN_COS, "max_abs_err": max_abs <= MAX_ABS,
                  "ratio": ratio <= MAX_RATIO,
                  "v0_cos_ref": v0.cos_ref >= jc.COS_GATE,

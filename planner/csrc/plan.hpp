@@ -48,35 +48,44 @@ inline Platform parse_platform(const char* raw) {
     throw std::invalid_argument("invalid platform=" + text);
 }
 
-inline int store_block_m(int bm) {
+inline int store_block_m(int bm, bool is_l2 = false) {
     if (bm <= 16) return 8;
     if (bm <= 64) return 16;
     if (bm == 80) return 8;
     if (bm == 96 || bm == 160) return 16;
     if (bm <= 128) return 32;
     if (bm <= 192) return 48;
-    if (bm == 256) return 32;
-    return 24;
+    if (bm == 256) return is_l2 ? 8 : 32;
+    return is_l2 ? 8 : 24;
+}
+
+inline int align_up(int value, int unit = 1024) {
+    return (value + unit - 1) / unit * unit;
 }
 
 inline int smem_capacity(Platform p) {
     return p == Platform::Gfx942 ? 65536 : 232448;
 }
 
-inline int main_stages(Platform p, int bm, int bn, int bk, int epi_m) {
+inline int main_stages(Platform p, int bm, int bn, int bk, int epi_stages) {
     const int load_block_m = bm / 2 > 0 ? bm / 2 : 1;
-    const int dispatch_smem = 1024;
-    const int epi_groups = 2;
-    const int cd_l1 = epi_groups * epi_m * 64 * 2;
-    const int cd_l2 = epi_groups * epi_m * bn * 2;
-    const int cd_smem = cd_l1 > cd_l2 ? cd_l1 : cd_l2;
-    const int amax = epi_m * 8 * 4;
-    const int barriers = 96 * 8;
+    const int store_l1 = store_block_m(bm);
+    const int store_l2 = store_block_m(bm, true);
+    const int expert_count = align_up(64 * 4);
+    const int send_buffers = 0;                    // reg_pull_bytes=2048 > 0
+    const int dispatch_smem = expert_count > send_buffers ? expert_count : send_buffers;
+    const int groups = 2;
+    const int cd_l1 = groups * store_l1 * (bn / 2) * 2 + groups * store_l1 * 2;
+    const int cd_l2 = groups * store_l2 * bn * 2;
+    const int cd_smem = align_up(cd_l1 > cd_l2 ? cd_l1 : cd_l2);
     const int task_info = 2 * 32;
+    const int barriers = (4 + epi_stages * 2 + 8 * 2 + 2 * 2) * 8;
+    const int amax = store_l1 * 8 * 4;
+    const int sf = align_up(bm, 128) * (bk / 32) + bn * (bk / 32);
+    const int per_stage = load_block_m * bk + bn * bk + sf + 2 * 8;
     const int fixed = dispatch_smem + cd_smem + amax + barriers + task_info + 4;
-    const int per_stage = load_block_m * bk + bn * bk + epi_m * (bk / 32) + bn * (bk / 32) + 16;
     int stages = (smem_capacity(p) - fixed) / per_stage;
-    const int cap = p == Platform::Gfx942 ? 4 : 8;
+    const int cap = p == Platform::Gfx942 ? 4 : 12;
     if (stages > cap) stages = cap;
     if (stages < 2) stages = 2;
     return stages;
@@ -103,7 +112,7 @@ inline GemmConfig derive_gemm_config(Platform platform, int bm) {
     cfg.bk = (platform == Platform::Sm103 && bm <= 32) ? 256 : 128;
     cfg.epi_stages = (platform == Platform::Sm103 && bm > 240) ? 1 : 2;
     cfg.epi_m = store_block_m(bm);
-    cfg.main_stages = main_stages(platform, bm, cfg.bn, cfg.bk, cfg.epi_m);
+    cfg.main_stages = main_stages(platform, bm, cfg.bn, cfg.bk, cfg.epi_stages);
     return cfg;
 }
 

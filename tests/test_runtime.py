@@ -5,6 +5,7 @@ layout; the real compile/run proof is the L2 gate on a leased B300.
 """
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -165,6 +166,28 @@ def test_every_ported_file_is_pinned_and_within_its_ratchet():
         data = path.read_bytes()
         assert hashlib.sha256(data).hexdigest() == meta["sha256"], rel
         assert len(data.decode("utf-8", "replace").splitlines()) <= meta["limit"], rel
+
+
+def test_cpp_plan_header_derives_the_same_seven_parameters(tmp_path):
+    source = tmp_path / "mirror.cpp"
+    source.write_text(
+        '#include "plan.hpp"\n#include <cstdio>\nint main() {\n'
+        '  for (int bm : {16, 32, 64, 128, 240, 256}) {\n'
+        '    auto c = weave::derive_gemm_config(weave::Platform::Sm103, bm);\n'
+        '    std::printf("%d %d %d %d %d %d %d %d\\n", bm, c.bn, c.bk, c.main_stages,\n'
+        '                c.epi_stages, c.epi_m, c.epi_n, c.epi_k);\n'
+        '  }\n  return 0;\n}\n', encoding="utf-8")
+    binary = tmp_path / "mirror"
+    subprocess.run(["g++", "-O0", "-std=c++17", "-I", str(ROOT / "planner" / "csrc"),
+                    str(source), "-o", str(binary)], check=True, capture_output=True)
+    rows = subprocess.run([str(binary)], check=True, text=True,
+                          capture_output=True).stdout.splitlines()
+    assert len(rows) == 6
+    for row in rows:
+        values = [int(x) for x in row.split()]
+        config = derive_gemm_config("sm103", values[0])
+        assert values[1:] == [config.bn, config.bk, config.main_stages,
+                              config.epi_stages, config.epi_m, config.epi_n, config.epi_k]
 
 
 def test_runtime_testing_helpers_agree_with_their_contracts():
