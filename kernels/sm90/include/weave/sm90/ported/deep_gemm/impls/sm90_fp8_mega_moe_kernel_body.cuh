@@ -8,6 +8,7 @@
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/fp32_piped_gemm_loop.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/bf16_scaled_accum_gemm_loop.cuh>
 #include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/run_flattened_combine.cuh>
+#include <weave/sm90/ported/deep_gemm/impls/sm90_fp8_mega_moe/stages/head_pull.cuh>
 template <typename MegaMoEPhase, DG_SM90_FP8_MOE_TEMPLATE_PARAMS>
 struct SM90MegaMoECoreRunner {
     template <int kRoleMode>
@@ -1024,46 +1025,13 @@ struct SM90MegaMoECoreRunner {
     // role -- both Dispatch warps, both TMA warps and all four Math WGs -- still owns
     // head tokens on every SM, instead of only the lowest-numbered CTA warps.
     const auto head_warp_rank = [&](const uint32_t w) -> uint32_t {
-        constexpr uint32_t kHD = kNumDispatchThreads / 32u;
-        constexpr uint32_t kHN = kNumNonEpilogueThreads / 32u;
-        constexpr uint32_t kHG = kNumEpilogueThreads / 128u;      // Math WGs, 4 warps each
-        uint32_t g, j;
-        if (w < kHD) { g = 0u; j = w; }
-        else if (w < kHD + kHN) { g = 1u; j = w - kHD; }
-        else { g = 2u + (w - kHD - kHN) / 4u; j = (w - kHD - kHN) % 4u; }
-        const auto gsize = [&](const uint32_t gg) -> uint32_t {
-            return gg == 0u ? kHD : (gg == 1u ? kHN : 4u);
-        };
-        uint32_t r = 0u;
-        #pragma unroll
-        for (uint32_t gg = 0u; gg < 2u + kHG; ++ gg) {
-            r += cute::min(gsize(gg), j);                  // all ranks of rounds < j
-            r += (gg < g and gsize(gg) > j) ? 1u : 0u;     // earlier groups of round j
-        }
-        return r;
+        return weave_sm90_head_warp_rank<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS>(w);
     };
 
     // Per-warp inclusive token prefix of the local experts (kHeadEPL experts per
     // lane, contiguous), from the SMEM expert cache.  Returns the received total.
     const auto head_token_prefix = [&](uint32_t (&pfx)[kHeadEPL]) -> uint32_t {
-        uint32_t run = 0u;
-        #pragma unroll
-        for (uint32_t j = 0u; j < kHeadEPL; ++ j) {
-            const uint32_t e = lane_idx * kHeadEPL + j;
-            run += (e < kNumExpertsPerRank)
-                ? smem_expert_cache->recv_tokens[kPullExecOrder ? smem_expert_cache->exec_expert[e] : e] : 0u;
-            pfx[j] = run;
-        }
-        uint32_t incl = run;
-        #pragma unroll
-        for (uint32_t off = 1u; off < 32u; off <<= 1) {
-            const uint32_t n = __shfl_up_sync(0xffffffffu, incl, off);
-            if (lane_idx >= off) incl += n;
-        }
-        const uint32_t excl = incl - run;
-        #pragma unroll
-        for (uint32_t j = 0u; j < kHeadEPL; ++ j) pfx[j] += excl;
-        return __shfl_sync(0xffffffffu, incl, 31);
+        return weave_sm90_head_token_prefix<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kHeadEPL, decltype(lane_idx), decltype(smem_expert_cache)>(pfx, lane_idx, smem_expert_cache);
     };
 
     // One head token, register-direct (kVecs uint4 per lane in flight per round).
@@ -1073,169 +1041,13 @@ struct SM90MegaMoECoreRunner {
     // blocks on another warp.
     constexpr uint32_t kVecs = 4u;   // uint4 loads in flight per lane per round (register-direct, 16 regs)
     const auto head_pull_one = [&](const uint32_t token_idx, const uint32_t (&pfx)[kHeadEPL]) {
-        uint32_t cnt_le = 0u;
-        #pragma unroll
-        for (uint32_t j = 0u; j < kHeadEPL; ++ j) cnt_le += (pfx[j] <= token_idx) ? 1u : 0u;
-        const uint32_t e_slot = __reduce_add_sync(0xffffffffu, cnt_le);
-        const uint32_t e = kPullExecOrder ? smem_expert_cache->exec_expert[e_slot] : e_slot;
-        uint32_t expert_start = 0u;
-        if (e_slot > 0u) {
-            const uint32_t owner = (e_slot - 1u) / kHeadEPL, sel = (e_slot - 1u) % kHeadEPL;
-            uint32_t mine = 0u;
-            #pragma unroll
-            for (uint32_t j = 0u; j < kHeadEPL; ++ j) mine = (j == sel) ? pfx[j] : mine;
-            expert_start = __shfl_sync(0xffffffffu, mine, owner);
-        }
-        // Round-robin rank selection (identical to the dispatch warps, R <= 32).
-        const uint32_t phys_r =
-#if defined(SM90_MOE_DEDUP_TIER) && SM90_MOE_DEDUP_TIER
-            (lane_idx < kNumRanks) ? ((sym_buffer.rank_idx + lane_idx) % kNumRanks) : lane_idx;
-#else
-            lane_idx;
-#endif
-        uint32_t remaining = lane_idx < kNumRanks
-            ? static_cast<uint32_t>(smem_expert_cache->get_rank_count(e, phys_r)) : 0u;
-        uint32_t offset = 0u, slot_idx = token_idx - expert_start;
-        uint32_t rank_sel = 0u, token_idx_in_rank = 0u;
-        while (true) {
-            const uint32_t active = __ballot_sync(0xffffffffu, remaining > 0u);
-            const uint32_t num_active = __popc(active);
-            const uint32_t length = __reduce_min_sync(0xffffffffu, remaining > 0u ? remaining : 0xffffffffu);
-            const uint32_t num_round = length * num_active;
-            if (slot_idx < num_round) {
-                rank_sel = __fns(active, 0, slot_idx % num_active + 1u);
-                token_idx_in_rank = offset + slot_idx / num_active;
-                break;
-            }
-            slot_idx -= num_round;
-            offset += length;
-            remaining -= cute::min(remaining, length);
-        }
-#if defined(SM90_MOE_DEDUP_TIER) && SM90_MOE_DEDUP_TIER
-        rank_sel = (sym_buffer.rank_idx + rank_sel) % kNumRanks;
-#endif
-        const auto* slot_meta_ptr = workspace.get_src_token_topk_idx_ptr(e, rank_sel, token_idx_in_rank);
-        const uint32_t raw_token_topk_idx = *slot_meta_ptr;
-        const uint32_t src_token_topk_idx = kWeaveSm90DedupScatReq ? (raw_token_topk_idx & 0x1fffffu) : raw_token_topk_idx;
-        const uint32_t src_token_idx = src_token_topk_idx / kNumTopk;
-        const uint32_t src_topk_idx  = src_token_topk_idx % kNumTopk;
-        const uint32_t packed_topk_meta = kWeaveSm90DedupScatReq
-            ? (((raw_token_topk_idx >> 26) << 16) | (((raw_token_topk_idx >> 21) & 0x1fu) << 8) | src_topk_idx)
-            : src_topk_idx;
-        const uint32_t token_idx_in_expert = token_idx - expert_start;
-        const uint32_t pool_base = smem_expert_cache->pool_block_offset[e];
-        uint32_t pool_token_idx, m_block_pool_idx;
-        if constexpr (kWeaveSm90AdaptBm) {
-            const uint32_t cur_ebm = smem_expert_cache->expert_bm[e];
-            const uint32_t mb_in_exp = token_idx_in_expert / cur_ebm;
-            m_block_pool_idx = pool_base + mb_in_exp;
-            pool_token_idx = m_block_pool_idx * BLOCK_M + (token_idx_in_expert - mb_in_exp * cur_ebm);
-        } else {
-            pool_token_idx = pool_base * BLOCK_M + token_idx_in_expert;
-            m_block_pool_idx = pool_base + token_idx_in_expert / BLOCK_M;
-        }
-        const uint32_t pushed_weight_bits = *(slot_meta_ptr + kNumMaxTokensPerRank);
-        constexpr uint32_t kNumSFFloatsH = kHidden / 128u;
-        constexpr uint32_t kTokVecs = kHidden / 16u;
-        auto* local_sf_ptr = l1_sf_buffer.get_base_ptr<float>();
-        auto* dst_vec = reinterpret_cast<uint4*>(l1_token_buffer.get_data_buffer(pool_token_idx).get_base_ptr());
-        const auto copy_row = [&](const uint4* src_vec, const float* src_sf, const uint32_t sf_stride) {
-            #pragma unroll
-            for (uint32_t base_v = 0u; base_v < kTokVecs; base_v += 32u * kVecs) {
-                uint4 regs[kVecs];
-                #pragma unroll
-                for (uint32_t r = 0u; r < kVecs; ++ r) {
-                    const uint32_t v = base_v + r * 32u + lane_idx;
-                    if (v < kTokVecs) regs[r] = __ldcg(src_vec + v);
-                }
-                #pragma unroll
-                for (uint32_t r = 0u; r < kVecs; ++ r) {
-                    const uint32_t v = base_v + r * 32u + lane_idx;
-                    if (v < kTokVecs) dst_vec[v] = regs[r];
-                }
-            }
-            if (sf_stride == 0u) {
-                if (lane_idx < kNumSFFloatsH / 4u) {
-                    const float4 sf4 = ptx::ld_global(reinterpret_cast<const float4*>(src_sf) + lane_idx);
-                    const uint32_t base_s = lane_idx * 4u;
-                    local_sf_ptr[(base_s + 0u) * kSFPoolStrideTokens + pool_token_idx] = sf4.x;
-                    local_sf_ptr[(base_s + 1u) * kSFPoolStrideTokens + pool_token_idx] = sf4.y;
-                    local_sf_ptr[(base_s + 2u) * kSFPoolStrideTokens + pool_token_idx] = sf4.z;
-                    local_sf_ptr[(base_s + 3u) * kSFPoolStrideTokens + pool_token_idx] = sf4.w;
-                }
-            } else {
-                #pragma unroll
-                for (uint32_t s = lane_idx; s < kNumSFFloatsH; s += 32u)
-                    local_sf_ptr[s * kSFPoolStrideTokens + pool_token_idx] = src_sf[s * sf_stride];
-            }
-            if (lane_idx == 0u) {
-                *l1_topk_weights_buffer.get_data_buffer(pool_token_idx).get_base_ptr<float>() =
-                    __uint_as_float(pushed_weight_bits);
-                *workspace.get_token_src_metadata_ptr(pool_token_idx) =
-                    {rank_sel, src_token_idx, packed_topk_meta};
-            }
-            __syncwarp();
-        };
-        uint32_t* dedup_ptr = nullptr;
-        bool publish_leader = false;
-        if (rank_sel == static_cast<uint32_t>(sym_buffer.rank_idx)) {
-            copy_row(reinterpret_cast<const uint4*>(input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr()),
-                     input_sf_buffer.get_data_buffer(src_token_idx).get_base_ptr<float>(), 0u);
-        } else {
-            uint32_t dedup_prev = 0u;
-            if constexpr (kWeaveSm90DedupDisp) {
-                dedup_ptr = workspace.get_l1_empty_count_ptr(0) + rank_sel * kNumMaxTokensPerRank + src_token_idx;
-                if (lane_idx == 0u)
-                    dedup_prev = atomicCAS(dedup_ptr, 0u, 0x40000000u | pool_token_idx);
-                dedup_prev = __shfl_sync(0xffffffffu, dedup_prev, 0);
-            }
-            if (kWeaveSm90DedupDisp and (dedup_prev & 0x80000000u) != 0u) {
-                // Leader already published the row into the local pool.
-                if (lane_idx == 0u) (void)ptx::ld_acq(dedup_ptr);
-                __syncwarp();
-                const uint32_t src_pool = dedup_prev & 0x3fffffffu;
-                copy_row(reinterpret_cast<const uint4*>(l1_token_buffer.get_data_buffer(src_pool).get_base_ptr()),
-                         local_sf_ptr + src_pool, kSFPoolStrideTokens);
-            } else {
-                // Unique pull, dedup leader, or follower of an in-flight leader.
-                publish_leader = kWeaveSm90DedupDisp and dedup_prev == 0u;
-                copy_row(reinterpret_cast<const uint4*>(sym_buffer.map(
-                             input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(), rank_sel)),
-                         sym_buffer.map(input_sf_buffer.get_data_buffer(src_token_idx).get_base_ptr<float>(), rank_sel),
-                         0u);
-            }
-        }
-        if (lane_idx == 0u) {
-            if (publish_leader) {
-                asm volatile("st.release.gpu.global.u32 [%0], %1;"
-                             :: "l"(dedup_ptr), "r"(0x80000000u | pool_token_idx) : "memory");
-            }
-            ptx::red_add_rel(workspace.get_l1_full_count_ptr(m_block_pool_idx), 1u);
-        }
-        __syncwarp();
+        weave_sm90_head_pull_one<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, kHeadEPL, decltype(input_sf_buffer), decltype(input_token_buffer), decltype(l1_sf_buffer), decltype(l1_token_buffer), decltype(l1_topk_weights_buffer), decltype(lane_idx), decltype(smem_expert_cache), decltype(sym_buffer), decltype(workspace)>(token_idx, pfx, input_sf_buffer, input_token_buffer, l1_sf_buffer, l1_token_buffer, l1_topk_weights_buffer, lane_idx, smem_expert_cache, sym_buffer, workspace);
     };
 
     // Head loop of one NON-dispatch warp (TMA-A/B, Math+Epi).  prof_track is the
     // WeaveProfiler role track this warp reports on (emitted only when prof_emit).
     const auto run_all_warp_head = [&](const uint32_t prof_track, const bool prof_emit) {
-        if constexpr (kAllWarpHead) {
-            // v13: a non-dispatch SM (WEAVE_DISPATCH_ACTIVE_SMS < kNumSMs) owns no
-            // head slot; its TMA / Math+Epi warps go straight to their GEMM role.
-            // No barrier sits inside this loop, so skipping it cannot hang.
-            if (not DispatchSmPol::is_active(sm_idx))
-                return;
-            const uint32_t lin = head_warp_rank(warp_idx) * kDispatchActiveSms +
-                                 DispatchSmPol::active_rank(sm_idx);
-            uint32_t pfx[kHeadEPL];
-            const uint32_t total = head_token_prefix(pfx);
-            const uint32_t head_end = cute::min(kHeadQuota, total);
-            if (lin == 0u or lin - 1u >= head_end)
-                return;
-            SM90_MOE_PROF_HEAD_PULL_BEGIN(MegaMoEPhase, sm_idx, prof_track, prof_emit);
-            for (uint32_t t = lin - 1u; t < head_end; t += kHeadSlots)
-                head_pull_one(t, pfx);
-            SM90_MOE_PROF_HEAD_PULL_END(MegaMoEPhase, sm_idx, prof_track, prof_emit);
-        }
+        weave_sm90_run_all_warp_head<MegaMoEPhase, DG_SM90_FP8_MOE_CORE_TEMPLATE_ARGS, decltype(head_pull_one), decltype(head_token_prefix), decltype(head_warp_rank), decltype(sm_idx), decltype(warp_idx)>(prof_track, prof_emit, head_pull_one, head_token_prefix, head_warp_rank, sm_idx, warp_idx);
     };
 
     const auto run_single_phase_blocks = [&](const bool is_l1, const int role_id, auto&& func) {
